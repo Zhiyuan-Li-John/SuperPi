@@ -15,11 +15,13 @@ PAYLOAD="$(gcloud secrets versions access latest --secret="${SECRET_NAME}" --pro
 
 if [[ "${1:-}" == "--" ]]; then
   shift
-  # Export secrets strictly in child process memory without touching disk
-  set -a
-  # shellcheck disable=SC1090
-  source <(printf '%s\n' "${PAYLOAD}")
-  set +a
+  # Export secrets strictly in child process memory without touching disk (macOS Bash 3.2 compatible)
+  while IFS= read -r line; do
+    [[ -z "${line}" || "${line}" =~ ^[[:space:]]*# ]] && continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    export "${key}=${val}"
+  done <<< "${PAYLOAD}"
   exec "$@"
 else
   # Output safe export lines for eval in current shell
