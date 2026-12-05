@@ -1,0 +1,478 @@
+import { existsSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { BACKGROUND_CONTEXT as CONTEXT } from '@earendil-works/chord/context';
+import type { Models } from '@earendil-works/pi-ai/models';
+import {
+  type Conversation,
+  createRegistry,
+  defineExtension,
+  defineTool,
+  Harness,
+  hook,
+  ROOT_CONVERSATION_ID,
+  section,
+  type ToolRegistration,
+  ToolTask,
+  type UsageState,
+} from '@earendil-works/pi-durable';
+import { createNodePiImages } from '@earendil-works/pi-durable/images/pi-images/node';
+import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
+import { createCodingTools, type ImageProcessor } from '@earendil-works/pi-durable/tools';
+import { int, obj, opt, str } from '@earendil-works/pi-schema';
+import type { AppConfig, ModelChoice } from '../../config/env.ts';
+import type { Ticket } from '../../core/domain.ts';
+import type { SuperPiEngine } from '../../core/engine.ts';
+import type { MemoryManager } from '../../core/memory/recall.ts';
+import type { SafetyPolicy } from '../../core/policy.ts';
+import type { ExecutionHost } from '../../env/protocol.ts';
+import { createDeepSeekToolsClient } from '../llm/deepseek.ts';
+import { PlaywrightMcpBridge } from '../tools/browser.ts';
+import { createOcrTool } from '../tools/deepseek-ocr.ts';
+import { createWebFetchTool } from '../tools/deepseek-fetch.ts';
+import { createWebSearchTool } from '../tools/deepseek-search.ts';
+
+type OpenWorker = {
+  harness: Harness;
+  root: Conversation;
+};
+
+export type WorkerCallbacks = {
+  onTicketFinished: (ticket: Ticket) => void;
+  onTicketNeedsHuman: (ticket: Ticket, question: string) => void;
+};
+
+const WORKER_SYSTEM_PROMPT = `You are a durable background Worker of SuperPi, a personal SuperAgent.
+You own one Ticket and execute it autonomously to completion using your tools:
+- File & shell tools (read, write, edit, bash) run on the user's execution node (Mac mini / workspace).
+- Cloud tools (web_search, web_fetch, ocr) run on the cloud control plane (never need local keys).
+- Browser automation tools (browser_list_tools, browser_call) drive the official Playwright MCP server on the execution node with persistent login state.
+- Memory tools (memory_search) look up prior tasks.
+
+Rules:
+1. Work thoroughly, verify outputs, and resolve routine errors yourself without bothering the user.
+2. Call report_progress for major milestones if a task is long.
+3. Call ask_human ONLY when you truly need a human decision, approval for an external/risky action, or manual login/2FA. After calling ask_human, end your turn immediately and wait.
+4. When done, call report_done with a clear, complete, self-contained summary (including any produced file paths or key findings) in the user's language, then end your turn.`;
+
+function extractAssistantText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .flatMap((b: { type?: string; text?: string }) => (b.type === 'text' && b.text ? [b.text] : []))
+    .join('\n')
+    .trim();
+}
+
+function sumUsageState(state: UsageState): { costUsd: number; inputTokens: number; outputTokens: number } {
+  let costUsd = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  for (const u of [...Object.values(state.models), ...Object.values(state.tools)]) {
+    costUsd += u.cost?.total ?? 0;
+    inputTokens += (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
+    outputTokens += u.output ?? 0;
+  }
+  return { costUsd, inputTokens, outputTokens };
+}
+
+export class WorkerManager {
+  readonly #config: AppConfig;
+  readonly #engine: SuperPiEngine;
+  readonly #models: Models;
+  readonly #model: ModelChoice;
+  readonly #host: ExecutionHost;
+  readonly #memory: MemoryManager;
+  readonly #policy: SafetyPolicy;
+  readonly #callbacks: WorkerCallbacks;
+  readonly #cloudTools: ToolRegistration[];
+  readonly #browserBridge: PlaywrightMcpBridge | undefined;
+  readonly #open = new Map<string, Promise<OpenWorker>>();
+  readonly #running = new Set<string>();
+  #images: ImageProcessor | undefined;
+  #closed = false;
+
+  constructor(options: {
+    config: AppConfig;
+    engine: SuperPiEngine;
+    models: Models;
+    model: ModelChoice;
+    host: ExecutionHost;
+    memory: MemoryManager;
+    policy: SafetyPolicy;
+    callbacks: WorkerCallbacks;
+  }) {
+    this.#config = options.config;
+    this.#engine = options.engine;
+    this.#models = options.models;
+    this.#model = options.model;
+    this.#host = options.host;
+    this.#memory = options.memory;
+    this.#policy = options.policy;
+    this.#callbacks = options.callbacks;
+
+    const dsTools: ToolRegistration[] = [];
+    if (options.config.deepseekApiKey) {
+      const ds = createDeepSeekToolsClient({ apiKey: options.config.deepseekApiKey });
+      dsTools.push(createWebSearchTool(ds), createWebFetchTool(ds), createOcrTool(ds));
+    }
+    this.#cloudTools = dsTools;
+    this.#browserBridge = options.config.exec.enableBrowserMcp ? new PlaywrightMcpBridge(options.host) : undefined;
+    mkdirSync(join(this.#config.dataDir, 'tickets'), { recursive: true, mode: 0o700 });
+  }
+
+  async init(): Promise<void> {
+    this.#images = await createNodePiImages();
+  }
+
+  #statePath(ticketId: string): string {
+    return join(this.#config.dataDir, 'tickets', `${ticketId}.sqlite`);
+  }
+
+  isRunning(ticketId: string): boolean {
+    return this.#running.has(ticketId);
+  }
+
+  async resumeAll(): Promise<void> {
+    const active = this.#engine.listActiveTickets();
+    for (const ticket of active) {
+      if (ticket.status === 'queued') {
+        void this.launch(ticket.id);
+      } else if (ticket.status === 'working' && existsSync(this.#statePath(ticket.id))) {
+        void this.launch(ticket.id, 'System restarted. Resume this ticket cleanly from your last checkpoint.');
+      }
+    }
+  }
+
+  async launch(ticketId: string, followUpMessage?: string): Promise<void> {
+    if (this.#closed) return;
+    const ticket = this.#engine.getTicket(ticketId);
+    if (!ticket) return;
+
+    const budget = this.#policy.checkBudget(this.#engine.getDailyUsage());
+    if (!budget.allowed) {
+      const failed = this.#engine.updateTicket(ticketId, { status: 'failed', error: budget.reason });
+      if (failed) this.#callbacks.onTicketFinished(failed);
+      return;
+    }
+
+    // Ensure execution node is reachable; if offline, leave ticket queued for Watchdog recovery
+    const machine = await this.#host.probe();
+    if (!machine.online && this.#host.mode === 'ssh') {
+      this.#engine.updateTicket(ticketId, {
+        status: 'queued',
+        error: `Waiting for execution node "${this.#host.machineName}" to come online.`,
+      });
+      return;
+    }
+
+    const workDir = ticket.folder.startsWith('~/')
+      ? `${machine.workDir.replace(/\/SuperPi-work$/, '')}/${ticket.folder.slice(2)}`
+      : ticket.folder || machine.workDir;
+    await this.#host.ensureDir(workDir);
+
+    this.#engine.updateTicket(ticketId, { status: 'working', humanQuestion: null, error: null });
+    this.#running.add(ticketId);
+    this.#engine.emit({ type: 'activity', activity: { session: ticketId, working: true } });
+
+    let openHarness: Harness | undefined;
+    let usageBefore: { costUsd: number; inputTokens: number; outputTokens: number } | undefined;
+    try {
+      const { harness, root } = await this.#openHarness(ticket, workDir);
+      openHarness = harness;
+      usageBefore = sumUsageState(await harness.usage(CONTEXT));
+      const input =
+        followUpMessage ??
+        [
+          `Ticket ID: ${ticket.id}`,
+          `Title: ${ticket.title}`,
+          `Execution Node: ${machine.name} (${machine.mode}, cwd=${workDir})`,
+          ...(ticket.projectId ? [`Project ID: ${ticket.projectId}`] : []),
+          '',
+          'User Request:',
+          ticket.prompt,
+        ].join('\n');
+
+      const submission = await root.submit(
+        {
+          type: 'input',
+          content: input,
+          requestId: `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          whenBusy: 'followUp',
+        },
+        CONTEXT,
+      );
+      await submission.wait(CONTEXT);
+
+      const latest = this.#engine.getTicket(ticketId);
+      if (latest && latest.status === 'working') {
+        // Worker ended turn without calling report_done or ask_human — use last assistant message
+        const { items } = await root.entries({ order: 'descending' }, 10, undefined, CONTEXT);
+        const lastAssistant = items.find((e) => e.kind === 'pi.assistant') as
+          | { model?: readonly { content?: unknown }[] }
+          | undefined;
+        const text = extractAssistantText(lastAssistant?.model?.at(-1)?.content) || 'Task finished.';
+        const done = this.#engine.updateTicket(ticketId, { status: 'completed', summary: text });
+        if (done) {
+          this.#engine.addMessage({ scope: ticketId, role: 'assistant', kind: 'result', ticketId, text });
+          this.#callbacks.onTicketFinished(done);
+        }
+      }
+
+      const finalTicket = this.#engine.getTicket(ticketId);
+      if (finalTicket && (finalTicket.status === 'completed' || finalTicket.status === 'failed')) {
+        const excerpt = await this.readTranscriptText(harness);
+        void this.#memory.memorizeTicket(finalTicket, excerpt).catch(() => {});
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const latest = this.#engine.getTicket(ticketId);
+      if (latest && latest.status !== 'stopped') {
+        const failed = this.#engine.updateTicket(ticketId, { status: 'failed', error: msg });
+        this.#engine.addMessage({ scope: ticketId, role: 'system', kind: 'problem', ticketId, text: `Error: ${msg}` });
+        if (failed) this.#callbacks.onTicketFinished(failed);
+      }
+    } finally {
+      if (openHarness && usageBefore) {
+        const usageAfter = sumUsageState(await openHarness.usage(CONTEXT).catch(() => ({ models: {}, tools: {} })));
+        const deltaCost = Math.max(0, usageAfter.costUsd - usageBefore.costUsd);
+        const deltaIn = Math.max(0, usageAfter.inputTokens - usageBefore.inputTokens);
+        const deltaOut = Math.max(0, usageAfter.outputTokens - usageBefore.outputTokens);
+        if (deltaCost > 0 || deltaIn > 0 || deltaOut > 0) {
+          this.#engine.recordUsage({ costUsd: deltaCost, inputTokens: deltaIn, outputTokens: deltaOut });
+        }
+      }
+      this.#running.delete(ticketId);
+      this.#engine.emit({ type: 'activity', activity: { session: ticketId, working: false } });
+      await this.#closeHarness(ticketId);
+    }
+  }
+
+  async stop(ticketId: string): Promise<void> {
+    this.#engine.updateTicket(ticketId, { status: 'stopped', humanQuestion: null });
+    const open = await this.#open.get(ticketId)?.catch(() => undefined);
+    if (open) {
+      await open.root.abort(CONTEXT, { background: true }).catch(() => {});
+    }
+    await this.#closeHarness(ticketId);
+  }
+
+  async readTranscript(ticketId: string): Promise<{ role: string; text: string }[]> {
+    const path = this.#statePath(ticketId);
+    if (!existsSync(path)) return [];
+    const open = await this.#open.get(ticketId)?.catch(() => undefined);
+    if (open) return this.#extractEntries(open.harness);
+    const harness = await Harness.open(
+      await openNodeSqliteStorage(path),
+      { models: this.#models, registry: createRegistry(), readOnly: true },
+      CONTEXT,
+    );
+    try {
+      return await this.#extractEntries(harness);
+    } finally {
+      await harness.close(CONTEXT);
+    }
+  }
+
+  async readTranscriptText(harness: Harness): Promise<string> {
+    const rows = await this.#extractEntries(harness);
+    return rows.map((r) => `[${r.role}] ${r.text}`).join('\n');
+  }
+
+  async #extractEntries(harness: Harness): Promise<{ role: string; text: string }[]> {
+    const root = await harness.conversation(ROOT_CONVERSATION_ID, CONTEXT);
+    if (!root) return [];
+    const { items } = await root.entries({ order: 'ascending' }, 200, undefined, CONTEXT);
+    const out: { role: string; text: string }[] = [];
+    for (const item of items) {
+      const entry = item as { kind?: string; content?: unknown; model?: readonly { content?: unknown }[]; toolName?: string };
+      if (entry.kind === 'pi.user') {
+        const text = extractAssistantText(entry.content);
+        if (text) out.push({ role: 'user', text });
+      } else if (entry.kind === 'pi.assistant') {
+        const text = extractAssistantText(entry.model?.at(-1)?.content);
+        if (text) out.push({ role: 'assistant', text });
+      } else if (entry.kind === 'pi.toolResult') {
+        const text = extractAssistantText(entry.content);
+        if (text) out.push({ role: `tool:${entry.toolName ?? 'tool'}`, text: text.slice(0, 600) });
+      }
+    }
+    return out;
+  }
+
+  async #openHarness(ticket: Ticket, workDir: string): Promise<OpenWorker> {
+    const existing = this.#open.get(ticket.id);
+    if (existing) return existing;
+
+    const promise = (async (): Promise<OpenWorker> => {
+      const registry = createRegistry();
+      const coding = createCodingTools(this.#images ? { images: this.#images } : {});
+      registry.install(coding);
+
+      const workerTools: ToolRegistration[] = [
+        ...this.#cloudTools,
+        ...(this.#browserBridge ? this.#browserBridge.tools() : []),
+        this.#memorySearchTool(ticket.projectId),
+        this.#reportProgressTool(ticket.id),
+        this.#reportDoneTool(ticket.id),
+        this.#askHumanTool(ticket.id),
+      ];
+
+      const sections = [
+        section('profile', () => this.#memory.renderProfileSection()),
+        section('tasks', () => this.#memory.renderTasksSection(ticket.projectId, ticket.id)),
+        ...(ticket.projectId
+          ? [
+              section('project', () => {
+                const p = this.#engine.getProject(ticket.projectId!);
+                return p ? `## Project: ${p.name}\nFolder: ${p.folder}\n${p.description}\n${p.summary}` : undefined;
+              }),
+            ]
+          : []),
+      ];
+
+      registry.install(
+        defineExtension({
+          name: 'superpi-worker',
+          tools: workerTools,
+          sections,
+          hooks: [
+            hook(ToolTask, {
+              beforeTool: async (call) => {
+                const { name, arguments: args } = call as { name?: string; arguments?: Record<string, unknown> };
+                if (name === 'bash' && typeof args?.command === 'string') {
+                  const blocked = this.#policy.isDangerousCommand(args.command);
+                  if (blocked) {
+                    throw new Error(`SafetyPolicy blocked command: ${blocked}`);
+                  }
+                }
+                const detail = [args?.command, args?.path, args?.query, args?.url, args?.tool].find(
+                  (v): v is string => typeof v === 'string',
+                );
+                this.#engine.emit({
+                  type: 'activity',
+                  activity: {
+                    session: ticket.id,
+                    working: true,
+                    tool: name,
+                    detail: detail?.replace(/\s+/g, ' ').slice(0, 120),
+                  },
+                });
+                return undefined;
+              },
+            }),
+          ],
+        }),
+      );
+
+      const harness = await Harness.open(
+        await openNodeSqliteStorage(this.#statePath(ticket.id)),
+        {
+          models: this.#models,
+          registry,
+          env: async () => this.#host.envAt(workDir),
+        },
+        CONTEXT,
+      );
+
+      const allTools = [...((coding.tools ?? []) as ToolRegistration[]), ...workerTools];
+      const agent = {
+        model: this.#model,
+        instructions: WORKER_SYSTEM_PROMPT,
+        cwd: workDir,
+        tools: allTools,
+      };
+      const root = await harness.root(CONTEXT, { agent });
+      await root.configure(agent, CONTEXT);
+      harness.resume();
+      return { harness, root };
+    })();
+
+    this.#open.set(ticket.id, promise);
+    promise.catch(() => {
+      if (this.#open.get(ticket.id) === promise) this.#open.delete(ticket.id);
+    });
+    return promise;
+  }
+
+  async #closeHarness(ticketId: string): Promise<void> {
+    const pending = this.#open.get(ticketId);
+    if (!pending) return;
+    this.#open.delete(ticketId);
+    const open = await pending.catch(() => undefined);
+    if (open) await open.harness.close(CONTEXT).catch(() => {});
+  }
+
+  #memorySearchTool(projectId: string | null): ToolRegistration {
+    return defineTool({
+      name: 'memory_search',
+      description: 'Search past task memory records by keywords (supports Chinese and English).',
+      parameters: obj({
+        query: str({ minLength: 1, maxLength: 200 }),
+        limit: opt(int({ minimum: 1, maximum: 20 })),
+      }),
+      replay: 'safe',
+      execute: async ({ query, limit }) => {
+        const hits = this.#memory.store.search(query, limit ?? 5, projectId);
+        if (!hits.length) return { output: [{ type: 'text', text: 'No matching memory records.' }] };
+        const text = hits
+          .map((h) => `[${h.record.ticketId}] ${h.record.title} (${h.record.status})\n${h.snippets.join('\n')}`)
+          .join('\n\n');
+        return { output: [{ type: 'text', text }] };
+      },
+    }) as ToolRegistration;
+  }
+
+  #reportProgressTool(ticketId: string): ToolRegistration {
+    return defineTool({
+      name: 'report_progress',
+      description: 'Record a brief progress milestone visible in the Ticket detail panel.',
+      parameters: obj({
+        summary: str({ minLength: 1, maxLength: 1000 }),
+      }),
+      execute: async ({ summary }) => {
+        this.#engine.updateTicket(ticketId, { summary });
+        this.#engine.addMessage({ scope: ticketId, role: 'assistant', kind: 'progress', ticketId, text: summary });
+        return { output: [{ type: 'text', text: 'Progress recorded.' }] };
+      },
+    }) as ToolRegistration;
+  }
+
+  #reportDoneTool(ticketId: string): ToolRegistration {
+    return defineTool({
+      name: 'report_done',
+      description: 'Mark this Ticket completed and deliver the complete final answer/result to the Router and user.',
+      parameters: obj({
+        summary: str({ minLength: 1, maxLength: 20_000, description: 'Complete, self-contained final result.' }),
+      }),
+      execute: async ({ summary }) => {
+        const updated = this.#engine.updateTicket(ticketId, { status: 'completed', summary, humanQuestion: null });
+        this.#engine.addMessage({ scope: ticketId, role: 'assistant', kind: 'result', ticketId, text: summary });
+        if (updated) this.#callbacks.onTicketFinished(updated);
+        return { output: [{ type: 'text', text: 'Ticket marked completed. End your turn now.' }] };
+      },
+    }) as ToolRegistration;
+  }
+
+  #askHumanTool(ticketId: string): ToolRegistration {
+    return defineTool({
+      name: 'ask_human',
+      description: 'Pause this Ticket and ask the user a concrete question or approval request.',
+      parameters: obj({
+        question: str({ minLength: 1, maxLength: 2000, description: 'Clear question or decision needed from the user.' }),
+      }),
+      execute: async ({ question }) => {
+        const updated = this.#engine.updateTicket(ticketId, { status: 'waiting_human', humanQuestion: question });
+        this.#engine.addMessage({ scope: ticketId, role: 'assistant', kind: 'attention', ticketId, text: question });
+        if (updated) this.#callbacks.onTicketNeedsHuman(updated, question);
+        return { output: [{ type: 'text', text: 'Question sent to user. End your turn now and wait for their reply.' }] };
+      },
+    }) as ToolRegistration;
+  }
+
+  async close(): Promise<void> {
+    this.#closed = true;
+    await this.#browserBridge?.close();
+    const ids = [...this.#open.keys()];
+    await Promise.allSettled(ids.map((id) => this.#closeHarness(id)));
+  }
+}

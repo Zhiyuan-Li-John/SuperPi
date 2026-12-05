@@ -1,0 +1,118 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { SuperPiEngine } from '../../src/core/engine.ts';
+import { MemoryStore } from '../../src/core/memory/sqlite.ts';
+import { SafetyPolicy } from '../../src/core/policy.ts';
+
+const dirs: string[] = [];
+
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'superpi-test-'));
+  dirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (dirs.length) {
+    rmSync(dirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('SuperPiEngine', () => {
+  it('manages projects, tickets, messages, and daily usage', () => {
+    const dir = tempDir();
+    const engine = new SuperPiEngine(join(dir, 'engine.sqlite'));
+    try {
+      const project = engine.createProject({ name: '个人博客', folder: '~/blog', description: 'Astro 静态站点' });
+      expect(engine.listProjects()).toHaveLength(1);
+      expect(engine.getProject(project.id)?.name).toBe('个人博客');
+
+      const ticket = engine.createTicket({
+        projectId: project.id,
+        title: '检查仓库状态',
+        prompt: '在 Mac mini 上执行 git status',
+        machine: 'superpi-mini',
+        folder: '~/blog',
+      });
+      expect(ticket.status).toBe('queued');
+
+      engine.updateTicket(ticket.id, { status: 'completed', summary: '工作区干净' });
+      const updated = engine.getTicket(ticket.id);
+      expect(updated?.status).toBe('completed');
+      expect(updated?.summary).toBe('工作区干净');
+
+      engine.recordUsage({ costUsd: 0.012, inputTokens: 1200, outputTokens: 300 });
+      engine.recordUsage({ costUsd: 0.008, inputTokens: 800, outputTokens: 200 });
+      const usage = engine.getDailyUsage();
+      expect(usage.costUsd).toBeCloseTo(0.02);
+      expect(usage.inputTokens).toBe(2000);
+      expect(usage.outputTokens).toBe(500);
+
+      engine.addMessage({ scope: 'main', role: 'user', kind: 'chat', text: '你好' });
+      engine.addMessage({ scope: 'main', role: 'assistant', kind: 'chat', ticketId: ticket.id, text: '你好！有什么可以帮你？' });
+      expect(engine.listMessages('main', 10)).toHaveLength(2);
+    } finally {
+      engine.close();
+    }
+  });
+});
+
+describe('SafetyPolicy', () => {
+  it('blocks dangerous bash commands and enforces daily budget', () => {
+    const dir = tempDir();
+    const engine = new SuperPiEngine(join(dir, 'engine.sqlite'));
+    try {
+      const policy = new SafetyPolicy({ maxDailyCostUsd: 1.0, dryRun: false });
+
+      expect(policy.isDangerousCommand('ls -la && git status')).toBeUndefined();
+      expect(policy.isDangerousCommand('rm -rf /')).toBeDefined();
+      expect(policy.isDangerousCommand('shutdown -h now')).toBeDefined();
+      expect(policy.isDangerousCommand('mkfs.ext4 /dev/sda1')).toBeDefined();
+
+      expect(policy.checkBudget(engine.getDailyUsage()).allowed).toBe(true);
+      engine.recordUsage({ costUsd: 1.05, inputTokens: 10000, outputTokens: 5000 });
+      expect(policy.checkBudget(engine.getDailyUsage()).allowed).toBe(false);
+    } finally {
+      engine.close();
+    }
+  });
+});
+
+describe('MemoryStore', () => {
+  it('stores notes, task records, supports CJK search, and marks consolidation', () => {
+    const dir = tempDir();
+    const store = new MemoryStore(join(dir, 'memory.sqlite'));
+    try {
+      const note = store.addNote('回复尽量简洁，优先使用中文');
+      expect(store.listNotes(true)).toHaveLength(1);
+
+      store.saveRecord({
+        ticketId: 'ticket-1',
+        projectId: null,
+        title: '配置 Mac mini 节点',
+        status: 'done',
+        line: '已通过 Tailscale 连接 M1 Mac mini 并启用 Playwright MCP',
+        record: '使用 pi-env SSH 连接 superpi-mini，浏览器持久化目录 ~/.local/share/superpi/browser。',
+        person: '主力执行节点为 M1 Mac mini (superpi-mini)',
+        updatedAt: new Date().toISOString(),
+      });
+
+      const zhHits = store.search('Tailscale 浏览器', 5);
+      expect(zhHits).toHaveLength(1);
+      expect(zhHits[0]!.record.ticketId).toBe('ticket-1');
+
+      const pending = store.pendingConsolidation();
+      expect(pending.notes.map((n) => n.id)).toEqual([note.id]);
+      expect(pending.observations.map((o) => o.ticketId)).toEqual(['ticket-1']);
+
+      store.markConsolidated('- 语言：中文\n- 节点：superpi-mini', [note.id], ['ticket-1']);
+      expect(store.getProfile()?.text).toContain('superpi-mini');
+      expect(store.listNotes(true)).toHaveLength(0);
+      expect(store.pendingConsolidation().observations).toHaveLength(0);
+    } finally {
+      store.close();
+    }
+  });
+});

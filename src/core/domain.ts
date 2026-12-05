@@ -1,0 +1,67 @@
+export type TicketStatus =
+  | 'queued'
+  | 'working'
+  | 'waiting_human'
+  | 'completed'
+  | 'failed'
+  | 'stopped';
+
+export type Project = {
+  id: string;
+  name: string;
+  description: string;
+  folder: string;
+  summary: string;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type Ticket = {
+  id: string;
+  title: string;
+  prompt: string;
+  status: TicketStatus;
+  projectId: string | null;
+  parentIds: string[];
+  machine: string;
+  folder: string;
+  summary: string;
+  humanQuestion: string | null;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+export type MessageKind = 'chat' | 'ack' | 'result' | 'problem' | 'attention' | 'progress';
+
+export type ChatMessage = {
+  id: string;
+  scope: string; // 'main' or ticketId
+  role: 'user' | 'assistant' | 'system';
+  kind: MessageKind;
+  ticketId: string | null;
+  text: string;
+  createdAt: string;
+};
+
+export type DailyUsage = {
+  day: string; // YYYY-MM-DD (UTC)
+  costUsd: number;
+  inputTokens: number;
+  outputTokens: number;
+};
+
+export type AgentActivity = {
+  session: string;
+  working: boolean;
+  tool?: string;
+  detail?: string;
+};
+
+export type RuntimeEvent =
+  | { type: 'message'; message: ChatMessage }
+  | { type: 'ticket'; ticket: Ticket }
+  | { type: 'project'; project: Project }
+  | { type: 'activity'; activity: AgentActivity }
+  | { type: 'memory_updated' }
+  | { type: 'usage'; usage: DailyUsage };
