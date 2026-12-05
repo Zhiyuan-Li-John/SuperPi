@@ -1,0 +1,47 @@
+# Gitleaks configuration for SuperPi (Public repository)
+title = "SuperPi Secret Leak Protection"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "superpi-gcp-api-key"
+description = "Google / Gemini API Key"
+regex = '''AIza[0-9A-Za-z\-_]{35}'''
+tags = ["key", "google", "gemini"]
+
+[[rules]]
+id = "superpi-openai-anthropic-key"
+description = "OpenAI / Anthropic API Key"
+regex = '''sk-(?:proj-|ant-api\d+-)?[A-Za-z0-9\-_]{20,}'''
+tags = ["key", "llm"]
+
+[[rules]]
+id = "superpi-private-key-header"
+description = "Private Key Material"
+regex = '''-----BEGIN (?:OPENSSH|RSA|EC|DSA|PGP) PRIVATE KEY-----'''
+tags = ["key", "private"]
+
+[[rules]]
+id = "superpi-hardcoded-lan-ip"
+description = "Hardcoded LAN IP address (use Tailscale hostname or env var instead)"
+regex = '''\b192\.168\.\d{1,3}\.\d{1,3}\b'''
+tags = ["network", "ip"]
+
+[[rules]]
+id = "superpi-hardcoded-tailnet-ip"
+description = "Hardcoded Tailscale CGNAT IP (use MagicDNS hostname or env var instead)"
+regex = '''\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b'''
+tags = ["network", "ip"]
+
+[allowlist]
+description = "Allow template placeholders and security documentation examples"
+paths = [
+  '''^\.env\.example$''',
+  '''^\.gitleaks\.toml$''',
+  '''^SECURITY\.md$''',
+]
+regexes = [
+  '''REPLACE_ME''',
+  '''your_.*_here''',
+]

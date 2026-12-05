@@ -1,0 +1,78 @@
+# === SuperPi Security-First .gitignore ===
+# NEVER commit real secrets, credentials, browser sessions, or runtime state.
+
+# Environment files (only .env.example is allowed)
+.env
+.env.*
+!.env.example
+*.env
+!*.env.example
+
+# Secrets, keys, certificates, cloud credentials
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.crt
+id_rsa*
+id_ed25519*
+*secret*
+*secrets*
+!*secrets*.sh
+*credential*
+*credentials*
+*token*
+gcp-*.json
+service-account*.json
+application_default_credentials.json
+.ssh/
+
+# Browser automation profiles, cookies, login state
+*cookie*
+*cookies*
+*storageState*
+*storage_state*
+*auth_state*
+browser-data/
+browser-profile/
+user-data-dir/
+playwright/.auth/
+.playwright/
+
+# Runtime databases, checkpoints, logs, artifacts
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.log
+logs/
+data/
+tmp/
+.tmp/
+screenshots/
+
+# OS & editor junk
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Language / build caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+node_modules/
+dist/
+build/
+.cache/
