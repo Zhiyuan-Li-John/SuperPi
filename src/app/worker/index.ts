@@ -308,23 +308,32 @@ export class WorkerManager {
         createdAt?: number | string;
         timestamp?: number;
         content?: unknown;
-        model?: readonly { content?: unknown; timestamp?: number }[];
+        model?: readonly {
+          content?: unknown;
+          timestamp?: number;
+          toolName?: string;
+          toolCallId?: string;
+          isError?: boolean;
+        }[];
         toolName?: string;
         toolCallId?: string;
         isError?: boolean;
       };
       const baseId = String(entry.id ?? idx++);
+      const firstModel = entry.model?.[0];
       const at =
-        typeof entry.timestamp === 'number'
-          ? entry.timestamp
-          : typeof entry.createdAt === 'number'
-            ? entry.createdAt
-            : typeof entry.createdAt === 'string'
-              ? Date.parse(entry.createdAt) || Date.now()
-              : Date.now();
+        typeof firstModel?.timestamp === 'number'
+          ? firstModel.timestamp
+          : typeof entry.timestamp === 'number'
+            ? entry.timestamp
+            : typeof entry.createdAt === 'number'
+              ? entry.createdAt
+              : typeof entry.createdAt === 'string'
+                ? Date.parse(entry.createdAt) || Date.now()
+                : Date.now();
 
       if (entry.kind === 'pi.user') {
-        const raw = extractAssistantText(entry.content);
+        const raw = extractAssistantText(firstModel?.content ?? entry.content);
         if (!raw) continue;
         // Strip internal bootstrap header on the first Worker prompt so user sees their clean request
         const marker = '\n\nUser Request:\n';
@@ -362,15 +371,18 @@ export class WorkerManager {
           }
         }
       } else if (entry.kind === 'pi.toolResult') {
-        if (entry.toolName === 'report_done' || entry.toolName === 'ask_human') continue;
-        const text = extractAssistantText(entry.content);
+        const toolName = firstModel?.toolName ?? entry.toolName ?? 'tool';
+        if (toolName === 'report_done' || toolName === 'ask_human') continue;
+        const text = extractAssistantText(firstModel?.content ?? entry.content);
+        const isError = firstModel?.isError ?? entry.isError;
+        const callId = firstModel?.toolCallId ?? entry.toolCallId;
         out.push({
           id: `${baseId}:tr`,
           kind: 'result',
-          tool: entry.toolName ?? 'tool',
+          tool: toolName,
           text: text.slice(0, 6000),
-          ...(entry.isError ? { isError: true } : {}),
-          ...(typeof entry.toolCallId === 'string' ? { callId: entry.toolCallId } : {}),
+          ...(isError ? { isError: true } : {}),
+          ...(typeof callId === 'string' ? { callId } : {}),
           at,
         });
       }
