@@ -370,7 +370,7 @@ export class WorkerManager {
             }
           }
         }
-      } else if (entry.kind === 'pi.toolResult') {
+      } else if (entry.kind === 'pi.tool-result') {
         const toolName = firstModel?.toolName ?? entry.toolName ?? 'tool';
         if (toolName === 'report_done' || toolName === 'ask_human') continue;
         const text = extractAssistantText(firstModel?.content ?? entry.content);
