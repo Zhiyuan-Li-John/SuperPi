@@ -36,6 +36,14 @@ type OpenWorker = {
   root: Conversation;
 };
 
+export type TranscriptRow =
+  | { id: string; kind: 'user'; text: string; at: number }
+  | { id: string; kind: 'thinking'; text: string; at: number }
+  | { id: string; kind: 'said'; text: string; at: number }
+  | { id: string; kind: 'call'; tool: string; args: string; callId?: string; at: number }
+  | { id: string; kind: 'result'; tool: string; text: string; isError?: boolean; callId?: string; at: number }
+  | { id: string; kind: 'reply'; text: string; question?: string; state?: string; at: number };
+
 export type WorkerCallbacks = {
   onTicketFinished: (ticket: Ticket) => void;
   onTicketNeedsHuman: (ticket: Ticket, question: string) => void;
@@ -256,7 +264,7 @@ export class WorkerManager {
     await this.#closeHarness(ticketId);
   }
 
-  async readTranscript(ticketId: string): Promise<{ role: string; text: string }[]> {
+  async readTranscript(ticketId: string): Promise<TranscriptRow[]> {
     const path = this.#statePath(ticketId);
     if (!existsSync(path)) return [];
     const open = await this.#open.get(ticketId)?.catch(() => undefined);
@@ -275,25 +283,96 @@ export class WorkerManager {
 
   async readTranscriptText(harness: Harness): Promise<string> {
     const rows = await this.#extractEntries(harness);
-    return rows.map((r) => `[${r.role}] ${r.text}`).join('\n');
+    return rows
+      .map((r) => {
+        if (r.kind === 'user') return `[user] ${r.text}`;
+        if (r.kind === 'said' || r.kind === 'reply') return `[assistant] ${r.text}`;
+        if (r.kind === 'call') return `[tool:${r.tool}] ${r.args.slice(0, 300)}`;
+        if (r.kind === 'result') return `[tool_result:${r.tool}] ${r.text.slice(0, 600)}`;
+        return '';
+      })
+      .filter(Boolean)
+      .join('\n');
   }
 
-  async #extractEntries(harness: Harness): Promise<{ role: string; text: string }[]> {
+  async #extractEntries(harness: Harness): Promise<TranscriptRow[]> {
     const root = await harness.conversation(ROOT_CONVERSATION_ID, CONTEXT);
     if (!root) return [];
-    const { items } = await root.entries({ order: 'ascending' }, 200, undefined, CONTEXT);
-    const out: { role: string; text: string }[] = [];
+    const { items } = await root.entries({ order: 'ascending' }, 400, undefined, CONTEXT);
+    const out: TranscriptRow[] = [];
+    let idx = 0;
     for (const item of items) {
-      const entry = item as { kind?: string; content?: unknown; model?: readonly { content?: unknown }[]; toolName?: string };
+      const entry = item as {
+        id?: number | string;
+        kind?: string;
+        createdAt?: number | string;
+        timestamp?: number;
+        content?: unknown;
+        model?: readonly { content?: unknown; timestamp?: number }[];
+        toolName?: string;
+        toolCallId?: string;
+        isError?: boolean;
+      };
+      const baseId = String(entry.id ?? idx++);
+      const at =
+        typeof entry.timestamp === 'number'
+          ? entry.timestamp
+          : typeof entry.createdAt === 'number'
+            ? entry.createdAt
+            : typeof entry.createdAt === 'string'
+              ? Date.parse(entry.createdAt) || Date.now()
+              : Date.now();
+
       if (entry.kind === 'pi.user') {
-        const text = extractAssistantText(entry.content);
-        if (text) out.push({ role: 'user', text });
+        const raw = extractAssistantText(entry.content);
+        if (!raw) continue;
+        // Strip internal bootstrap header on the first Worker prompt so user sees their clean request
+        const marker = '\n\nUser Request:\n';
+        const markerIdx = raw.indexOf(marker);
+        const clean = markerIdx >= 0 ? raw.slice(markerIdx + marker.length).trim() : raw;
+        if (clean) out.push({ id: `${baseId}:u`, kind: 'user', text: clean, at });
       } else if (entry.kind === 'pi.assistant') {
-        const text = extractAssistantText(entry.model?.at(-1)?.content);
-        if (text) out.push({ role: 'assistant', text });
+        const lastModel = entry.model?.at(-1);
+        const msgAt = typeof lastModel?.timestamp === 'number' ? lastModel.timestamp : at;
+        const blocks = Array.isArray(lastModel?.content) ? lastModel.content : [];
+        let part = 0;
+        for (const block of blocks) {
+          if (!block || typeof block !== 'object') continue;
+          const b = block as Record<string, unknown>;
+          if (b.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim()) {
+            out.push({ id: `${baseId}:t${part++}`, kind: 'thinking', text: b.thinking.trim(), at: msgAt });
+          } else if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
+            out.push({ id: `${baseId}:s${part++}`, kind: 'said', text: b.text.trim(), at: msgAt });
+          } else if (b.type === 'toolCall' && typeof b.name === 'string') {
+            const argsObj = (b.arguments && typeof b.arguments === 'object' ? b.arguments : {}) as Record<string, unknown>;
+            if (b.name === 'report_done' && typeof argsObj.summary === 'string') {
+              out.push({ id: `${baseId}:r${part++}`, kind: 'reply', text: argsObj.summary, state: 'completed', at: msgAt });
+            } else if (b.name === 'ask_human' && typeof argsObj.question === 'string') {
+              out.push({ id: `${baseId}:q${part++}`, kind: 'reply', text: '', question: argsObj.question, state: 'waiting_human', at: msgAt });
+            } else {
+              out.push({
+                id: `${baseId}:c${part++}`,
+                kind: 'call',
+                tool: b.name,
+                args: JSON.stringify(argsObj),
+                ...(typeof b.id === 'string' ? { callId: b.id } : {}),
+                at: msgAt,
+              });
+            }
+          }
+        }
       } else if (entry.kind === 'pi.toolResult') {
+        if (entry.toolName === 'report_done' || entry.toolName === 'ask_human') continue;
         const text = extractAssistantText(entry.content);
-        if (text) out.push({ role: `tool:${entry.toolName ?? 'tool'}`, text: text.slice(0, 600) });
+        out.push({
+          id: `${baseId}:tr`,
+          kind: 'result',
+          tool: entry.toolName ?? 'tool',
+          text: text.slice(0, 6000),
+          ...(entry.isError ? { isError: true } : {}),
+          ...(typeof entry.toolCallId === 'string' ? { callId: entry.toolCallId } : {}),
+          at,
+        });
       }
     }
     return out;

@@ -72,6 +72,8 @@ export class SuperPiRouter {
   #root: Conversation | undefined;
   #queue: Promise<void> = Promise.resolve();
   #repliedThisTurn = false;
+  #activeScope = 'main';
+  #activeProjectId: string | null = null;
 
   constructor(options: {
     config: AppConfig;
@@ -126,45 +128,54 @@ export class SuperPiRouter {
   }
 
   /** Serializes inbound Router turns so user messages and worker reports never race. */
-  handleUserMessage(text: string): Promise<void> {
+  handleUserMessage(text: string, projectId?: string | null): Promise<void> {
     const trimmed = text.trim();
     if (!trimmed) return Promise.resolve();
-    this.#engine.addMessage({ scope: 'main', role: 'user', kind: 'chat', text: trimmed });
-    return this.#enqueue(trimmed);
+    const project = projectId ? this.#engine.getProject(projectId) : undefined;
+    const scope = project ? `project:${project.id}` : 'main';
+    this.#engine.addMessage({ scope, role: 'user', kind: 'chat', text: trimmed });
+    const prompt = project
+      ? `[ACTIVE_PROJECT: ${project.id} (${project.name}), folder=${project.folder}]\n${trimmed}`
+      : trimmed;
+    return this.#enqueue(prompt, scope, project?.id ?? null);
   }
 
   notifyWorkerFinished(ticket: Ticket): void {
+    const scope = ticket.projectId ? `project:${ticket.projectId}` : 'main';
     const payload =
       ticket.status === 'completed'
         ? `[WORKER_REPORT]\nTicket: ${ticket.id} (${ticket.title})\nStatus: completed\nResult:\n${ticket.summary}`
         : `[WORKER_REPORT]\nTicket: ${ticket.id} (${ticket.title})\nStatus: ${ticket.status}\nError:\n${ticket.error || ticket.summary}`;
-    void this.#enqueue(payload);
+    void this.#enqueue(payload, scope, ticket.projectId);
   }
 
   notifyWorkerNeedsHuman(ticket: Ticket, question: string): void {
+    const scope = ticket.projectId ? `project:${ticket.projectId}` : 'main';
     const payload = `[WORKER_NEEDS_HUMAN]\nTicket: ${ticket.id} (${ticket.title})\nQuestion:\n${question}`;
-    void this.#enqueue(payload);
+    void this.#enqueue(payload, scope, ticket.projectId);
   }
 
-  #enqueue(prompt: string): Promise<void> {
-    const next = this.#queue.then(() => this.#runTurn(prompt)).catch((err) => {
+  #enqueue(prompt: string, scope = 'main', projectId: string | null = null): Promise<void> {
+    const next = this.#queue.then(() => this.#runTurn(prompt, scope, projectId)).catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
-      this.#engine.addMessage({ scope: 'main', role: 'system', kind: 'problem', text: `Router error: ${msg}` });
+      this.#engine.addMessage({ scope, role: 'system', kind: 'problem', text: `Router error: ${msg}` });
     });
     this.#queue = next;
     return next;
   }
 
-  async #runTurn(prompt: string): Promise<void> {
+  async #runTurn(prompt: string, scope = 'main', projectId: string | null = null): Promise<void> {
     if (!this.#root) throw new Error('Router not initialized.');
     const budget = this.#policy.checkBudget(this.#engine.getDailyUsage());
     if (!budget.allowed) {
-      this.#engine.addMessage({ scope: 'main', role: 'system', kind: 'problem', text: budget.reason! });
+      this.#engine.addMessage({ scope, role: 'system', kind: 'problem', text: budget.reason! });
       return;
     }
 
     this.#repliedThisTurn = false;
-    this.#engine.emit({ type: 'activity', activity: { session: 'router', working: true } });
+    this.#activeScope = scope;
+    this.#activeProjectId = projectId;
+    this.#engine.emit({ type: 'activity', activity: { session: scope === 'main' ? 'router' : scope, working: true } });
     const usageBefore = this.#harness ? sumUsageState(await this.#harness.usage(CONTEXT)) : undefined;
     try {
       const sub = await this.#root.submit(
@@ -186,7 +197,7 @@ export class SuperPiRouter {
           | undefined;
         const text = extractText(last?.model?.at(-1)?.content);
         if (text) {
-          this.#engine.addMessage({ scope: 'main', role: 'assistant', kind: 'chat', text });
+          this.#engine.addMessage({ scope, role: 'assistant', kind: 'chat', text });
         }
       }
     } finally {
@@ -199,7 +210,7 @@ export class SuperPiRouter {
           this.#engine.recordUsage({ costUsd: deltaCost, inputTokens: deltaIn, outputTokens: deltaOut });
         }
       }
-      this.#engine.emit({ type: 'activity', activity: { session: 'router', working: false } });
+      this.#engine.emit({ type: 'activity', activity: { session: scope === 'main' ? 'router' : scope, working: false } });
     }
   }
 
@@ -239,7 +250,7 @@ export class SuperPiRouter {
         const validKinds = new Set(['chat', 'ack', 'result', 'problem', 'attention']);
         const msgKind = (kind && validKinds.has(kind) ? kind : 'chat') as 'chat' | 'ack' | 'result' | 'problem' | 'attention';
         this.#engine.addMessage({
-          scope: 'main',
+          scope: this.#activeScope,
           role: 'assistant',
           kind: msgKind,
           ticketId: ticket_id ?? null,
@@ -259,7 +270,8 @@ export class SuperPiRouter {
         project_id: opt(str({ description: 'Optional Project ID or name if this task belongs to a project.' })),
       }),
       execute: async ({ title, prompt, project_id }) => {
-        const project = project_id ? this.#engine.getProject(project_id) : undefined;
+        const effectiveProjectId = project_id || this.#activeProjectId || undefined;
+        const project = effectiveProjectId ? this.#engine.getProject(effectiveProjectId) : undefined;
         const folder = project ? project.folder : this.#host.defaultWorkDir;
         const ticket = this.#engine.createTicket({
           title,

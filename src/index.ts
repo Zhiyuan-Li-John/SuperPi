@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { BACKGROUND_CONTEXT as CONTEXT } from '@earendil-works/chord/context';
 import { createModelRegistry, resolveModelChoice } from './app/llm/openai.ts';
 import { SuperPiRouter } from './app/router/index.ts';
 import { WorkerManager } from './app/worker/index.ts';
@@ -14,7 +15,13 @@ import { Watchdog } from './core/watchdog.ts';
 import { PiEnvExecutionHost } from './env/ssh-transport.ts';
 
 const COOKIE_NAME = 'superpi_owner';
-const CLIENT_HTML_PATH = fileURLToPath(new URL('./client/index.html', import.meta.url));
+const CLIENT_DIR = fileURLToPath(new URL('./client', import.meta.url));
+const STATIC_ASSETS: Record<string, { file: string; type: string }> = {
+  '/': { file: 'index.html', type: 'text/html; charset=utf-8' },
+  '/style.css': { file: 'style.css', type: 'text/css; charset=utf-8' },
+  '/app.js': { file: 'app.js', type: 'text/javascript; charset=utf-8' },
+};
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 
 function loadOrCreateOwnerSecret(dataDir: string, explicit?: string): string {
   if (explicit) return explicit;
@@ -51,16 +58,20 @@ function parseCookies(req: IncomingMessage): Record<string, string> {
   return out;
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readRawBody(req: IncomingMessage, maxBytes = MAX_UPLOAD_BYTES): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += buf.length;
-    if (size > 1024 * 1024) throw new Error('Request body too large');
+    if (size > maxBytes) throw new Error(`Body exceeds ${Math.round(maxBytes / 1024 / 1024)} MB limit`);
     chunks.push(buf);
   }
-  const raw = Buffer.concat(chunks).toString('utf8').trim();
+  return Buffer.concat(chunks);
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const raw = (await readRawBody(req, 1024 * 1024)).toString('utf8').trim();
   if (!raw) return {};
   const parsed = JSON.parse(raw);
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -170,10 +181,11 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
         });
       }
 
-      if (method === 'GET' && url.pathname === '/') {
-        const html = readFileSync(CLIENT_HTML_PATH, 'utf8');
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-        res.end(html);
+      const asset = method === 'GET' ? STATIC_ASSETS[url.pathname] : undefined;
+      if (asset) {
+        const content = readFileSync(join(CLIENT_DIR, asset.file), 'utf8');
+        res.writeHead(200, { 'content-type': asset.type, 'cache-control': 'no-store' });
+        res.end(content);
         return;
       }
 
@@ -181,11 +193,20 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
         const body = await readJsonBody(req);
         const token = typeof body.token === 'string' ? body.token.trim() : '';
         if (!token || !safeEqual(token, ownerSecret)) {
-          return sendJson(res, 401, { error: 'Invalid owner token.' });
+          return sendJson(res, 401, { error: 'Owner Token 无效，请核对后重试。' });
         }
         res.writeHead(200, {
           'content-type': 'application/json; charset=utf-8',
           'set-cookie': `${COOKIE_NAME}=${encodeURIComponent(expectedCookie)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000`,
+        });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+
+      if (method === 'POST' && url.pathname === '/api/auth/logout') {
+        res.writeHead(200, {
+          'content-type': 'application/json; charset=utf-8',
+          'set-cookie': `${COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`,
         });
         res.end(JSON.stringify({ ok: true }));
         return;
@@ -237,20 +258,120 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
       if (method === 'POST' && url.pathname === '/api/chat') {
         const body = await readJsonBody(req);
         const text = typeof body.text === 'string' ? body.text.trim() : '';
+        const projectId = typeof body.projectId === 'string' && body.projectId.trim() ? body.projectId.trim() : null;
         if (!text) return sendJson(res, 400, { error: 'text is required' });
-        void router.handleUserMessage(text);
+        if (projectId && !engine.getProject(projectId)) return sendJson(res, 404, { error: '没有这个项目' });
+        void router.handleUserMessage(text, projectId);
         return sendJson(res, 202, { ok: true });
+      }
+
+      if (method === 'POST' && url.pathname === '/api/sessions') {
+        const body = await readJsonBody(req);
+        const text = typeof body.text === 'string' ? body.text.trim() : '';
+        const projectId = typeof body.projectId === 'string' && body.projectId.trim() ? body.projectId.trim() : null;
+        if (!text) return sendJson(res, 400, { error: 'text is required' });
+        const project = projectId ? engine.getProject(projectId) : undefined;
+        const title = text.replace(/\s+/g, ' ').slice(0, 48) || '新会话';
+        const ticket = engine.createTicket({
+          title,
+          prompt: text,
+          projectId: project?.id ?? null,
+          machine: host.machineName,
+          folder: project ? project.folder : host.defaultWorkDir,
+        });
+        engine.addMessage({ scope: ticket.id, role: 'user', kind: 'chat', ticketId: ticket.id, text });
+        void workers.launch(ticket.id);
+        return sendJson(res, 201, { ticket });
       }
 
       if (method === 'POST' && url.pathname === '/api/projects') {
         const body = await readJsonBody(req);
         const name = typeof body.name === 'string' ? body.name.trim() : '';
         const description = typeof body.description === 'string' ? body.description : '';
-        if (!name) return sendJson(res, 400, { error: 'name is required' });
+        if (!name) return sendJson(res, 400, { error: '请先填写项目名称' });
         const safe = name.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]+/g, '-');
         const folder = `${host.defaultWorkDir.replace(/\/$/, '')}/projects/${safe}`;
         const project = engine.createProject({ name, description, folder });
         return sendJson(res, 201, { project });
+      }
+
+      const projectMatch = url.pathname.match(/^\/api\/projects\/([^/]+)(?:\/(messages))?$/);
+      if (projectMatch) {
+        const projectId = projectMatch[1]!;
+        const sub = projectMatch[2];
+        const project = engine.getProject(projectId);
+        if (!project) return sendJson(res, 404, { error: '没有这个项目' });
+
+        if (method === 'GET' && sub === 'messages') {
+          return sendJson(res, 200, { project, messages: engine.listMessages(`project:${project.id}`, 200) });
+        }
+        if (method === 'GET' && !sub) {
+          return sendJson(res, 200, { project });
+        }
+        if (method === 'PUT' && !sub) {
+          const body = await readJsonBody(req);
+          const description = typeof body.description === 'string' ? body.description : undefined;
+          const updated = engine.updateProject(project.id, { description });
+          return sendJson(res, 200, { project: updated });
+        }
+        if (method === 'DELETE' && !sub) {
+          engine.deleteProject(project.id);
+          return sendJson(res, 200, { ok: true });
+        }
+      }
+
+      if (url.pathname === '/api/files' || url.pathname.startsWith('/api/files/')) {
+        const status = await host.probe();
+        if (!status.online) return sendJson(res, 503, { error: `执行节点 ${host.machineName} 当前离线` });
+        await host.ensureDir(status.workDir);
+        const env = host.envAt(status.workDir);
+        const reqPath = (url.searchParams.get('path') ?? '').trim() || status.workDir;
+        const resolved = reqPath.startsWith('~/')
+          ? `${status.workDir.replace(/\/SuperPi-work$/, '')}/${reqPath.slice(2)}`
+          : reqPath;
+
+        if (method === 'GET' && url.pathname === '/api/files') {
+          const listed = await env.listDir(resolved, CONTEXT);
+          if (!listed.ok) return sendJson(res, 400, { error: listed.error.message });
+          const entries = [...listed.value].sort((a, b) => {
+            if (a.kind === 'directory' && b.kind !== 'directory') return -1;
+            if (a.kind !== 'directory' && b.kind === 'directory') return 1;
+            return a.name.localeCompare(b.name);
+          });
+          return sendJson(res, 200, { machine: status.name, path: resolved, entries });
+        }
+        if (method === 'GET' && url.pathname === '/api/files/download') {
+          const data = await env.readBinaryFile(resolved, CONTEXT);
+          if (!data.ok) return sendJson(res, 404, { error: data.error.message });
+          const name = resolved.split('/').pop() || 'file';
+          res.writeHead(200, {
+            'content-type': 'application/octet-stream',
+            'content-length': data.value.byteLength,
+            'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
+          });
+          res.end(Buffer.from(data.value));
+          return;
+        }
+        if (method === 'PUT' && url.pathname === '/api/files/upload') {
+          const buf = await readRawBody(req);
+          const written = await env.writeFile(resolved, new Uint8Array(buf), CONTEXT);
+          if (!written.ok) return sendJson(res, 400, { error: written.error.message });
+          return sendJson(res, 200, { ok: true, path: resolved, size: buf.byteLength });
+        }
+        if (method === 'POST' && url.pathname === '/api/files/rename') {
+          const body = await readJsonBody(req);
+          const from = typeof body.from === 'string' ? body.from : '';
+          const to = typeof body.to === 'string' ? body.to : '';
+          if (!from || !to) return sendJson(res, 400, { error: 'from and to are required' });
+          const renamed = await env.renameFile(from, to, CONTEXT);
+          if (!renamed.ok) return sendJson(res, 400, { error: renamed.error.message });
+          return sendJson(res, 200, { ok: true });
+        }
+        if (method === 'DELETE' && url.pathname === '/api/files') {
+          const removed = await env.remove(resolved, { recursive: true, force: true }, CONTEXT);
+          if (!removed.ok) return sendJson(res, 400, { error: removed.error.message });
+          return sendJson(res, 200, { ok: true });
+        }
       }
 
       if (method === 'PUT' && url.pathname === '/api/memory/profile') {
@@ -289,6 +410,11 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
         }
         if (method === 'POST' && action === 'stop') {
           await workers.stop(ticketId);
+          return sendJson(res, 200, { ok: true });
+        }
+        if (method === 'DELETE' && !action) {
+          await workers.stop(ticketId);
+          engine.deleteTicket(ticketId);
           return sendJson(res, 200, { ok: true });
         }
       }

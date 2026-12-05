@@ -148,6 +148,16 @@ export class SuperPiEngine {
     return updated;
   }
 
+  deleteProject(id: string): boolean {
+    const existing = this.getProject(id);
+    if (!existing) return false;
+    this.#db.prepare('DELETE FROM messages WHERE scope = ?').run(`project:${existing.id}`);
+    this.#db.prepare('UPDATE tickets SET project_id = NULL WHERE project_id = ?').run(existing.id);
+    this.#db.prepare('DELETE FROM projects WHERE id = ?').run(existing.id);
+    this.emit({ type: 'project_deleted', id: existing.id });
+    return true;
+  }
+
   // --- Tickets ---
 
   createTicket(input: {
@@ -242,6 +252,15 @@ export class SuperPiEngine {
       .run(updated.title, updated.status, updated.summary, updated.humanQuestion, updated.error, updated.updatedAt, updated.id);
     this.emit({ type: 'ticket', ticket: updated });
     return updated;
+  }
+
+  deleteTicket(id: string): boolean {
+    const existing = this.getTicket(id);
+    if (!existing) return false;
+    this.#db.prepare('DELETE FROM messages WHERE scope = ?').run(existing.id);
+    this.#db.prepare('DELETE FROM tickets WHERE id = ?').run(existing.id);
+    this.emit({ type: 'ticket_deleted', id: existing.id });
+    return true;
   }
 
   // --- Messages ---

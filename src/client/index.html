@@ -1,416 +1,232 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>SuperPi · Personal SuperAgent</title>
-  <style>
-    :root {
-      --bg: #0b0e14; --panel: #121722; --panel-2: #181f2e; --border: #242d40;
-      --text: #e6ecf5; --muted: #8a96ad; --accent: #5b8cff; --accent-2: #3b6ef5;
-      --ok: #34d399; --warn: #fbbf24; --err: #f87171;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0; height: 100vh; display: flex; flex-direction: column;
-      background: var(--bg); color: var(--text);
-      font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    }
-    header {
-      height: 52px; padding: 0 18px; border-bottom: 1px solid var(--border);
-      display: flex; align-items: center; justify-content: space-between; background: var(--panel);
-    }
-    .brand { font-weight: 700; font-size: 16px; letter-spacing: .3px; display: flex; align-items: center; gap: 10px; }
-    .pill {
-      font-size: 12px; padding: 3px 9px; border-radius: 999px; background: var(--panel-2);
-      border: 1px solid var(--border); color: var(--muted); display: inline-flex; align-items: center; gap: 6px;
-    }
-    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
-    .dot.ok { background: var(--ok); }
-    .dot.err { background: var(--err); }
-    main { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 370px; }
-    @media (max-width: 900px) { main { grid-template-columns: 1fr; } aside { display: none; } }
-    .chat-col { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border); }
-    .messages { flex: 1; overflow-y: auto; padding: 20px; display: flex; flex-direction: column; gap: 12px; }
-    .msg {
-      max-width: 82%; padding: 11px 14px; border-radius: 12px; white-space: pre-wrap; word-break: break-word;
-      border: 1px solid var(--border); background: var(--panel);
-    }
-    .msg.user { align-self: flex-end; background: #1c2a4a; border-color: #2f467a; }
-    .msg.attention { border-color: var(--warn); background: #261f12; }
-    .msg.problem { border-color: var(--err); background: #281518; }
-    .msg.result { border-color: #214f3f; background: #10241d; }
-    .msg-meta { font-size: 11px; color: var(--muted); margin-bottom: 4px; display: flex; gap: 8px; }
-    .activity-bar {
-      padding: 6px 20px; font-size: 12px; color: var(--accent); min-height: 26px;
-      border-top: 1px solid var(--border); background: var(--panel);
-    }
-    .composer {
-      padding: 12px 16px; border-top: 1px solid var(--border); background: var(--panel);
-      display: flex; gap: 10px; align-items: flex-end;
-    }
-    textarea, input {
-      background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
-      border-radius: 8px; padding: 9px 12px; font: inherit; outline: none;
-    }
-    textarea:focus, input:focus { border-color: var(--accent); }
-    .composer textarea { flex: 1; min-height: 44px; max-height: 160px; resize: vertical; }
-    button {
-      background: var(--accent); color: #fff; border: none; border-radius: 8px;
-      padding: 9px 15px; font: inherit; font-weight: 600; cursor: pointer;
-    }
-    button:hover { background: var(--accent-2); }
-    button.ghost { background: var(--panel-2); border: 1px solid var(--border); color: var(--text); font-weight: 500; }
-    button.danger { background: #7f1d1d; }
-    aside { display: flex; flex-direction: column; min-height: 0; background: var(--panel); }
-    .tabs { display: flex; border-bottom: 1px solid var(--border); }
-    .tab {
-      flex: 1; text-align: center; padding: 10px; cursor: pointer; color: var(--muted);
-      border-bottom: 2px solid transparent; font-weight: 600; font-size: 13px;
-    }
-    .tab.active { color: var(--text); border-bottom-color: var(--accent); }
-    .tab-body { flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
-    .card {
-      padding: 11px 12px; border-radius: 10px; background: var(--panel-2);
-      border: 1px solid var(--border); display: flex; flex-direction: column; gap: 6px;
-    }
-    .card-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-    .badge { font-size: 11px; padding: 2px 7px; border-radius: 6px; background: #263147; color: var(--text); }
-    .badge.working { background: #1e3a8a; color: #93c5fd; }
-    .badge.completed { background: #14532d; color: #86efac; }
-    .badge.waiting_human { background: #78350f; color: #fde68a; }
-    .badge.failed { background: #7f1d1d; color: #fca5a5; }
-    .small { font-size: 12px; color: var(--muted); }
-    .modal-bg {
-      position: fixed; inset: 0; background: rgba(0,0,0,.72); display: none;
-      align-items: center; justify-content: center; padding: 20px; z-index: 20;
-    }
-    .modal-bg.open { display: flex; }
-    .modal {
-      width: min(760px, 100%); max-height: 86vh; background: var(--panel); border: 1px solid var(--border);
-      border-radius: 12px; display: flex; flex-direction: column; overflow: hidden;
-    }
-    .modal-head { padding: 14px 16px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
-    .modal-body { padding: 16px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 10px; }
-    pre { margin: 0; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
-  </style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SuperPi</title>
+  <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <header>
-    <div class="brand">
-      <span>SuperPi</span>
-      <span class="pill" id="machine-pill"><span class="dot" id="machine-dot"></span><span id="machine-text">checking...</span></span>
-    </div>
-    <div style="display:flex;gap:8px;align-items:center">
-      <span class="pill" id="models-pill">models...</span>
-      <span class="pill" id="usage-pill">$0.00</span>
-      <button class="ghost" style="padding:5px 10px;font-size:12px" onclick="probeMachine()">Probe Node</button>
-    </div>
-  </header>
+  <!-- Warm glassmorphic Owner Token sign-in gate -->
+  <div id="sign-overlay" class="sign-overlay" hidden>
+    <form id="sign-form" class="sign machine-form">
+      <div class="sign-logo"><div class="logo"></div></div>
+      <h1>SuperPi</h1>
+      <p class="hint-text">请输入 Owner Token 解锁你的个人控制面板</p>
+      <input id="sign-token" type="password" placeholder="Owner Token" autocomplete="current-password" required>
+      <div id="sign-error" class="machine-error" hidden></div>
+      <button id="sign-submit" type="submit">进入工作台</button>
+    </form>
+  </div>
 
-  <main>
-    <section class="chat-col">
-      <div class="messages" id="messages"></div>
-      <div class="activity-bar" id="activity-bar">Idle</div>
-      <form class="composer" onsubmit="sendChat(event)">
-        <textarea id="chat-input" placeholder="直接对 SuperPi 说（Shift+Enter 换行，Enter 发送）..."></textarea>
-        <button type="submit">发送</button>
-      </form>
-    </section>
-
-    <aside>
-      <div class="tabs">
-        <div class="tab active" data-tab="tickets" onclick="switchTab('tickets')">任务</div>
-        <div class="tab" data-tab="projects" onclick="switchTab('projects')">项目</div>
-        <div class="tab" data-tab="memory" onclick="switchTab('memory')">记忆</div>
+  <!-- Left 52px slim navigation rail (super_pi layout) -->
+  <aside class="rail">
+    <div class="nav">
+      <button id="to-router" class="logo" type="button" aria-label="回到主助手对话、新建会话和最近会话" aria-haspopup="true">
+        <span id="tasks-count" class="badge" hidden></span>
+      </button>
+      <div class="flyout">
+        <div class="flyout-panel">
+          <div class="sessions above">
+            <button id="new-session" class="side-row" type="button"></button>
+          </div>
+          <h3>最近</h3>
+          <div id="sessions" class="sessions"></div>
+        </div>
       </div>
-      <div class="tab-body" id="tab-body"></div>
-    </aside>
+    </div>
+
+    <button data-panel="projects" class="rail-button" title="项目" aria-label="项目">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10.5 12 4l8 6.5V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><path d="M9.5 20v-4.5a2.5 2.5 0 0 1 5 0V20"/></svg>
+      <span id="projects-count" class="badge" hidden></span>
+    </button>
+
+    <button data-panel="machines" class="rail-button" title="设备" aria-label="设备">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+      <span id="machines-count" class="badge warn" hidden>!</span>
+    </button>
+
+    <div class="rail-space"></div>
+
+    <button data-panel="memory" class="rail-button" title="记忆" aria-label="记忆">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3z"/><path d="M5 17a3 3 0 0 1 3-3h11M9 8h6M9 11h4"/></svg>
+    </button>
+
+    <button data-panel="files" class="rail-button" title="文件" aria-label="文件">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+    </button>
+
+    <button id="avatar" data-panel="account" class="avatar" title="控制面与预算" aria-label="控制面与预算">π</button>
+  </aside>
+
+  <!-- Primary chat-first stage -->
+  <main class="chat">
+    <div class="frame">
+      <header class="top">
+        <button id="back" class="back" type="button" title="返回" aria-label="返回" hidden>
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 6l-6 6 6 6"/></svg>
+        </button>
+
+        <button id="project-pill" class="pill" type="button" title="项目说明" hidden>
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          <span></span>
+        </button>
+
+        <div id="ticket-pill" class="pill ticket-pill" hidden>
+          <span id="ticket-pill-title"></span>
+          <span id="ticket-pill-chip" class="chip"></span>
+        </div>
+
+        <div class="top-right">
+          <div id="status" class="status" hidden></div>
+          <button id="ticket-stop" class="top-action danger" type="button" hidden>停止</button>
+          <button id="ticket-delete" class="top-action" type="button" title="删除此会话" hidden>删除</button>
+        </div>
+      </header>
+
+      <div class="stage">
+        <div id="talk" class="talk waiting">
+          <!-- Ticket Worker structured conversation -->
+          <div id="session" class="scroll" hidden>
+            <div class="timeline">
+              <div id="transcript" class="steps"></div>
+              <div id="transcript-tail" class="steps"></div>
+            </div>
+          </div>
+
+          <!-- Main Assistant / Project chat timeline -->
+          <div id="scroll" class="scroll">
+            <div id="timeline" class="timeline">
+              <div id="empty" class="empty" hidden>
+                <div class="brand"><b>Super</b>Pi</div>
+                <h1>让我们从哪里开始？</h1>
+                <p hidden></p>
+              </div>
+            </div>
+            <div id="typing" class="typing" hidden><span></span><span></span><span></span></div>
+          </div>
+
+          <button id="jump" class="jump" hidden aria-label="回到底部">↓</button>
+
+          <!-- Unified floating rounded pill composer -->
+          <form id="composer" class="composer">
+            <div class="more">
+              <button id="more" class="more-button" type="button" aria-label="更多" aria-haspopup="true" aria-expanded="false">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+              </button>
+              <div id="more-menu" class="menu" hidden></div>
+              <input id="file-pick" type="file" hidden>
+            </div>
+            <textarea id="input" rows="1" placeholder="给 SuperPi 发消息" autocomplete="off"></textarea>
+            <button id="send" type="submit" aria-label="发送" disabled>
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+            </button>
+          </form>
+        </div>
+      </div>
+    </div>
   </main>
 
-  <div class="modal-bg" id="auth-modal">
-    <div class="modal" style="width:min(420px,100%)">
-      <div class="modal-head"><strong>SuperPi Owner 登录</strong></div>
-      <form class="modal-body" onsubmit="submitAuth(event)">
-        <div class="small">请输入服务器数据目录 <code>owner-token.txt</code> 中的 Owner Token：</div>
-        <input id="auth-token" type="password" placeholder="Owner token" required />
-        <div class="small" id="auth-err" style="color:var(--err)"></div>
-        <button type="submit">登录</button>
-      </form>
-    </div>
-  </div>
+  <!-- Full-page Projects board -->
+  <section id="panel-projects" class="page board" hidden>
+    <header class="board-head">
+      <h1>项目</h1>
+      <label class="board-search">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg>
+        <input id="project-search" type="search" placeholder="搜索项目…" autocomplete="off">
+      </label>
+    </header>
+    <div id="project-cards" class="board-cards"></div>
+  </section>
 
-  <div class="modal-bg" id="ticket-modal" onclick="if(event.target===this)closeTicketModal()">
-    <div class="modal">
-      <div class="modal-head">
-        <strong id="tm-title">Ticket</strong>
-        <button class="ghost" onclick="closeTicketModal()">关闭</button>
+  <!-- Full-page Execution Node & Control Plane view -->
+  <section id="panel-machines" class="page" hidden>
+    <nav class="page-side">
+      <h2>设备</h2>
+      <div id="device-groups"></div>
+    </nav>
+    <div class="page-main">
+      <div id="device-info" class="page-body"></div>
+    </div>
+  </section>
+
+  <!-- Project Info drawer -->
+  <aside id="panel-project" class="drawer" hidden>
+    <header><h2 id="project-name"></h2><button data-close aria-label="关闭">×</button></header>
+    <div id="project" class="tasks"></div>
+  </aside>
+
+  <!-- Memory drawer -->
+  <aside id="panel-memory" class="drawer" hidden>
+    <header><h2>记忆</h2><button data-close aria-label="关闭">×</button></header>
+    <div class="tasks">
+      <p class="hint-text">助手记住的关于你的事，和每个任务留下的记录。任务完成后自动整理；对助手说“记住……”会立刻生效。档案可以直接编辑。</p>
+      <form id="profile-form" class="task machine-form">
+        <div class="card-title">关于你</div>
+        <textarea id="profile-text" rows="10" placeholder="还没有内容。完成几个任务，或者直接告诉助手“记住……”。"></textarea>
+        <div class="task-foot"><span id="profile-at"></span><button type="submit">保存</button></div>
+        <div id="profile-error" class="machine-error" hidden></div>
+      </form>
+      <div id="memory-notes"></div>
+      <div id="memory-tasks"></div>
+    </div>
+  </aside>
+
+  <!-- Remote Mac mini Files drawer -->
+  <aside id="panel-files" class="drawer" hidden>
+    <header><h2>文件</h2><button data-close aria-label="关闭">×</button></header>
+    <div class="tasks">
+      <div class="files-bar">
+        <span id="files-machine-badge" class="files-machine-badge"></span>
+        <button id="files-parent" type="button" title="上一级" aria-label="上一级">↑</button>
+        <button id="files-refresh" type="button" title="刷新" aria-label="刷新">↻</button>
+        <label class="files-upload">上传<input id="files-input" type="file" multiple hidden></label>
       </div>
-      <div class="modal-body" id="tm-body"></div>
-      <form class="composer" onsubmit="sendTicketFollowup(event)">
-        <input id="tm-input" style="flex:1" placeholder="直接给这个任务的 Worker 补充说明或回答问题..." />
-        <button type="submit">发送</button>
-        <button type="button" class="danger" onclick="stopOpenTicket()">停止</button>
-      </form>
+      <div id="files-path" class="files-path"></div>
+      <div id="files-note" class="hint-text" hidden></div>
+      <div id="files-list" class="files-list"></div>
     </div>
-  </div>
+  </aside>
 
-  <script>
-    let state = { messages: [], tickets: [], projects: [], memory: { profile: null, notes: [], records: [] }, machine: null, usage: null };
-    let activeTab = 'tickets';
-    let openTicketId = null;
-    let sse = null;
+  <!-- Control Plane, Budget & Lock drawer -->
+  <aside id="panel-account" class="drawer" hidden>
+    <header><h2>控制面与预算</h2><button data-close aria-label="关闭">×</button></header>
+    <div id="account-body" class="tasks"></div>
+  </aside>
 
-    const $ = (id) => document.getElementById(id);
+  <!-- Animated interactive robot face template -->
+  <template id="bot">
+    <svg viewBox="0 0 100 100" aria-hidden="true">
+      <g class="bot-head">
+        <circle cx="50" cy="50" r="40" fill="#27272a"/>
+        <path d="M14.3 63A38 38 0 0 1 37 14.3" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="1.6" stroke-linecap="round"/>
+        <circle cx="50" cy="50" r="36" fill="#050506"/>
+        <g class="bot-face">
+          <g class="on">
+            <ellipse class="solid" cx="36" cy="46" rx="5" ry="6.8"/><ellipse class="solid" cx="64" cy="46" rx="5" ry="6.8"/>
+            <path d="M43.5 52.5q3.25 5.5 6.5 0q3.25 5.5 6.5 0"/>
+          </g>
+          <g>
+            <rect class="solid" x="24" y="35" width="15" height="9" rx="3.5"/><rect class="solid" x="61" y="35" width="15" height="9" rx="3.5"/>
+            <path d="M44.5 48q2.75 4 5.5 0q2.75 4 5.5 0M30 68h27a4.5 4.5 0 1 0-4.5-4.5M36 75h12"/>
+          </g>
+          <g>
+            <path class="solid" d="M22 35h56v4h-2v4a10 10 0 0 1-10 10h-2a10 10 0 0 1-10-10v-3h-8v3a10 10 0 0 1-10 10h-2a10 10 0 0 1-10-10v-4h-2z"/>
+            <path stroke="#050506" stroke-width="2" d="M30 41l4 5M62 41l4 5"/>
+            <path d="M41 63q9 8 18 0"/>
+          </g>
+          <g>
+            <path class="solid" transform="translate(37 33) rotate(-8)" d="M-6.5 1.5C-6.5-3.5-3.5-6.5 0-6.5S6.5-3.5 6.5 1.5C6.5 3.3 5.6 4 4.2 3.8Q0 3-4.2 3.8C-5.6 4-6.5 3.3-6.5 1.5z"/>
+            <path class="solid" transform="translate(68 37) rotate(6)" d="M-6.5 1.5C-6.5-3.5-3.5-6.5 0-6.5S6.5-3.5 6.5 1.5C6.5 3.3 5.6 4 4.2 3.8Q0 3-4.2 3.8C-5.6 4-6.5 3.3-6.5 1.5z"/>
+            <path transform="translate(57 49) rotate(12)" stroke-width="2" d="M-5.5-2.5q2.75 4.5 5.5 0q2.75 4.5 5.5 0M-2.8.3v1.9a2.8 2.8 0 0 0 5.6 0V.3"/>
+            <path class="solid" style="fill: #9a5b2e" d="M33.5 61.5h17v2.5a8.5 7 0 0 1-17 0z"/>
+            <path stroke-width="2" d="M31 59h22v5a11 9.5 0 0 1-22 0zM53 61.5h2.5a3.5 3.5 0 0 1 0 7h-3.5M30 78h24M36 54q-2.5-2.5 0-5M41 52.5h.01"/>
+          </g>
+        </g>
+      </g>
+    </svg>
+  </template>
 
-    $('chat-input').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(e); }
-    });
-
-    async function boot() {
-      const auth = await fetch('/api/auth/status').then(r => r.json());
-      if (!auth.authenticated) {
-        $('auth-modal').classList.add('open');
-        return;
-      }
-      await loadState();
-      connectSse();
-    }
-
-    async function submitAuth(e) {
-      e.preventDefault();
-      $('auth-err').textContent = '';
-      const res = await fetch('/api/auth', {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ token: $('auth-token').value.trim() }),
-      });
-      if (!res.ok) { $('auth-err').textContent = 'Token 无效'; return; }
-      $('auth-modal').classList.remove('open');
-      await loadState();
-      connectSse();
-    }
-
-    async function loadState() {
-      const res = await fetch('/api/state');
-      if (res.status === 401) { $('auth-modal').classList.add('open'); return; }
-      state = await res.json();
-      renderAll();
-    }
-
-    function connectSse() {
-      if (sse) sse.close();
-      sse = new EventSource('/api/events');
-      sse.onmessage = (ev) => {
-        const event = JSON.parse(ev.data);
-        if (event.type === 'message' && event.message.scope === 'main') {
-          state.messages.push(event.message);
-          renderMessages();
-        } else if (event.type === 'ticket') {
-          const idx = state.tickets.findIndex(t => t.id === event.ticket.id);
-          if (idx >= 0) state.tickets[idx] = event.ticket;
-          else state.tickets.unshift(event.ticket);
-          if (activeTab === 'tickets') renderTab();
-          if (openTicketId === event.ticket.id) openTicket(openTicketId);
-        } else if (event.type === 'project') {
-          const idx = state.projects.findIndex(p => p.id === event.project.id);
-          if (idx >= 0) state.projects[idx] = event.project;
-          else state.projects.unshift(event.project);
-          if (activeTab === 'projects') renderTab();
-        } else if (event.type === 'activity') {
-          const a = event.activity;
-          $('activity-bar').textContent = a.working
-            ? `[${a.session}] 正在运行${a.tool ? ` · ${a.tool}` : ''}${a.detail ? ` (${a.detail})` : ''}...`
-            : 'Idle';
-        } else if (event.type === 'memory_updated') {
-          loadState();
-        }
-      };
-    }
-
-    function renderAll() {
-      renderHeader();
-      renderMessages();
-      renderTab();
-    }
-
-    function renderHeader() {
-      const m = state.machine;
-      if (m) {
-        $('machine-dot').className = 'dot ' + (m.online ? 'ok' : 'err');
-        $('machine-text').textContent = `${m.name} (${m.mode}) · ${m.online ? '在线' : '离线'}`;
-      }
-      if (state.models) {
-        $('models-pill').textContent = `R:${state.models.router.modelId} · W:${state.models.worker.modelId}`;
-      }
-      if (state.usage) {
-        $('usage-pill').textContent = `$${state.usage.costUsd.toFixed(3)} / $${state.budgetUsd}`;
-      }
-    }
-
-    function renderMessages() {
-      const el = $('messages');
-      el.innerHTML = '';
-      for (const m of state.messages) {
-        const div = document.createElement('div');
-        div.className = `msg ${m.role} ${m.kind}`;
-        const meta = document.createElement('div');
-        meta.className = 'msg-meta';
-        meta.textContent = `${m.role === 'user' ? '你' : 'SuperPi'}${m.ticketId ? ` · #${m.ticketId.slice(0,8)}` : ''} · ${new Date(m.createdAt).toLocaleTimeString()}`;
-        const body = document.createElement('div');
-        body.textContent = m.text;
-        div.append(meta, body);
-        el.appendChild(div);
-      }
-      el.scrollTop = el.scrollHeight;
-    }
-
-    function switchTab(tab) {
-      activeTab = tab;
-      document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === tab));
-      renderTab();
-    }
-
-    function renderTab() {
-      const body = $('tab-body');
-      body.innerHTML = '';
-      if (activeTab === 'tickets') {
-        if (!state.tickets.length) { body.innerHTML = '<div class="small">暂无后台任务。直接在左侧聊天即可自动派发。</div>'; return; }
-        for (const t of state.tickets) {
-          const card = document.createElement('div');
-          card.className = 'card';
-          card.style.cursor = 'pointer';
-          card.onclick = () => openTicket(t.id);
-          card.innerHTML = `
-            <div class="card-head">
-              <strong>${escapeHtml(t.title)}</strong>
-              <span class="badge ${t.status}">${t.status}</span>
-            </div>
-            <div class="small">#${t.id.slice(0,8)} · ${escapeHtml(t.machine)}</div>
-            <div class="small">${escapeHtml((t.humanQuestion || t.summary || t.error || t.prompt).slice(0, 140))}</div>
-          `;
-          body.appendChild(card);
-        }
-      } else if (activeTab === 'projects') {
-        const form = document.createElement('form');
-        form.className = 'card';
-        form.onsubmit = createProject;
-        form.innerHTML = `
-          <strong>新建项目</strong>
-          <input id="proj-name" placeholder="项目名称" required />
-          <textarea id="proj-desc" placeholder="目标与范围说明（可选）" rows="2"></textarea>
-          <button type="submit">创建</button>
-        `;
-        body.appendChild(form);
-        for (const p of state.projects) {
-          const card = document.createElement('div');
-          card.className = 'card';
-          card.innerHTML = `<strong>${escapeHtml(p.name)}</strong><div class="small">${escapeHtml(p.folder)}</div><div class="small">${escapeHtml(p.description || '(暂无描述)')}</div>`;
-          body.appendChild(card);
-        }
-      } else if (activeTab === 'memory') {
-        const card = document.createElement('div');
-        card.className = 'card';
-        card.innerHTML = `
-          <strong>个人记忆档案（可手动编辑）</strong>
-          <textarea id="profile-text" rows="10" placeholder="这里会沉淀你的偏好、工作习惯与长期背景..."></textarea>
-          <button onclick="saveProfile()">保存档案</button>
-        `;
-        body.appendChild(card);
-        $('profile-text').value = state.memory.profile?.text ?? '';
-        for (const r of state.memory.records) {
-          const rec = document.createElement('div');
-          rec.className = 'card';
-          rec.innerHTML = `<strong>${escapeHtml(r.title)}</strong><div class="small">${escapeHtml(r.line)}</div>`;
-          body.appendChild(rec);
-        }
-      }
-    }
-
-    async function sendChat(e) {
-      e.preventDefault();
-      const input = $('chat-input');
-      const text = input.value.trim();
-      if (!text) return;
-      input.value = '';
-      await fetch('/api/chat', {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ text }),
-      });
-    }
-
-    async function probeMachine() {
-      const res = await fetch('/api/machine/probe', { method: 'POST' }).then(r => r.json());
-      state.machine = res.machine;
-      renderHeader();
-    }
-
-    async function createProject(e) {
-      e.preventDefault();
-      await fetch('/api/projects', {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ name: $('proj-name').value.trim(), description: $('proj-desc').value.trim() }),
-      });
-      await loadState();
-    }
-
-    async function saveProfile() {
-      await fetch('/api/memory/profile', {
-        method: 'PUT', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ text: $('profile-text').value }),
-      });
-      await loadState();
-    }
-
-    async function openTicket(id) {
-      openTicketId = id;
-      const data = await fetch(`/api/tickets/${id}/transcript`).then(r => r.json());
-      $('tm-title').textContent = `${data.ticket.title} (#${data.ticket.id.slice(0,8)} · ${data.ticket.status})`;
-      const body = $('tm-body');
-      body.innerHTML = '';
-      if (data.ticket.humanQuestion) {
-        const q = document.createElement('div');
-        q.className = 'card';
-        q.style.borderColor = 'var(--warn)';
-        q.innerHTML = `<strong>等待你确认：</strong><div>${escapeHtml(data.ticket.humanQuestion)}</div>`;
-        body.appendChild(q);
-      }
-      for (const entry of data.entries) {
-        const div = document.createElement('div');
-        div.className = 'card';
-        div.innerHTML = `<div class="small">${escapeHtml(entry.role)}</div><pre>${escapeHtml(entry.text)}</pre>`;
-        body.appendChild(div);
-      }
-      $('ticket-modal').classList.add('open');
-    }
-
-    function closeTicketModal() {
-      openTicketId = null;
-      $('ticket-modal').classList.remove('open');
-    }
-
-    async function sendTicketFollowup(e) {
-      e.preventDefault();
-      if (!openTicketId) return;
-      const text = $('tm-input').value.trim();
-      if (!text) return;
-      $('tm-input').value = '';
-      await fetch(`/api/tickets/${openTicketId}/message`, {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ text }),
-      });
-    }
-
-    async function stopOpenTicket() {
-      if (!openTicketId) return;
-      await fetch(`/api/tickets/${openTicketId}/stop`, { method: 'POST' });
-      closeTicketModal();
-    }
-
-    function escapeHtml(s) {
-      return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
-    }
-
-    boot();
-  </script>
+  <script src="/app.js" type="module"></script>
 </body>
 </html>
