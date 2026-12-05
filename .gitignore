@@ -56,6 +56,10 @@ tmp/
 .tmp/
 screenshots/
 
+# Local private notes (never commit personal hostnames/memos)
+docs/local/
+*.local.md
+
 # OS & editor junk
 .DS_Store
 .AppleDouble
