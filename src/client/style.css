@@ -119,7 +119,7 @@ button.pill:hover { background: #fafafa; }
 .meta span { padding: 0 4px; }
 .meta b { font-weight: 500; margin-right: 8px; }
 .row.user .meta { justify-content: flex-end; }
-.said.shown .meta { height: 22px; opacity: 1; transition-delay: .18s; }
+.said.shown .meta { height: 22px; opacity: 1; }
 .said-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; padding: 0 4px; font-size: 12px; color: var(--muted); }
 .said-foot button { color: var(--muted); }
 .said-foot button:hover { color: var(--ink); }

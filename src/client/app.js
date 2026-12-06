@@ -265,18 +265,73 @@ function jumpToMessage(msgId) {
   target.classList.add('flash');
 }
 
-// Track hovered message so sender + timestamp smoothly unfolds above it (matching super_pi)
+// Track hovered message: show sender + timestamp only after pointer rests still on a bubble for 2s, retract immediately on leave
 let pointed;
-function point(id) {
-  if (document.querySelector('.msg-menu')) return; // Freeze hover meta layout while message action menu is open
+let hoverTargetId;
+let hoverTimer = null;
+let hoverX = 0;
+let hoverY = 0;
+const HOVER_DWELL_MS = 2000;
+const HOVER_STILL_PX = 4;
+
+function setPointed(id) {
   if (id === pointed) return;
   pointed = id;
   for (const said of timeline.querySelectorAll('.said')) {
     said.classList.toggle('shown', said.dataset.id === id);
   }
 }
-timeline.addEventListener('mouseover', (event) => point(event.target.closest('.said')?.dataset.id));
-timeline.addEventListener('mouseleave', () => point());
+
+function clearHoverDwell(retract = false) {
+  if (hoverTimer) {
+    clearTimeout(hoverTimer);
+    hoverTimer = null;
+  }
+  if (retract) {
+    hoverTargetId = undefined;
+    setPointed(undefined);
+  }
+}
+
+timeline.addEventListener('pointermove', (event) => {
+  if (event.pointerType !== 'mouse') return;
+  if (document.querySelector('.msg-menu')) return;
+  const said = event.target.closest('.said');
+  const id = said?.dataset.id;
+  if (!id) {
+    clearHoverDwell(true);
+    return;
+  }
+  if (id !== hoverTargetId) {
+    clearHoverDwell(true);
+    hoverTargetId = id;
+    hoverX = event.clientX;
+    hoverY = event.clientY;
+    hoverTimer = setTimeout(() => {
+      hoverTimer = null;
+      if (!document.querySelector('.msg-menu') && hoverTargetId === id) {
+        setPointed(id);
+      }
+    }, HOVER_DWELL_MS);
+    return;
+  }
+  // Still waiting for 2s dwell: reset timer if pointer is still moving
+  if (pointed !== id && Math.hypot(event.clientX - hoverX, event.clientY - hoverY) > HOVER_STILL_PX) {
+    hoverX = event.clientX;
+    hoverY = event.clientY;
+    clearHoverDwell(false);
+    hoverTimer = setTimeout(() => {
+      hoverTimer = null;
+      if (!document.querySelector('.msg-menu') && hoverTargetId === id) {
+        setPointed(id);
+      }
+    }, HOVER_DWELL_MS);
+  }
+});
+timeline.addEventListener('pointerleave', () => clearHoverDwell(true));
+scroller.addEventListener('scroll', () => {
+  if (!document.querySelector('.msg-menu')) clearHoverDwell(true);
+});
 
 // Render Main or Project chat timeline
 function render() {
@@ -1747,7 +1802,6 @@ document.addEventListener('visibilitychange', () => {
 
     const delBtn = document.createElement('button');
     delBtn.type = 'button';
-    delBtn.className = 'danger';
     delBtn.textContent = '删除此消息';
     delBtn.onclick = async () => {
       delBtn.disabled = true;
