@@ -124,6 +124,9 @@ function markdown(source) {
 
 const day = (at) => new Date(at).toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'short' });
 const clock = (at) => new Date(at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+const moment = (at) => `${new Date(at).toLocaleDateString('zh-CN', { month: 'long', day: 'numeric' })} ${clock(at)}`;
+const ASSISTANT = 'SuperPi';
+const PERSON = '你';
 const ago = (at) => {
   const m = Math.max(0, (Date.now() - Date.parse(at)) / 60000);
   if (m < 1) return '刚刚';
@@ -259,6 +262,18 @@ function jumpToMessage(msgId) {
   target.classList.add('flash');
 }
 
+// Track hovered message so sender + timestamp smoothly unfolds above it (matching super_pi)
+let pointed;
+function point(id) {
+  if (id === pointed) return;
+  pointed = id;
+  for (const said of timeline.querySelectorAll('.said')) {
+    said.classList.toggle('shown', said.dataset.id === id);
+  }
+}
+timeline.addEventListener('mouseover', (event) => point(event.target.closest('.said')?.dataset.id));
+timeline.addEventListener('mouseleave', () => point());
+
 // Render Main or Project chat timeline
 function render() {
   const talk = $('talk');
@@ -299,7 +314,7 @@ function render() {
   for (const msg of messages) {
     const d = day(msg.createdAt);
     if (d !== lastDay) {
-      nodes.push(el('div', 'day', `${(lastDay = d)} ${clock(msg.createdAt)}`));
+      nodes.push(el('div', 'day', (lastDay = d)));
     }
     if (msg.role === 'system' && msg.kind === 'problem') {
       const noteEl = el('div', 'note', escape(msg.text));
@@ -311,7 +326,13 @@ function render() {
     if (msg.role === 'user') {
       const row = el('div', 'row user');
       row.dataset.msgId = msg.id;
-      row.append(el('div', 'bubble', escape(msg.text)));
+      const said = el('div', `said${msg.id === pointed ? ' shown' : ''}`);
+      said.dataset.id = msg.id;
+      said.append(
+        el('div', 'meta', `<span><b>${escape(PERSON)}</b>${moment(msg.createdAt)}</span>`),
+        el('div', 'bubble', escape(msg.text)),
+      );
+      row.append(said);
       nodes.push(row);
       continue;
     }
@@ -329,7 +350,9 @@ function render() {
 
     const row = el('div', 'row agent');
     row.dataset.msgId = msg.id;
-    const said = el('div', `said${isAckCard ? ' opens' : ''}`);
+    const said = el('div', `said${isAckCard ? ' opens' : ''}${msg.id === pointed ? ' shown' : ''}`);
+    said.dataset.id = msg.id;
+    said.append(el('div', 'meta', `<span><b>${escape(ASSISTANT)}</b>${moment(msg.createdAt)}</span>`));
     const bubbleClass = `bubble${isAckCard ? '' : ' md'}${msg.kind === 'attention' ? ' attention' : ''}`;
     const bubble = el('div', bubbleClass);
 

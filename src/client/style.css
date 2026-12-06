@@ -110,18 +110,25 @@ button.pill:hover { background: #fafafa; }
 .row.flash .bubble { animation: flash-msg 1.4s ease-out; }
 @keyframes flash-msg { 0% { box-shadow: 0 0 0 3px #93c5fd; } 100% { box-shadow: none; } }
 
-/* Assistant bubble wrappers: reply quotes, fused ack+card bubbles, and folded long results (super_pi 1.8.0) */
+/* Message wrappers: hover-revealed sender/time meta, reply quotes, fused ack+card bubbles, and folded long results (matching super_pi) */
 .said { max-width: 88%; display: flex; flex-direction: column; text-wrap: pretty; }
 .said .bubble { max-width: none; }
-.said .bubble.clamp { max-height: 400px; overflow: hidden; -webkit-mask-image: linear-gradient(#000 72%, transparent); mask-image: linear-gradient(#000 72%, transparent); }
-.said-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; padding: 4px 4px 0; font-size: 12px; color: var(--muted); }
+.said .bubble.clamp { max-height: 420px; overflow: hidden; -webkit-mask-image: linear-gradient(#000 60%, transparent); mask-image: linear-gradient(#000 60%, transparent); }
+.said .said-foot { max-width: none; margin-top: 4px; }
+.meta { width: 0; min-width: 100%; height: 0; opacity: 0; display: flex; overflow-x: visible; overflow-y: clip; white-space: nowrap; font-size: 12px; line-height: 16px; color: var(--muted); transition: height .16s ease, opacity .16s ease; }
+.meta span { padding: 0 4px; }
+.meta b { font-weight: 500; margin-right: 8px; }
+.row.user .meta { justify-content: flex-end; }
+.said.shown .meta { height: 22px; opacity: 1; transition-delay: .18s; }
+.said-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; padding: 0 4px; font-size: 12px; color: var(--muted); }
 .said-foot button { color: var(--muted); }
 .said-foot button:hover { color: var(--ink); }
-.quote { display: block; width: 100%; margin-bottom: 6px; padding-left: 8px; border-left: 3px solid #c4c4c8; font-size: 12.5px; line-height: 1.4; color: var(--muted); text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.quote { display: block; max-width: 100%; margin-bottom: 6px; padding-left: 8px; border-left: 3px solid #c4c4c8; font-size: 13px; line-height: 1.4; color: var(--muted); text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .quote:hover { color: var(--ink); }
-.said.opens { min-width: min(88%, 320px); }
+.said.opens { min-width: min(88%, 300px); }
 .said.opens .bubble { cursor: pointer; padding: 10px; }
 .said.opens .bubble > .md { padding: 0 4px; }
+.said.opens .card-line { width: 0; min-width: 100%; }
 .bubble .card { width: auto; margin-top: 8px; border-radius: 12px; padding: 10px 12px; }
 .said.opens .bubble:hover .card { border-color: #c4c4c8; }
 
@@ -188,7 +195,7 @@ button.pill:hover { background: #fafafa; }
 .step.person .bubble { background: var(--accent); color: #fff; border-bottom-right-radius: 6px; white-space: pre-wrap; }
 .step.waiting .bubble { opacity: .55; }
 .step-tag { font-size: 11.5px; color: var(--muted); padding: 0 4px; }
-.answer, .said { padding: 0 2px; overflow-wrap: anywhere; }
+.answer, .steps .said { padding: 0 2px; overflow-wrap: anywhere; }
 .answer .chip { display: inline-block; margin-bottom: 6px; }
 .steps .md h1 { font-size: 1.25em; margin: .8em 0 .4em; }
 .steps .md h2 { font-size: 1.12em; margin: .8em 0 .4em; }
