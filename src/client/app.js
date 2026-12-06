@@ -1727,11 +1727,11 @@ document.addEventListener('visibilitychange', () => {
     const delBtn = document.createElement('button');
     delBtn.type = 'button';
     delBtn.className = 'danger';
-    delBtn.textContent = '删除此消息（仅主界面）';
+    delBtn.textContent = '删除此消息';
     delBtn.onclick = async () => {
       delBtn.disabled = true;
       try {
-        await api(`/api/messages/${encodeURIComponent(msg.id)}`, { method: 'DELETE' });
+        await api(`/api/messages/${encodeURIComponent(msg.id)}`, 'DELETE');
         const list = state.messagesByScope.get(msg.scope);
         if (list) {
           state.messagesByScope.set(
