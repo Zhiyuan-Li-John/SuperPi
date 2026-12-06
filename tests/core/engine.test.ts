@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createModelRegistry, resolveModelChoice } from '../../src/app/llm/openai.ts';
-import { formatTicketNotice } from '../../src/app/router/index.ts';
+import { formatTicketNotice, ROUTER_BOUND, ROUTER_SYSTEM_PROMPT } from '../../src/app/router/index.ts';
 import { loadConfig } from '../../src/config/env.ts';
 import { SuperPiEngine } from '../../src/core/engine.ts';
 import { MemoryStore } from '../../src/core/memory/sqlite.ts';
@@ -234,11 +234,16 @@ describe('OpenAI-compatible LLM_* config & Router notice formatting', () => {
     expect(models.getModel('openai-compatible', 'qwen-3-max')?.contextWindow).toBe(65536);
   });
 
-  it('formats compact bounded zero-LLM ticket notices', () => {
+  it('formats compact bounded zero-LLM ticket notices and enforces pure orchestrator router prompt', () => {
     const notice = formatTicketNotice('abc123', 'result', 'A'.repeat(260));
     expect(notice.startsWith('[ticket abc123 | result] told the person: ')).toBe(true);
     expect(notice.endsWith('…')).toBe(true);
     expect(notice.length).toBeLessThan(260);
+    expect(ROUTER_BOUND.tokens).toBe(30_000);
+    expect(ROUTER_BOUND.keep).toBe(6_000);
+    expect(ROUTER_SYSTEM_PROMPT).toContain('NO tools to search the web');
+    expect(ROUTER_SYSTEM_PROMPT).toContain('orchestrator_route');
+    expect(ROUTER_SYSTEM_PROMPT).not.toContain('call `web_search` directly');
   });
 });
 

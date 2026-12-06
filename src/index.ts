@@ -292,7 +292,7 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
           folder: project ? project.folder : host.defaultWorkDir,
         });
         engine.addMessage({ scope: ticket.id, role: 'user', kind: 'chat', ticketId: ticket.id, text });
-        void workers.launch(ticket.id);
+        void workers.launch(ticket.id, { direct: true });
         return sendJson(res, 201, { ticket });
       }
 
@@ -429,7 +429,7 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
           const text = typeof body.text === 'string' ? body.text.trim() : '';
           if (!text) return sendJson(res, 400, { error: 'text is required' });
           engine.addMessage({ scope: ticketId, role: 'user', kind: 'chat', ticketId, text });
-          void workers.launch(ticketId, text);
+          void workers.launch(ticketId, { followUp: text, direct: true });
           return sendJson(res, 202, { ok: true });
         }
         if (method === 'POST' && action === 'stop') {

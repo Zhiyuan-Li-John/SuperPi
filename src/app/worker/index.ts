@@ -36,6 +36,18 @@ type OpenWorker = {
   root: Conversation;
 };
 
+type TurnContext = {
+  replyToMessageId: string | null;
+  direct: boolean;
+};
+
+export type LaunchOptions = {
+  followUp?: string;
+  note?: string;
+  replyToMessageId?: string | null;
+  direct?: boolean;
+};
+
 export type TranscriptRow =
   | { id: string; kind: 'user'; text: string; at: number }
   | { id: string; kind: 'thinking'; text: string; at: number }
@@ -48,19 +60,34 @@ export type WorkerCallbacks = {
   onTicketNotice: (ticket: Ticket, kind: 'result' | 'question' | 'failed', text: string) => void;
 };
 
-const WORKER_SYSTEM_PROMPT = `You are a durable background Worker of SuperPi, a personal SuperAgent.
-You own one Ticket and execute it autonomously to completion using your tools:
-- File & shell tools (read, write, edit, bash) run on the user's execution node (Mac mini / workspace).
-- Cloud tools (web_search, web_fetch, ocr) run on the cloud control plane (never need local keys).
-- Browser automation tools (browser_list_tools, browser_call) drive the official Playwright MCP server on the execution node with persistent login state.
-- Memory tools (memory_search) look up prior tasks.
+/**
+ * Worker instructions aligned with super_pi's prompts/worker.md:
+ * owns one Ticket end-to-end, executes all tool work (web, files, bash, browser, OCR),
+ * and delivers results/questions/failures directly to the user verbatim.
+ */
+export const WORKER_SYSTEM_PROMPT = `You are a durable background Worker of SuperPi, a personal assistant's orchestrator. You own one Ticket: a request of the person, which you carry out with your tools from start to checked result.
 
-Rules:
-1. Work thoroughly yet efficiently: verify outputs and resolve routine errors yourself without bothering the user.
-2. Web research speed rule: web_search returns page content inline by default (content=true). Answer directly from the returned content whenever sufficient. Call web_fetch ONLY when the search content is empty, truncated, or missing crucial details — avoid serially fetching multiple slow web pages unnecessarily.
-3. Skip report_progress on short or single-step tasks; only call it on genuinely long multi-minute tasks.
-4. Call ask_human ONLY when you truly need a human decision, approval for an external/risky action, or manual login/2FA. Your question is sent directly to the user verbatim. Call ask_human alone so the turn ends immediately.
-5. When done, call report_done ALONE with a clear, complete, self-contained answer in the user's language. Your summary is sent directly to the user verbatim as the final reply — lead with the answer, include produced file paths or key findings, and avoid internal tool/ticket jargon. Calling report_done terminates the turn automatically.`;
+Your tools:
+- File & shell tools (\`read\`, \`write\`, \`edit\`, \`bash\`) run on the person's execution node (Mac mini / workspace). What you find there is theirs, and what you change stays.
+- Cloud tools (\`web_search\`, \`web_fetch\`, \`ocr\`) run on the cloud control plane (never need local keys).
+- Browser automation tools (\`browser_list_tools\`, \`browser_call\`) drive Playwright MCP on the execution node with persistent login state.
+- Context tools (\`memory_search\`, \`read_ticket\`) read past task records and full results of earlier tickets.
+
+Messages you receive:
+- Your first message is JSON (\`kind="ticket"\`) with \`ticket_id\`, \`title\`, \`machine\`, \`cwd\`, optional \`project_id\` and routing \`note\`, and the person's verbatim \`user_message\`.
+- Later messages are JSON (\`kind="follow_up"\`) with \`from\` (\`"chat"\` or \`"ticket"\`), \`text\`, and optional routing \`note\`.
+
+How to work:
+1. The Router already acknowledged the initial request that started this ticket. When a later follow-up from \`"chat"\` asks for substantial new work, acknowledge it first with \`ack_user\` (one short sentence in their language naming what you are about to do). Skip \`ack_user\` for quick follow-ups or messages from \`"ticket"\`.
+2. Do the work thoroughly yet efficiently. Choose the approach yourself, resolve routine problems yourself, and verify the result before reporting it. Do not ask the person what you can decide or find out.
+3. Web research speed rule: \`web_search\` returns page content inline by default (\`content=true\`). Answer directly from the returned search content whenever sufficient. Call \`web_fetch\` ONLY when search content is empty, truncated, or missing crucial details (at most 1-2 pages).
+4. Skip \`report_progress\` on short or single-step tasks; only call it on genuinely long multi-minute tasks.
+5. Finish with ONE terminal report tool ALONE (calling it terminates your turn automatically):
+   - \`report_done\`: when the request is complete. Write \`summary\` directly for the person in their language (default Chinese when they write Chinese): complete, self-contained, leading with what they asked for, including produced file paths or sources when relevant, WITHOUT internal steps, tool names, or ticket IDs. It is sent to the person verbatim as the assistant's answer.
+   - \`ask_human\`: ONLY when the person must decide, supply missing info, approve a risky/external action, or complete manual login/2FA. Write one concrete \`question\` sent to them verbatim.
+   - \`report_failed\`: ONLY when the work cannot proceed and nothing the person could say right now would change that. Write \`reason\` in the person's words explaining what could not be done, why, and what they can do about it.
+
+The person sees nothing you write as plain text: reach them only through \`ack_user\`, \`ask_human\`, \`report_done\`, or \`report_failed\`.`;
 
 function extractAssistantText(content: unknown): string {
   if (typeof content === 'string') return content;
@@ -69,6 +96,22 @@ function extractAssistantText(content: unknown): string {
     .flatMap((b: { type?: string; text?: string }) => (b.type === 'text' && b.text ? [b.text] : []))
     .join('\n')
     .trim();
+}
+
+function extractUserInputText(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed) as { kind?: string; user_message?: string; text?: string };
+      if (parsed.kind === 'ticket' && typeof parsed.user_message === 'string') return parsed.user_message.trim();
+      if (parsed.kind === 'follow_up' && typeof parsed.text === 'string') return parsed.text.trim();
+    } catch {
+      // Fall through to legacy plain-text extraction
+    }
+  }
+  const marker = '\n\nUser Request:\n';
+  const markerIdx = trimmed.indexOf(marker);
+  return markerIdx >= 0 ? trimmed.slice(markerIdx + marker.length).trim() : trimmed;
 }
 
 function sumUsageState(state: UsageState): { costUsd: number; inputTokens: number; outputTokens: number } {
@@ -97,6 +140,8 @@ export class WorkerManager {
   readonly #open = new Map<string, Promise<OpenWorker>>();
   readonly #running = new Set<string>();
   readonly #ticketQueues = new Map<string, Promise<void>>();
+  readonly #turnContext = new Map<string, TurnContext>();
+  readonly #ensuredDirs = new Set<string>();
   #images: ImageProcessor | undefined;
   #closed = false;
 
@@ -147,17 +192,22 @@ export class WorkerManager {
       if (ticket.status === 'queued') {
         void this.launch(ticket.id);
       } else if (ticket.status === 'working' && existsSync(this.#statePath(ticket.id))) {
-        void this.launch(ticket.id, 'System restarted. Resume this ticket cleanly from your last checkpoint.');
+        void this.launch(ticket.id, {
+          followUp: 'System restarted. Resume this ticket cleanly from your last checkpoint.',
+          replyToMessageId: ticket.originMessageId,
+          direct: !ticket.originMessageId && !ticket.projectId,
+        });
       }
     }
   }
 
   /** Serializes concurrent launches for the same ticket while keeping different tickets fully parallel. */
-  launch(ticketId: string, followUpMessage?: string): Promise<void> {
+  launch(ticketId: string, input?: string | LaunchOptions): Promise<void> {
+    const opts: LaunchOptions = typeof input === 'string' ? { followUp: input } : (input ?? {});
     const prev = this.#ticketQueues.get(ticketId) ?? Promise.resolve();
     const next = prev
       .catch(() => {})
-      .then(() => this.#runLaunch(ticketId, followUpMessage))
+      .then(() => this.#runLaunch(ticketId, opts))
       .finally(() => {
         if (this.#ticketQueues.get(ticketId) === next) {
           this.#ticketQueues.delete(ticketId);
@@ -173,6 +223,10 @@ export class WorkerManager {
     noticeKind: 'result' | 'question' | 'failed',
     text: string,
   ): void {
+    const ctx = this.#turnContext.get(ticket.id);
+    const replyTo = ctx?.replyToMessageId ?? ticket.originMessageId;
+    const isDirect = ctx?.direct ?? (!ticket.originMessageId && !ticket.projectId);
+
     this.#engine.addMessage({
       scope: ticket.id,
       role: msgKind === 'problem' ? 'system' : 'assistant',
@@ -180,30 +234,35 @@ export class WorkerManager {
       ticketId: ticket.id,
       text,
     });
-    // Deliver directly into the user's main/project chat (skip if opened as a direct standalone session without origin)
-    if (ticket.originMessageId || ticket.projectId) {
+    // Deliver directly into main/project chat unless this turn originated inside the standalone ticket view
+    if (!isDirect && (replyTo || ticket.originMessageId || ticket.projectId)) {
       const targetScope = ticket.projectId ? `project:${ticket.projectId}` : 'main';
       this.#engine.addMessage({
         scope: targetScope,
         role: msgKind === 'problem' ? 'system' : 'assistant',
         kind: msgKind,
         ticketId: ticket.id,
-        replyTo: ticket.originMessageId,
+        replyTo,
         text,
       });
     }
     this.#callbacks.onTicketNotice(ticket, noticeKind, text);
   }
 
-  async #runLaunch(ticketId: string, followUpMessage?: string): Promise<void> {
+  async #runLaunch(ticketId: string, opts: LaunchOptions): Promise<void> {
     if (this.#closed) return;
     const ticket = this.#engine.getTicket(ticketId);
     if (!ticket) return;
+
+    const isDirect = opts.direct ?? (!ticket.originMessageId && !ticket.projectId);
+    const replyToMessageId = opts.replyToMessageId !== undefined ? opts.replyToMessageId : ticket.originMessageId;
+    this.#turnContext.set(ticketId, { replyToMessageId, direct: isDirect });
 
     const budget = this.#policy.checkBudget(this.#engine.getDailyUsage());
     if (!budget.allowed) {
       const failed = this.#engine.updateTicket(ticketId, { status: 'failed', error: budget.reason });
       if (failed) this.#deliverOutcome(failed, 'problem', 'failed', budget.reason!);
+      this.#turnContext.delete(ticketId);
       return;
     }
 
@@ -214,13 +273,17 @@ export class WorkerManager {
         status: 'queued',
         error: `Waiting for execution node "${this.#host.machineName}" to come online.`,
       });
+      this.#turnContext.delete(ticketId);
       return;
     }
 
     const workDir = ticket.folder.startsWith('~/')
       ? `${machine.workDir.replace(/\/SuperPi-work$/, '')}/${ticket.folder.slice(2)}`
       : ticket.folder || machine.workDir;
-    await this.#host.ensureDir(workDir);
+    if (!this.#ensuredDirs.has(workDir)) {
+      await this.#host.ensureDir(workDir);
+      this.#ensuredDirs.add(workDir);
+    }
 
     this.#engine.updateTicket(ticketId, { status: 'working', humanQuestion: null, error: null });
     this.#running.add(ticketId);
@@ -232,17 +295,24 @@ export class WorkerManager {
       const { harness, root } = await this.#openHarness(ticket, workDir);
       openHarness = harness;
       usageBefore = sumUsageState(await harness.usage(CONTEXT));
-      const input =
-        followUpMessage ??
-        [
-          `Ticket ID: ${ticket.id}`,
-          `Title: ${ticket.title}`,
-          `Execution Node: ${machine.name} (${machine.mode}, cwd=${workDir})`,
-          ...(ticket.projectId ? [`Project ID: ${ticket.projectId}`] : []),
-          '',
-          'User Request:',
-          ticket.prompt,
-        ].join('\n');
+
+      const input = opts.followUp
+        ? JSON.stringify({
+            kind: 'follow_up',
+            from: isDirect ? 'ticket' : 'chat',
+            text: opts.followUp,
+            ...(opts.note ? { note: opts.note } : {}),
+          })
+        : JSON.stringify({
+            kind: 'ticket',
+            ticket_id: ticket.id,
+            title: ticket.title,
+            machine: machine.name,
+            cwd: workDir,
+            ...(ticket.projectId ? { project_id: ticket.projectId } : {}),
+            ...(opts.note ? { note: opts.note } : {}),
+            user_message: ticket.prompt,
+          });
 
       const submission = await root.submit(
         {
@@ -257,7 +327,7 @@ export class WorkerManager {
 
       const latest = this.#engine.getTicket(ticketId);
       if (latest && latest.status === 'working') {
-        // Worker ended turn without calling report_done or ask_human — use last assistant message
+        // Worker ended turn without calling report_done / ask_human / report_failed — surface last text
         const { items } = await root.entries({ order: 'descending' }, 10, undefined, CONTEXT);
         const lastAssistant = items.find((e) => e.kind === 'pi.assistant') as
           | { model?: readonly { content?: unknown }[] }
@@ -293,6 +363,7 @@ export class WorkerManager {
           this.#engine.recordUsage({ costUsd: deltaCost, inputTokens: deltaIn, outputTokens: deltaOut });
         }
       }
+      this.#turnContext.delete(ticketId);
       this.#running.delete(ticketId);
       this.#engine.emit({ type: 'activity', activity: { session: ticketId, working: false } });
       await this.#closeHarness(ticketId);
@@ -388,10 +459,7 @@ export class WorkerManager {
       if (entry.kind === 'pi.user') {
         const raw = extractAssistantText(firstModel?.content ?? entry.content);
         if (!raw) continue;
-        // Strip internal bootstrap header on the first Worker prompt so user sees their clean request
-        const marker = '\n\nUser Request:\n';
-        const markerIdx = raw.indexOf(marker);
-        const clean = markerIdx >= 0 ? raw.slice(markerIdx + marker.length).trim() : raw;
+        const clean = extractUserInputText(raw);
         if (clean) out.push({ id: `${baseId}:u`, kind: 'user', text: clean, at });
       } else if (entry.kind === 'pi.assistant') {
         const lastModel = entry.model?.at(-1);
@@ -411,6 +479,8 @@ export class WorkerManager {
               out.push({ id: `${baseId}:r${part++}`, kind: 'reply', text: argsObj.summary, state: 'completed', at: msgAt });
             } else if (b.name === 'ask_human' && typeof argsObj.question === 'string') {
               out.push({ id: `${baseId}:q${part++}`, kind: 'reply', text: '', question: argsObj.question, state: 'waiting_human', at: msgAt });
+            } else if (b.name === 'report_failed' && typeof argsObj.reason === 'string') {
+              out.push({ id: `${baseId}:f${part++}`, kind: 'reply', text: argsObj.reason, state: 'failed', at: msgAt });
             } else {
               out.push({
                 id: `${baseId}:c${part++}`,
@@ -425,7 +495,9 @@ export class WorkerManager {
         }
       } else if (entry.kind === 'pi.tool-result') {
         const toolName = firstModel?.toolName ?? entry.toolName ?? 'tool';
-        if (toolName === 'report_done' || toolName === 'ask_human') continue;
+        if (toolName === 'report_done' || toolName === 'ask_human' || toolName === 'report_failed' || toolName === 'ack_user') {
+          continue;
+        }
         const text = extractAssistantText(firstModel?.content ?? entry.content);
         const isError = firstModel?.isError ?? entry.isError;
         const callId = firstModel?.toolCallId ?? entry.toolCallId;
@@ -456,9 +528,12 @@ export class WorkerManager {
         ...this.#cloudTools,
         ...(this.#browserBridge ? this.#browserBridge.tools() : []),
         this.#memorySearchTool(ticket.projectId),
+        this.#readTicketTool(),
+        this.#ackUserTool(ticket.id),
         this.#reportProgressTool(ticket.id),
         this.#reportDoneTool(ticket.id),
         this.#askHumanTool(ticket.id),
+        this.#reportFailedTool(ticket.id),
       ];
 
       const sections = [
@@ -582,6 +657,67 @@ export class WorkerManager {
     }) as ToolRegistration;
   }
 
+  #readTicketTool(): ToolRegistration {
+    return defineTool({
+      name: 'read_ticket',
+      description: 'Read full result, folder path, and memory record of an earlier referenced Ticket.',
+      parameters: obj({ ticket_id: str({ minLength: 1, maxLength: 64 }) }),
+      replay: 'safe',
+      execute: async ({ ticket_id }) => {
+        const ref = this.#engine.getTicket(ticket_id);
+        const mem = this.#memory.store.getRecord(ticket_id);
+        if (!ref && !mem) return { output: [{ type: 'text', text: `Ticket ${ticket_id} not found.` }], isError: true };
+        return {
+          output: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  ticket_id,
+                  title: ref?.title ?? mem?.title,
+                  status: ref?.status ?? mem?.status,
+                  folder: ref?.folder ?? null,
+                  result: ref?.summary ?? null,
+                  record: mem?.record ?? null,
+                },
+                null,
+                2,
+              ),
+            },
+          ],
+        };
+      },
+    }) as ToolRegistration;
+  }
+
+  #ackUserTool(ticketId: string): ToolRegistration {
+    return defineTool({
+      name: 'ack_user',
+      description:
+        'Send one brief sentence to the user acknowledging a substantial follow-up request before starting heavy work.',
+      parameters: obj({
+        text: str({ minLength: 1, maxLength: 300 }),
+      }),
+      execute: async ({ text }) => {
+        const ticket = this.#engine.getTicket(ticketId);
+        if (!ticket) return { output: [{ type: 'text', text: 'Ticket not found.' }], isError: true };
+        const ctx = this.#turnContext.get(ticketId);
+        if (!ctx?.direct && (ctx?.replyToMessageId || ticket.originMessageId || ticket.projectId)) {
+          const targetScope = ticket.projectId ? `project:${ticket.projectId}` : 'main';
+          this.#engine.addMessage({
+            scope: targetScope,
+            role: 'assistant',
+            kind: 'ack',
+            ticketId: ticket.id,
+            replyTo: ctx?.replyToMessageId ?? ticket.originMessageId,
+            text,
+          });
+        }
+        return { output: [{ type: 'text', text: 'Acknowledgement sent.' }] };
+      },
+    }) as ToolRegistration;
+  }
+
   #reportProgressTool(ticketId: string): ToolRegistration {
     return defineTool({
       name: 'report_progress',
@@ -600,7 +736,7 @@ export class WorkerManager {
   #reportDoneTool(ticketId: string): ToolRegistration {
     return defineTool({
       name: 'report_done',
-      description: 'Mark this Ticket completed and deliver the complete final answer/result to the Router and user.',
+      description: 'Mark this Ticket completed and deliver the complete final answer/result directly to the user.',
       parameters: obj({
         summary: str({ minLength: 1, maxLength: 20_000, description: 'Complete, self-contained final result.' }),
       }),
@@ -627,6 +763,24 @@ export class WorkerManager {
         if (updated) this.#deliverOutcome(updated, 'attention', 'question', question);
         return {
           output: [{ type: 'text', text: 'Question sent to user.' }],
+          control: { terminate: true },
+        };
+      },
+    }) as ToolRegistration;
+  }
+
+  #reportFailedTool(ticketId: string): ToolRegistration {
+    return defineTool({
+      name: 'report_failed',
+      description: 'Mark this Ticket failed when work cannot proceed, explaining clearly to the user why and what they can do.',
+      parameters: obj({
+        reason: str({ minLength: 1, maxLength: 4000, description: 'Clear user-facing explanation of the blocker/failure.' }),
+      }),
+      execute: async ({ reason }) => {
+        const updated = this.#engine.updateTicket(ticketId, { status: 'failed', error: reason, humanQuestion: null });
+        if (updated) this.#deliverOutcome(updated, 'problem', 'failed', reason);
+        return {
+          output: [{ type: 'text', text: 'Ticket marked failed.' }],
           control: { terminate: true },
         };
       },

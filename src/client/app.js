@@ -159,8 +159,11 @@ const TOOLS = {
   browser_list_tools: '检查浏览器工具',
   browser_call: '浏览器操作',
   memory_search: '检索记忆',
+  read_ticket: '查阅历史任务',
+  ack_user: '确认回应',
   report_progress: '汇报进度',
   report_done: '完成汇报',
+  report_failed: '汇报失败',
   ask_human: '向你提问',
 };
 const doingText = (doing) =>

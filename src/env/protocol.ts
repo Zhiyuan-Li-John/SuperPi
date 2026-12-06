@@ -38,6 +38,9 @@ export interface ExecutionHost {
   /** Probes whether the execution node is currently reachable (uses short online cache unless force=true). */
   probe(force?: boolean): Promise<MachineStatus>;
 
+  /** Returns the most recently observed execution node status without blocking on SSH. */
+  lastStatus(): MachineStatus;
+
   /** Gracefully closes remote connections and cleans up child processes. */
   close(): void;
 }
