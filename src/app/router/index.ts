@@ -373,6 +373,7 @@ export class SuperPiRouter {
           role: 'assistant',
           kind: msgKind,
           ticketId: ticket_id ?? null,
+          replyTo: ticket_id ? this.#activeUserMessageId : null,
           text,
         });
         this.#repliedThisTurn = true;
@@ -433,7 +434,14 @@ export class SuperPiRouter {
       execute: async ({ ticket_id, message }) => {
         const ticket = this.#engine.getTicket(ticket_id);
         if (!ticket) return { output: [{ type: 'text', text: `Ticket ${ticket_id} not found.` }], isError: true };
-        this.#engine.addMessage({ scope: ticket.id, role: 'user', kind: 'chat', ticketId: ticket.id, text: message });
+        this.#engine.addMessage({
+          scope: ticket.id,
+          role: 'user',
+          kind: 'chat',
+          ticketId: ticket.id,
+          replyTo: this.#activeUserMessageId,
+          text: message,
+        });
         void this.#workers.launch(ticket.id, message);
         return { output: [{ type: 'text', text: `Delivered follow-up to ticket ${ticket.id}.` }] };
       },

@@ -112,6 +112,16 @@ describe('SuperPiEngine', () => {
         ticketId: ticketA.id,
         text: '补充指令',
       });
+      // Follow-up user message in main attached to ticketA
+      const followUpA = engine.addMessage({ scope: 'main', role: 'user', kind: 'chat', text: '继续查一下任务A的细节' });
+      const innerFollowUpA = engine.addMessage({
+        scope: ticketA.id,
+        role: 'user',
+        kind: 'chat',
+        ticketId: ticketA.id,
+        replyTo: followUpA.id,
+        text: '继续查一下任务A的细节',
+      });
 
       // Two tickets sharing one origin message
       const sharedOrigin = engine.addMessage({ scope: 'main', role: 'user', kind: 'chat', text: '同时做B和C' });
@@ -143,7 +153,9 @@ describe('SuperPiEngine', () => {
       expect(engine.listMessages(ticketA.id, 10)).toHaveLength(0);
       expect(engine.listMessages('main', 20).map((m) => m.id)).toEqual([unrelated.id, sharedOrigin.id, ackB.id]);
       expect(events[0]?.id).toBe(ticketA.id);
-      expect(new Set(events[0]?.deletedMessageIds)).toEqual(new Set([originA.id, ackA.id, resA.id, innerA.id]));
+      expect(new Set(events[0]?.deletedMessageIds)).toEqual(
+        new Set([originA.id, followUpA.id, ackA.id, resA.id, innerA.id, innerFollowUpA.id]),
+      );
 
       // Deleting ticketB keeps sharedOrigin because ticketC still references it
       expect(engine.deleteTicket(ticketB.id)).toBe(true);

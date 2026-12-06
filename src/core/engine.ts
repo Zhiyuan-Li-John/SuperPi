@@ -271,25 +271,35 @@ export class SuperPiEngine {
     const existing = this.getTicket(id);
     if (!existing) return false;
     const linked = this.#db
-      .prepare('SELECT id FROM messages WHERE scope = ? OR ticket_id = ?')
-      .all(existing.id, existing.id) as { id: string }[];
-    const sharedOrigin = existing.originMessageId
-      ? Boolean(
-          this.#db
-            .prepare('SELECT 1 FROM tickets WHERE origin_message_id = ? AND id != ? LIMIT 1')
-            .get(existing.originMessageId, existing.id),
-        )
-      : false;
-    const deleteOrigin = Boolean(existing.originMessageId && !sharedOrigin);
-    const deletedMessageIds = [
-      ...new Set([...linked.map((r) => r.id), ...(deleteOrigin && existing.originMessageId ? [existing.originMessageId] : [])]),
+      .prepare('SELECT id, reply_to FROM messages WHERE scope = ? OR ticket_id = ?')
+      .all(existing.id, existing.id) as { id: string; reply_to: string | null }[];
+    const candidateOriginIds = [
+      ...new Set([
+        ...(existing.originMessageId ? [existing.originMessageId] : []),
+        ...linked.map((r) => r.reply_to).filter((v): v is string => Boolean(v)),
+      ]),
     ];
+    const originIdsToDelete = candidateOriginIds.filter((msgId) => {
+      const usedByOtherTicket = Boolean(
+        this.#db
+          .prepare('SELECT 1 FROM tickets WHERE origin_message_id = ? AND id != ? LIMIT 1')
+          .get(msgId, existing.id),
+      );
+      if (usedByOtherTicket) return false;
+      const usedByOtherMessage = Boolean(
+        this.#db
+          .prepare('SELECT 1 FROM messages WHERE reply_to = ? AND scope != ? AND (ticket_id IS NULL OR ticket_id != ?) LIMIT 1')
+          .get(msgId, existing.id, existing.id),
+      );
+      return !usedByOtherMessage;
+    });
+    const deletedMessageIds = [...new Set([...linked.map((r) => r.id), ...originIdsToDelete])];
 
     this.#db.exec('BEGIN IMMEDIATE');
     try {
       this.#db.prepare('DELETE FROM messages WHERE scope = ? OR ticket_id = ?').run(existing.id, existing.id);
-      if (deleteOrigin && existing.originMessageId) {
-        this.#db.prepare('DELETE FROM messages WHERE id = ?').run(existing.originMessageId);
+      for (const msgId of originIdsToDelete) {
+        this.#db.prepare('DELETE FROM messages WHERE id = ?').run(msgId);
       }
       this.#db.prepare('DELETE FROM tickets WHERE id = ?').run(existing.id);
       this.#db.exec('COMMIT');
