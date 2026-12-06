@@ -1644,8 +1644,8 @@ document.addEventListener('visibilitychange', () => {
 
 // Main/project chat 1-second left-click long-press action menu (display-only message delete)
 (() => {
-  const LONG_PRESS_MS = 1000;
-  const VISUAL_DELAY_MS = 180;
+  const LONG_PRESS_MS = 500;
+  const VISUAL_DELAY_MS = 120;
   const MOVE_CANCEL_PX = 8;
 
   let holdTimer = null;
@@ -1692,13 +1692,6 @@ document.addEventListener('visibilitychange', () => {
     const menu = document.createElement('div');
     menu.className = 'msg-menu';
     menu.setAttribute('role', 'menu');
-
-    const hint = document.createElement('div');
-    hint.className = 'msg-menu-hint';
-    hint.textContent = msg.ticketId
-      ? '仅删除主界面显示，不影响对应会话、记忆与本地文件'
-      : '仅删除主界面显示，不影响后台记录';
-    menu.append(hint);
 
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';

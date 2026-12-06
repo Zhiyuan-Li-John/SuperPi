@@ -361,7 +361,7 @@ details.task > summary::-webkit-details-marker { display: none; }
   border-radius: 999px;
   background: var(--accent);
   transform-origin: left center;
-  animation: msg-hold-progress .82s linear forwards;
+  animation: msg-hold-progress .38s linear forwards;
   pointer-events: none;
 }
 .row[data-msg-id] .bubble.msg-selected,
@@ -375,8 +375,8 @@ details.task > summary::-webkit-details-marker { display: none; }
 .msg-menu {
   position: fixed;
   z-index: 40;
-  min-width: 214px;
-  max-width: 268px;
+  min-width: 160px;
+  max-width: 240px;
   padding: 6px;
   border-radius: 12px;
   background: var(--panel);
@@ -387,14 +387,6 @@ details.task > summary::-webkit-details-marker { display: none; }
 @keyframes msg-menu-in {
   from { opacity: 0; transform: scale(.94); }
   to { opacity: 1; transform: scale(1); }
-}
-.msg-menu-hint {
-  padding: 6px 10px 7px;
-  margin-bottom: 4px;
-  border-bottom: 1px solid var(--line);
-  font-size: 12px;
-  line-height: 1.4;
-  color: var(--muted);
 }
 .msg-menu button {
   display: flex;
