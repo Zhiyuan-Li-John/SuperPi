@@ -268,6 +268,7 @@ function jumpToMessage(msgId) {
 // Track hovered message so sender + timestamp smoothly unfolds above it (matching super_pi)
 let pointed;
 function point(id) {
+  if (document.querySelector('.msg-menu')) return; // Freeze hover meta layout while message action menu is open
   if (id === pointed) return;
   pointed = id;
   for (const said of timeline.querySelectorAll('.said')) {
@@ -1681,6 +1682,7 @@ document.addEventListener('visibilitychange', () => {
   let activeMenu = null;
   let startX = 0;
   let startY = 0;
+  let menuOpenScrollTop = 0;
   let suppressNextClick = false;
   let suppressResetTimer = null;
 
@@ -1775,6 +1777,7 @@ document.addEventListener('visibilitychange', () => {
 
     document.body.append(menu);
     activeMenu = menu;
+    menuOpenScrollTop = scroller.scrollTop;
 
     const rect = menu.getBoundingClientRect();
     const pad = 12;
@@ -1858,7 +1861,9 @@ document.addEventListener('visibilitychange', () => {
 
   scroller.addEventListener('scroll', () => {
     clearHold();
-    closeMsgMenu();
+    if (activeMenu && Math.abs(scroller.scrollTop - menuOpenScrollTop) > 30) {
+      closeMsgMenu();
+    }
   });
 
   document.addEventListener('pointerdown', (e) => {
