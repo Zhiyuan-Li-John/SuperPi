@@ -222,8 +222,11 @@ function showSignIn() {
   $('sign-token').focus();
 }
 
-// Inline Ticket Card inside chat stream
-function ticketCard(ticket) {
+const expanded = new Set();
+const LONG_RESULT = 1200;
+
+// Inline Ticket Card inside chat stream (`within` embeds inside an ack bubble)
+function ticketCard(ticket, within = false) {
   const [label, tone] = STATES[ticket.status] ?? [ticket.status, ''];
   const doing = state.activity.get(ticket.id);
   const live = ticket.status === 'working' || ticket.status === 'queued' || !!doing?.working;
@@ -236,14 +239,24 @@ function ticketCard(ticket) {
         : (ticket.summary || '').replace(/[*`#]/g, '').replace(/\s+/g, ' ').slice(0, 180);
 
   const node = el(
-    'button',
+    within ? 'div' : 'button',
     'card',
     `<div class="card-head"><span class="card-title">${escape(ticket.title)}</span><span class="chip ${live ? 'run' : tone}">${live ? (ticket.status === 'queued' ? '排队中' : '进行中') : label}</span></div>` +
       (line ? `<div class="card-line ${live ? 'live' : ''}">${escape(line)}</div>` : ''),
   );
+  if (within) return node;
   node.type = 'button';
   node.onclick = () => go(ticket.id);
   return node;
+}
+
+function jumpToMessage(msgId) {
+  const target = timeline.querySelector(`[data-msg-id="${CSS.escape(msgId)}"]`);
+  if (!target) return;
+  target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  target.classList.remove('flash');
+  void target.offsetWidth;
+  target.classList.add('flash');
 }
 
 // Render Main or Project chat timeline
@@ -277,6 +290,7 @@ function render() {
   const stick = near(scroller);
   const chatScope = currentScope();
   const messages = state.messagesByScope.get(chatScope) ?? [];
+  const byId = new Map(messages.map((m) => [m.id, m]));
   const pending = state.pending.filter((m) => m.scope === chatScope);
   const nodes = [];
   const shownCards = new Set();
@@ -291,21 +305,97 @@ function render() {
       nodes.push(el('div', 'note', escape(msg.text)));
       continue;
     }
-    const row = el('div', `row ${msg.role === 'user' ? 'user' : 'agent'}`);
-    const bubbleClass = msg.role === 'user' ? 'bubble' : `bubble md${msg.kind === 'attention' ? ' attention' : ''}`;
-    row.append(el('div', bubbleClass, msg.role === 'user' ? escape(msg.text) : markdown(msg.text)));
 
-    // Place Ticket card right below ack or first ticket-linked assistant reply
-    const ticket = msg.role !== 'user' && msg.ticketId ? state.tickets.get(msg.ticketId) : undefined;
-    if (ticket && !shownCards.has(ticket.id)) {
+    if (msg.role === 'user') {
+      const row = el('div', 'row user');
+      row.dataset.msgId = msg.id;
+      row.append(el('div', 'bubble', escape(msg.text)));
+      nodes.push(row);
+      continue;
+    }
+
+    const ticket = msg.ticketId ? state.tickets.get(msg.ticketId) : undefined;
+    const isAckCard = msg.kind === 'ack' && ticket && !shownCards.has(ticket.id);
+
+    // If a ticket wasn't shown via an ack card yet, insert its card just ahead of its first reply
+    if (ticket && !shownCards.has(ticket.id) && !isAckCard) {
       shownCards.add(ticket.id);
-      if (msg.kind === 'ack') row.append(ticketCard(ticket));
-      else {
-        const cardRow = el('div', 'row agent');
-        cardRow.append(ticketCard(ticket));
-        nodes.push(cardRow);
+      const cardRow = el('div', 'row agent');
+      cardRow.append(ticketCard(ticket));
+      nodes.push(cardRow);
+    }
+
+    const row = el('div', 'row agent');
+    row.dataset.msgId = msg.id;
+    const said = el('div', `said${isAckCard ? ' opens' : ''}`);
+    const bubbleClass = `bubble${isAckCard ? '' : ' md'}${msg.kind === 'attention' ? ' attention' : ''}`;
+    const bubble = el('div', bubbleClass);
+
+    // Quote the original user message at the top of direct Worker replies
+    if (!isAckCard && (msg.replyTo || ticket)) {
+      const origin = msg.replyTo ? byId.get(msg.replyTo) : undefined;
+      const quoteLabel = origin
+        ? origin.text.replace(/\s+/g, ' ').trim().slice(0, 120)
+        : ticket
+          ? ticket.title
+          : '';
+      if (quoteLabel && (msg.kind === 'result' || msg.kind === 'attention')) {
+        const qBtn = el('button', 'quote', escape(quoteLabel));
+        qBtn.type = 'button';
+        qBtn.title = origin ? '跳转到原消息' : '查看任务详情';
+        qBtn.onclick = () => (origin ? jumpToMessage(origin.id) : ticket && go(ticket.id));
+        bubble.append(qBtn);
       }
     }
+
+    if (isAckCard) {
+      shownCards.add(ticket.id);
+      bubble.append(el('div', 'md', markdown(msg.text)), ticketCard(ticket, true));
+      bubble.role = 'button';
+      bubble.tabIndex = 0;
+      bubble.onclick = () => go(ticket.id);
+      bubble.onkeydown = (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          go(ticket.id);
+        }
+      };
+    } else {
+      bubble.append(el('div', 'md', markdown(msg.text)));
+    }
+
+    said.append(bubble);
+
+    // Long result folding + direct jump to Worker process steps
+    if (!isAckCard) {
+      const footItems = [];
+      if (msg.text.length > LONG_RESULT) {
+        const isOpen = expanded.has(msg.id);
+        bubble.classList.toggle('clamp', !isOpen);
+        const toggle = el('button', '', isOpen ? '收起' : '展开全文');
+        toggle.type = 'button';
+        toggle.onclick = () => {
+          if (isOpen) expanded.delete(msg.id);
+          else expanded.add(msg.id);
+          render();
+        };
+        footItems.push(toggle);
+      }
+      if (ticket) {
+        const viewBtn = el('button', '', `${escape(ticket.title)} ›`);
+        viewBtn.type = 'button';
+        viewBtn.title = '查看该任务的完整执行步骤';
+        viewBtn.onclick = () => go(ticket.id);
+        footItems.push(viewBtn);
+      }
+      if (footItems.length) {
+        const foot = el('div', 'said-foot');
+        foot.append(...footItems);
+        said.append(foot);
+      }
+    }
+
+    row.append(said);
     nodes.push(row);
   }
 

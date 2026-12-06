@@ -23,6 +23,7 @@ export type Ticket = {
   status: TicketStatus;
   projectId: string | null;
   parentIds: string[];
+  originMessageId: string | null;
   machine: string;
   folder: string;
   summary: string;
@@ -40,6 +41,7 @@ export type ChatMessage = {
   role: 'user' | 'assistant' | 'system';
   kind: MessageKind;
   ticketId: string | null;
+  replyTo: string | null;
   text: string;
   createdAt: string;
 };

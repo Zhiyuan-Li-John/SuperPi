@@ -2,6 +2,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createModelRegistry, resolveModelChoice } from '../../src/app/llm/openai.ts';
+import { formatTicketNotice } from '../../src/app/router/index.ts';
+import { loadConfig } from '../../src/config/env.ts';
 import { SuperPiEngine } from '../../src/core/engine.ts';
 import { MemoryStore } from '../../src/core/memory/sqlite.ts';
 import { SafetyPolicy } from '../../src/core/policy.ts';
@@ -50,12 +53,49 @@ describe('SuperPiEngine', () => {
       expect(usage.inputTokens).toBe(2000);
       expect(usage.outputTokens).toBe(500);
 
-      engine.addMessage({ scope: 'main', role: 'user', kind: 'chat', text: '你好' });
-      engine.addMessage({ scope: 'main', role: 'assistant', kind: 'chat', ticketId: ticket.id, text: '你好！有什么可以帮你？' });
-      expect(engine.listMessages('main', 10)).toHaveLength(2);
+      const userMsg = engine.addMessage({ scope: 'main', role: 'user', kind: 'chat', text: '你好' });
+      const replyMsg = engine.addMessage({
+        scope: 'main',
+        role: 'assistant',
+        kind: 'result',
+        ticketId: ticket.id,
+        replyTo: userMsg.id,
+        text: '你好！有什么可以帮你？',
+      });
+      const msgs = engine.listMessages('main', 10);
+      expect(msgs).toHaveLength(2);
+      expect(msgs[1]?.replyTo).toBe(userMsg.id);
+      expect(replyMsg.replyTo).toBe(userMsg.id);
     } finally {
       engine.close();
     }
+  });
+});
+
+describe('OpenAI-compatible LLM_* config & Router notice formatting', () => {
+  it('registers openai-compatible provider when LLM_BASE_URL is configured', () => {
+    const cfg = loadConfig({
+      LLM_BASE_URL: 'https://llm.example.com/v1/chat/completions',
+      LLM_API_KEY: 'test-compat-key',
+      LLM_MODEL: 'qwen-3-max',
+      LLM_CONTEXT_WINDOW: '65536',
+      LLM_MAX_TOKENS: '8192',
+    });
+    expect(cfg.compatibleLlm?.baseUrl).toBe('https://llm.example.com/v1');
+    expect(cfg.routerModel).toEqual({ provider: 'openai-compatible', modelId: 'qwen-3-max' });
+    expect(cfg.workerModel).toEqual({ provider: 'openai-compatible', modelId: 'qwen-3-max' });
+
+    const models = createModelRegistry(cfg);
+    const resolved = resolveModelChoice(models, cfg.workerModel);
+    expect(resolved).toEqual({ provider: 'openai-compatible', modelId: 'qwen-3-max' });
+    expect(models.getModel('openai-compatible', 'qwen-3-max')?.contextWindow).toBe(65536);
+  });
+
+  it('formats compact bounded zero-LLM ticket notices', () => {
+    const notice = formatTicketNotice('abc123', 'result', 'A'.repeat(260));
+    expect(notice.startsWith('[ticket abc123 | result] told the person: ')).toBe(true);
+    expect(notice.endsWith('…')).toBe(true);
+    expect(notice.length).toBeLessThan(260);
   });
 });
 

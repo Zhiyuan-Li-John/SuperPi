@@ -74,6 +74,16 @@ export class SuperPiEngine {
         output_tokens INTEGER NOT NULL DEFAULT 0
       );
     `);
+
+    this.#ensureColumn('messages', 'reply_to', 'TEXT');
+    this.#ensureColumn('tickets', 'origin_message_id', 'TEXT');
+  }
+
+  #ensureColumn(table: string, column: string, type: string): void {
+    const cols = this.#db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    if (!cols.some((c) => c.name === column)) {
+      this.#db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+    }
   }
 
   close(): void {
@@ -165,6 +175,7 @@ export class SuperPiEngine {
     prompt: string;
     projectId?: string | null;
     parentIds?: string[];
+    originMessageId?: string | null;
     machine: string;
     folder: string;
   }): Ticket {
@@ -176,6 +187,7 @@ export class SuperPiEngine {
       status: 'queued',
       projectId: input.projectId ?? null,
       parentIds: input.parentIds ?? [],
+      originMessageId: input.originMessageId ?? null,
       machine: input.machine,
       folder: input.folder,
       summary: '',
@@ -187,8 +199,8 @@ export class SuperPiEngine {
     this.#db
       .prepare(
         `INSERT INTO tickets
-         (id, title, prompt, status, project_id, parent_ids, machine, folder, summary, human_question, error, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, title, prompt, status, project_id, parent_ids, origin_message_id, machine, folder, summary, human_question, error, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         ticket.id,
@@ -197,6 +209,7 @@ export class SuperPiEngine {
         ticket.status,
         ticket.projectId,
         JSON.stringify(ticket.parentIds),
+        ticket.originMessageId,
         ticket.machine,
         ticket.folder,
         ticket.summary,
@@ -270,6 +283,7 @@ export class SuperPiEngine {
     role: 'user' | 'assistant' | 'system';
     kind: MessageKind;
     ticketId?: string | null;
+    replyTo?: string | null;
     text: string;
   }): ChatMessage {
     const message: ChatMessage = {
@@ -278,15 +292,25 @@ export class SuperPiEngine {
       role: input.role,
       kind: input.kind,
       ticketId: input.ticketId ?? null,
+      replyTo: input.replyTo ?? null,
       text: input.text,
       createdAt: new Date().toISOString(),
     };
     this.#db
       .prepare(
-        `INSERT INTO messages (id, scope, role, kind, ticket_id, text, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO messages (id, scope, role, kind, ticket_id, reply_to, text, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(message.id, message.scope, message.role, message.kind, message.ticketId, message.text, message.createdAt);
+      .run(
+        message.id,
+        message.scope,
+        message.role,
+        message.kind,
+        message.ticketId,
+        message.replyTo,
+        message.text,
+        message.createdAt,
+      );
     this.emit({ type: 'message', message });
     return message;
   }
@@ -295,8 +319,8 @@ export class SuperPiEngine {
     const rows = this.#db
       .prepare(
         `SELECT * FROM (
-           SELECT * FROM messages WHERE scope = ? ORDER BY created_at DESC LIMIT ?
-         ) ORDER BY created_at ASC`,
+           SELECT rowid AS _rid, * FROM messages WHERE scope = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
+         ) ORDER BY created_at ASC, _rid ASC`,
       )
       .all(scope, limit) as Record<string, unknown>[];
     return rows.map((r) => ({
@@ -305,6 +329,7 @@ export class SuperPiEngine {
       role: String(r.role) as ChatMessage['role'],
       kind: String(r.kind) as MessageKind,
       ticketId: r.ticket_id == null ? null : String(r.ticket_id),
+      replyTo: r.reply_to == null ? null : String(r.reply_to),
       text: String(r.text),
       createdAt: String(r.created_at),
     }));
@@ -367,6 +392,7 @@ export class SuperPiEngine {
       status: String(row.status) as TicketStatus,
       projectId: row.project_id == null ? null : String(row.project_id),
       parentIds,
+      originMessageId: row.origin_message_id == null ? null : String(row.origin_message_id),
       machine: String(row.machine),
       folder: String(row.folder),
       summary: String(row.summary ?? ''),

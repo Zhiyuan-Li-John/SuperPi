@@ -45,8 +45,7 @@ export type TranscriptRow =
   | { id: string; kind: 'reply'; text: string; question?: string; state?: string; at: number };
 
 export type WorkerCallbacks = {
-  onTicketFinished: (ticket: Ticket) => void;
-  onTicketNeedsHuman: (ticket: Ticket, question: string) => void;
+  onTicketNotice: (ticket: Ticket, kind: 'result' | 'question' | 'failed', text: string) => void;
 };
 
 const WORKER_SYSTEM_PROMPT = `You are a durable background Worker of SuperPi, a personal SuperAgent.
@@ -60,8 +59,8 @@ Rules:
 1. Work thoroughly yet efficiently: verify outputs and resolve routine errors yourself without bothering the user.
 2. Web research speed rule: web_search returns page content inline by default (content=true). Answer directly from the returned content whenever sufficient. Call web_fetch ONLY when the search content is empty, truncated, or missing crucial details — avoid serially fetching multiple slow web pages unnecessarily.
 3. Skip report_progress on short or single-step tasks; only call it on genuinely long multi-minute tasks.
-4. Call ask_human ONLY when you truly need a human decision, approval for an external/risky action, or manual login/2FA. Call it alone so the turn ends immediately.
-5. When done, call report_done ALONE with a clear, complete, self-contained summary (including any produced file paths or key findings) in the user's language. Calling report_done terminates the turn automatically.`;
+4. Call ask_human ONLY when you truly need a human decision, approval for an external/risky action, or manual login/2FA. Your question is sent directly to the user verbatim. Call ask_human alone so the turn ends immediately.
+5. When done, call report_done ALONE with a clear, complete, self-contained answer in the user's language. Your summary is sent directly to the user verbatim as the final reply — lead with the answer, include produced file paths or key findings, and avoid internal tool/ticket jargon. Calling report_done terminates the turn automatically.`;
 
 function extractAssistantText(content: unknown): string {
   if (typeof content === 'string') return content;
@@ -97,6 +96,7 @@ export class WorkerManager {
   readonly #browserBridge: PlaywrightMcpBridge | undefined;
   readonly #open = new Map<string, Promise<OpenWorker>>();
   readonly #running = new Set<string>();
+  readonly #ticketQueues = new Map<string, Promise<void>>();
   #images: ImageProcessor | undefined;
   #closed = false;
 
@@ -152,7 +152,50 @@ export class WorkerManager {
     }
   }
 
-  async launch(ticketId: string, followUpMessage?: string): Promise<void> {
+  /** Serializes concurrent launches for the same ticket while keeping different tickets fully parallel. */
+  launch(ticketId: string, followUpMessage?: string): Promise<void> {
+    const prev = this.#ticketQueues.get(ticketId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(() => this.#runLaunch(ticketId, followUpMessage))
+      .finally(() => {
+        if (this.#ticketQueues.get(ticketId) === next) {
+          this.#ticketQueues.delete(ticketId);
+        }
+      });
+    this.#ticketQueues.set(ticketId, next);
+    return next;
+  }
+
+  #deliverOutcome(
+    ticket: Ticket,
+    msgKind: 'result' | 'attention' | 'problem',
+    noticeKind: 'result' | 'question' | 'failed',
+    text: string,
+  ): void {
+    this.#engine.addMessage({
+      scope: ticket.id,
+      role: msgKind === 'problem' ? 'system' : 'assistant',
+      kind: msgKind,
+      ticketId: ticket.id,
+      text,
+    });
+    // Deliver directly into the user's main/project chat (skip if opened as a direct standalone session without origin)
+    if (ticket.originMessageId || ticket.projectId) {
+      const targetScope = ticket.projectId ? `project:${ticket.projectId}` : 'main';
+      this.#engine.addMessage({
+        scope: targetScope,
+        role: msgKind === 'problem' ? 'system' : 'assistant',
+        kind: msgKind,
+        ticketId: ticket.id,
+        replyTo: ticket.originMessageId,
+        text,
+      });
+    }
+    this.#callbacks.onTicketNotice(ticket, noticeKind, text);
+  }
+
+  async #runLaunch(ticketId: string, followUpMessage?: string): Promise<void> {
     if (this.#closed) return;
     const ticket = this.#engine.getTicket(ticketId);
     if (!ticket) return;
@@ -160,7 +203,7 @@ export class WorkerManager {
     const budget = this.#policy.checkBudget(this.#engine.getDailyUsage());
     if (!budget.allowed) {
       const failed = this.#engine.updateTicket(ticketId, { status: 'failed', error: budget.reason });
-      if (failed) this.#callbacks.onTicketFinished(failed);
+      if (failed) this.#deliverOutcome(failed, 'problem', 'failed', budget.reason!);
       return;
     }
 
@@ -222,8 +265,7 @@ export class WorkerManager {
         const text = extractAssistantText(lastAssistant?.model?.at(-1)?.content) || 'Task finished.';
         const done = this.#engine.updateTicket(ticketId, { status: 'completed', summary: text });
         if (done) {
-          this.#engine.addMessage({ scope: ticketId, role: 'assistant', kind: 'result', ticketId, text });
-          this.#callbacks.onTicketFinished(done);
+          this.#deliverOutcome(done, 'result', 'result', text);
         }
       }
 
@@ -237,8 +279,9 @@ export class WorkerManager {
       const latest = this.#engine.getTicket(ticketId);
       if (latest && latest.status !== 'stopped') {
         const failed = this.#engine.updateTicket(ticketId, { status: 'failed', error: msg });
-        this.#engine.addMessage({ scope: ticketId, role: 'system', kind: 'problem', ticketId, text: `Error: ${msg}` });
-        if (failed) this.#callbacks.onTicketFinished(failed);
+        if (failed) {
+          this.#deliverOutcome(failed, 'problem', 'failed', `任务「${failed.title}」执行失败：${msg}`);
+        }
       }
     } finally {
       if (openHarness && usageBefore) {
@@ -420,6 +463,22 @@ export class WorkerManager {
               }),
             ]
           : []),
+        ...(ticket.parentIds.length
+          ? [
+              section('references', () => {
+                const parts: string[] = [];
+                for (const refId of ticket.parentIds) {
+                  const refTicket = this.#engine.getTicket(refId);
+                  const refMem = this.#memory.store.getRecord(refId);
+                  if (!refTicket && !refMem) continue;
+                  const title = refTicket?.title ?? refMem?.title ?? refId;
+                  const body = refMem?.record || refTicket?.summary || '(no summary)';
+                  parts.push(`### Referenced Task [${refId}] ${title}\nFolder: ${refTicket?.folder ?? workDir}\n${body.slice(0, 4000)}`);
+                }
+                return parts.length ? `## Referenced Prior Tasks\n${parts.join('\n\n')}` : undefined;
+              }),
+            ]
+          : []),
       ];
 
       registry.install(
@@ -538,8 +597,7 @@ export class WorkerManager {
       }),
       execute: async ({ summary }) => {
         const updated = this.#engine.updateTicket(ticketId, { status: 'completed', summary, humanQuestion: null });
-        this.#engine.addMessage({ scope: ticketId, role: 'assistant', kind: 'result', ticketId, text: summary });
-        if (updated) this.#callbacks.onTicketFinished(updated);
+        if (updated) this.#deliverOutcome(updated, 'result', 'result', summary);
         return {
           output: [{ type: 'text', text: 'Ticket marked completed.' }],
           control: { terminate: true },
@@ -557,8 +615,7 @@ export class WorkerManager {
       }),
       execute: async ({ question }) => {
         const updated = this.#engine.updateTicket(ticketId, { status: 'waiting_human', humanQuestion: question });
-        this.#engine.addMessage({ scope: ticketId, role: 'assistant', kind: 'attention', ticketId, text: question });
-        if (updated) this.#callbacks.onTicketNeedsHuman(updated, question);
+        if (updated) this.#deliverOutcome(updated, 'attention', 'question', question);
         return {
           output: [{ type: 'text', text: 'Question sent to user.' }],
           control: { terminate: true },

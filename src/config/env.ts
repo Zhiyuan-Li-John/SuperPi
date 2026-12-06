@@ -1,9 +1,19 @@
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
+export type ModelProvider = 'openai' | 'deepseek' | 'openai-compatible';
+
 export type ModelChoice = {
-  provider: 'openai' | 'deepseek';
+  provider: ModelProvider;
   modelId: string;
+};
+
+export type CompatibleLlmConfig = {
+  baseUrl: string;
+  apiKey: string;
+  modelId: string;
+  contextWindow: number;
+  maxTokens: number;
 };
 
 export type AppConfig = {
@@ -17,6 +27,7 @@ export type AppConfig = {
   maxDailyCostUsd: number;
   openaiApiKey: string;
   deepseekApiKey: string;
+  compatibleLlm?: CompatibleLlmConfig;
   routerModel: ModelChoice;
   workerModel: ModelChoice;
   memoryModel: ModelChoice;
@@ -42,10 +53,18 @@ function parseModel(raw: string, fallback: ModelChoice): ModelChoice {
   if (idx === -1) return { provider: fallback.provider, modelId: trimmed };
   const provider = trimmed.slice(0, idx).trim();
   const modelId = trimmed.slice(idx + 1).trim();
-  if ((provider !== 'openai' && provider !== 'deepseek') || !modelId) {
-    throw new Error(`Invalid model spec "${raw}". Expected "openai:<id>" or "deepseek:<id>".`);
+  if ((provider !== 'openai' && provider !== 'deepseek' && provider !== 'openai-compatible') || !modelId) {
+    throw new Error(`Invalid model spec "${raw}". Expected "openai:<id>", "deepseek:<id>", or "openai-compatible:<id>".`);
   }
   return { provider, modelId };
+}
+
+function parsePositiveInt(raw: string | undefined, fallback: number, name: string): number {
+  const val = Number(raw || fallback);
+  if (!Number.isSafeInteger(val) || val <= 0) {
+    throw new Error(`${name} must be a positive integer`);
+  }
+  return val;
 }
 
 function expandHome(p: string): string {
@@ -58,19 +77,31 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const appEnv = env.APP_ENV === 'production' ? 'production' : 'local';
   const openaiApiKey = (env.OPENAI_API_KEY ?? '').trim();
   const deepseekApiKey = (env.DEEPSEEK_API_KEY ?? '').trim();
+  const rawCompatBaseUrl = (env.LLM_BASE_URL ?? '').trim();
+  const compatibleLlm: CompatibleLlmConfig | undefined = rawCompatBaseUrl
+    ? {
+        baseUrl: rawCompatBaseUrl.replace(/\/+$/, '').replace(/\/chat\/completions$/, ''),
+        apiKey: (env.LLM_API_KEY ?? '').trim(),
+        modelId: (env.LLM_MODEL ?? 'gpt-4o-mini').trim(),
+        contextWindow: parsePositiveInt(env.LLM_CONTEXT_WINDOW, 128_000, 'LLM_CONTEXT_WINDOW'),
+        maxTokens: parsePositiveInt(env.LLM_MAX_TOKENS, 32_768, 'LLM_MAX_TOKENS'),
+      }
+    : undefined;
 
-  if (!openaiApiKey && !deepseekApiKey) {
-    throw new Error('At least one of OPENAI_API_KEY or DEEPSEEK_API_KEY must be set.');
+  if (!openaiApiKey && !deepseekApiKey && !compatibleLlm) {
+    throw new Error('At least one of OPENAI_API_KEY, DEEPSEEK_API_KEY, or LLM_BASE_URL must be set.');
   }
 
-  const defaultProvider: 'openai' | 'deepseek' = openaiApiKey ? 'openai' : 'deepseek';
-  const defaultWorker: ModelChoice =
-    defaultProvider === 'openai'
-      ? { provider: 'openai', modelId: 'gpt-5.4-mini' }
-      : { provider: 'deepseek', modelId: 'deepseek-flash' };
+  const defaultWorker: ModelChoice = openaiApiKey
+    ? { provider: 'openai', modelId: 'gpt-5.4-mini' }
+    : deepseekApiKey
+      ? { provider: 'deepseek', modelId: 'deepseek-flash' }
+      : { provider: 'openai-compatible', modelId: compatibleLlm!.modelId };
   const defaultFast: ModelChoice = deepseekApiKey
     ? { provider: 'deepseek', modelId: 'deepseek-flash' }
-    : { provider: 'openai', modelId: 'gpt-5.4-mini' };
+    : openaiApiKey
+      ? { provider: 'openai', modelId: 'gpt-5.4-mini' }
+      : { provider: 'openai-compatible', modelId: compatibleLlm!.modelId };
 
   const defaultDataDir = appEnv === 'production' ? '/srv/superpi/data' : join(homedir(), '.local/share/superpi');
   const dataDir = resolve(expandHome(env.SUPERPI_DATA_DIR || defaultDataDir));
@@ -102,6 +133,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     maxDailyCostUsd,
     openaiApiKey,
     deepseekApiKey,
+    ...(compatibleLlm ? { compatibleLlm } : {}),
     routerModel: parseModel(env.ROUTER_MODEL ?? '', defaultFast),
     workerModel: parseModel(env.WORKER_MODEL ?? '', defaultWorker),
     memoryModel: parseModel(env.MEMORY_MODEL ?? '', defaultFast),

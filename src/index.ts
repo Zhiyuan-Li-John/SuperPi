@@ -119,8 +119,7 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
     memory,
     policy,
     callbacks: {
-      onTicketFinished: (ticket) => router.notifyWorkerFinished(ticket),
-      onTicketNeedsHuman: (ticket, question) => router.notifyWorkerNeedsHuman(ticket, question),
+      onTicketNotice: (ticket, kind, text) => router.recordTicketNotice(ticket, kind, text),
     },
   });
   await workers.init();
