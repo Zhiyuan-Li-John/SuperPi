@@ -902,7 +902,7 @@ $('ticket-delete').onclick = () => {
   if (!t) return;
   askDialog({
     title: `删除会话「${t.title}」`,
-    text: '删除后该会话记录将从列表移除，无法恢复。',
+    text: '将同步清除主对话中的相关消息、执行过程记录与任务记忆（不会删除 Mac mini 上的本地文件），删除后无法恢复。',
     label: '删除',
     danger: true,
     run: async () => {
@@ -1545,6 +1545,11 @@ function connectEvents() {
       render();
     } else if (data.type === 'ticket_deleted') {
       state.tickets.delete(data.id);
+      const removedIds = new Set(data.deletedMessageIds ?? []);
+      for (const [scopeKey, list] of state.messagesByScope.entries()) {
+        const filtered = list.filter((m) => m.ticketId !== data.id && !removedIds.has(m.id));
+        if (filtered.length !== list.length) state.messagesByScope.set(scopeKey, filtered);
+      }
       if (view === data.id) go();
       else render();
     } else if (data.type === 'project') {

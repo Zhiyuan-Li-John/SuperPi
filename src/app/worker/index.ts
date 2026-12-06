@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { BACKGROUND_CONTEXT as CONTEXT } from '@earendil-works/chord/context';
 import type { Models } from '@earendil-works/pi-ai/models';
@@ -306,6 +306,15 @@ export class WorkerManager {
       await open.root.abort(CONTEXT, { background: true }).catch(() => {});
     }
     await this.#closeHarness(ticketId);
+  }
+
+  /** Stops the worker, closes its SQLite harness, and deletes its persisted SQLite files from GCP disk. */
+  async deleteTicket(ticketId: string): Promise<void> {
+    await this.stop(ticketId);
+    const base = this.#statePath(ticketId);
+    for (const suffix of ['', '-wal', '-shm']) {
+      rmSync(`${base}${suffix}`, { force: true });
+    }
   }
 
   async readTranscript(ticketId: string): Promise<TranscriptRow[]> {

@@ -270,9 +270,35 @@ export class SuperPiEngine {
   deleteTicket(id: string): boolean {
     const existing = this.getTicket(id);
     if (!existing) return false;
-    this.#db.prepare('DELETE FROM messages WHERE scope = ?').run(existing.id);
-    this.#db.prepare('DELETE FROM tickets WHERE id = ?').run(existing.id);
-    this.emit({ type: 'ticket_deleted', id: existing.id });
+    const linked = this.#db
+      .prepare('SELECT id FROM messages WHERE scope = ? OR ticket_id = ?')
+      .all(existing.id, existing.id) as { id: string }[];
+    const sharedOrigin = existing.originMessageId
+      ? Boolean(
+          this.#db
+            .prepare('SELECT 1 FROM tickets WHERE origin_message_id = ? AND id != ? LIMIT 1')
+            .get(existing.originMessageId, existing.id),
+        )
+      : false;
+    const deleteOrigin = Boolean(existing.originMessageId && !sharedOrigin);
+    const deletedMessageIds = [
+      ...new Set([...linked.map((r) => r.id), ...(deleteOrigin && existing.originMessageId ? [existing.originMessageId] : [])]),
+    ];
+
+    this.#db.exec('BEGIN IMMEDIATE');
+    try {
+      this.#db.prepare('DELETE FROM messages WHERE scope = ? OR ticket_id = ?').run(existing.id, existing.id);
+      if (deleteOrigin && existing.originMessageId) {
+        this.#db.prepare('DELETE FROM messages WHERE id = ?').run(existing.originMessageId);
+      }
+      this.#db.prepare('DELETE FROM tickets WHERE id = ?').run(existing.id);
+      this.#db.exec('COMMIT');
+    } catch (err) {
+      this.#db.exec('ROLLBACK');
+      throw err;
+    }
+
+    this.emit({ type: 'ticket_deleted', id: existing.id, deletedMessageIds });
     return true;
   }
 

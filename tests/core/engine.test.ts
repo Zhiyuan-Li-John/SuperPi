@@ -70,6 +70,92 @@ describe('SuperPiEngine', () => {
       engine.close();
     }
   });
+
+  it('deletes ticket alongside linked main/ticket messages and origin message while preserving unrelated or shared messages', () => {
+    const dir = tempDir();
+    const engine = new SuperPiEngine(join(dir, 'engine.sqlite'));
+    try {
+      const events: { type: string; id?: string; deletedMessageIds?: string[] }[] = [];
+      engine.subscribe((ev) => {
+        if (ev.type === 'ticket_deleted') events.push(ev);
+      });
+
+      const unrelated = engine.addMessage({ scope: 'main', role: 'user', kind: 'chat', text: '无关消息' });
+      const originA = engine.addMessage({ scope: 'main', role: 'user', kind: 'chat', text: '任务A请求' });
+      const ticketA = engine.createTicket({
+        title: '任务A',
+        prompt: '执行任务A',
+        machine: 'superpi-mini',
+        folder: '~/SuperPi-work',
+        originMessageId: originA.id,
+      });
+      const ackA = engine.addMessage({
+        scope: 'main',
+        role: 'assistant',
+        kind: 'ack',
+        ticketId: ticketA.id,
+        replyTo: originA.id,
+        text: '已交给任务A处理',
+      });
+      const resA = engine.addMessage({
+        scope: 'main',
+        role: 'assistant',
+        kind: 'result',
+        ticketId: ticketA.id,
+        replyTo: originA.id,
+        text: '任务A完成',
+      });
+      const innerA = engine.addMessage({
+        scope: ticketA.id,
+        role: 'user',
+        kind: 'chat',
+        ticketId: ticketA.id,
+        text: '补充指令',
+      });
+
+      // Two tickets sharing one origin message
+      const sharedOrigin = engine.addMessage({ scope: 'main', role: 'user', kind: 'chat', text: '同时做B和C' });
+      const ticketB = engine.createTicket({
+        title: '任务B',
+        prompt: '执行任务B',
+        machine: 'superpi-mini',
+        folder: '~/SuperPi-work',
+        originMessageId: sharedOrigin.id,
+      });
+      const ticketC = engine.createTicket({
+        title: '任务C',
+        prompt: '执行任务C',
+        machine: 'superpi-mini',
+        folder: '~/SuperPi-work',
+        originMessageId: sharedOrigin.id,
+      });
+      const ackB = engine.addMessage({
+        scope: 'main',
+        role: 'assistant',
+        kind: 'ack',
+        ticketId: ticketB.id,
+        replyTo: sharedOrigin.id,
+        text: '已开启任务B',
+      });
+
+      expect(engine.deleteTicket(ticketA.id)).toBe(true);
+      expect(engine.getTicket(ticketA.id)).toBeUndefined();
+      expect(engine.listMessages(ticketA.id, 10)).toHaveLength(0);
+      expect(engine.listMessages('main', 20).map((m) => m.id)).toEqual([unrelated.id, sharedOrigin.id, ackB.id]);
+      expect(events[0]?.id).toBe(ticketA.id);
+      expect(new Set(events[0]?.deletedMessageIds)).toEqual(new Set([originA.id, ackA.id, resA.id, innerA.id]));
+
+      // Deleting ticketB keeps sharedOrigin because ticketC still references it
+      expect(engine.deleteTicket(ticketB.id)).toBe(true);
+      expect(engine.listMessages('main', 20).map((m) => m.id)).toEqual([unrelated.id, sharedOrigin.id]);
+
+      // Deleting ticketC now deletes sharedOrigin too
+      expect(engine.deleteTicket(ticketC.id)).toBe(true);
+      expect(engine.listMessages('main', 20).map((m) => m.id)).toEqual([unrelated.id]);
+    } finally {
+      engine.close();
+    }
+  });
 });
 
 describe('OpenAI-compatible LLM_* config & Router notice formatting', () => {
@@ -151,6 +237,11 @@ describe('MemoryStore', () => {
       expect(store.getProfile()?.text).toContain('superpi-mini');
       expect(store.listNotes(true)).toHaveLength(0);
       expect(store.pendingConsolidation().observations).toHaveLength(0);
+
+      expect(store.deleteRecord('ticket-1')).toBe(true);
+      expect(store.deleteRecord('ticket-1')).toBe(false);
+      expect(store.search('Tailscale 浏览器', 5)).toHaveLength(0);
+      expect(store.getProfile()?.text).toContain('superpi-mini');
     } finally {
       store.close();
     }

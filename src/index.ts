@@ -425,7 +425,8 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
           return sendJson(res, 200, { ok: true });
         }
         if (method === 'DELETE' && !action) {
-          await workers.stop(ticketId);
+          await workers.deleteTicket(ticketId);
+          memory.forgetTicket(ticketId);
           engine.deleteTicket(ticketId);
           return sendJson(res, 200, { ok: true });
         }

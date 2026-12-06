@@ -57,6 +57,12 @@ export class MemoryManager {
     return { id: note.id, text: note.text };
   }
 
+  forgetTicket(ticketId: string): void {
+    if (this.store.deleteRecord(ticketId)) {
+      this.#onChanged?.();
+    }
+  }
+
   /** Fast local/model-backed extraction when a ticket finishes or rests. */
   async memorizeTicket(ticket: Ticket, transcriptExcerpt: string): Promise<void> {
     const fallbackLine = (ticket.summary || ticket.prompt).replace(/\s+/g, ' ').slice(0, 140);

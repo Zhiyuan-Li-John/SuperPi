@@ -153,6 +153,11 @@ export class MemoryStore {
     return row ? this.#mapRecord(row) : undefined;
   }
 
+  deleteRecord(ticketId: string): boolean {
+    const res = this.#db.prepare('DELETE FROM records WHERE ticket_id = ?').run(ticketId);
+    return Number(res.changes) > 0;
+  }
+
   listRecords(projectId?: string | null, limit = 50): TaskMemoryRecord[] {
     const rows = (
       projectId === undefined
