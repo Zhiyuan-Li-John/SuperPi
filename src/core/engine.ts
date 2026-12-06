@@ -351,6 +351,23 @@ export class SuperPiEngine {
     return message;
   }
 
+  getMessage(id: string): ChatMessage | undefined {
+    const row = this.#db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? this.#mapMessage(row) : undefined;
+  }
+
+  /**
+   * Removes a single chat message from display without affecting any Ticket,
+   * Worker SQLite transcript, Memory record, or execution-node files.
+   */
+  deleteMessage(id: string): ChatMessage | undefined {
+    const existing = this.getMessage(id);
+    if (!existing) return undefined;
+    this.#db.prepare('DELETE FROM messages WHERE id = ?').run(existing.id);
+    this.emit({ type: 'message_deleted', id: existing.id, scope: existing.scope });
+    return existing;
+  }
+
   listMessages(scope = 'main', limit = 200): ChatMessage[] {
     const rows = this.#db
       .prepare(
@@ -359,7 +376,11 @@ export class SuperPiEngine {
          ) ORDER BY created_at ASC, _rid ASC`,
       )
       .all(scope, limit) as Record<string, unknown>[];
-    return rows.map((r) => ({
+    return rows.map((r) => this.#mapMessage(r));
+  }
+
+  #mapMessage(r: Record<string, unknown>): ChatMessage {
+    return {
       id: String(r.id),
       scope: String(r.scope),
       role: String(r.role) as ChatMessage['role'],
@@ -368,7 +389,7 @@ export class SuperPiEngine {
       replyTo: r.reply_to == null ? null : String(r.reply_to),
       text: String(r.text),
       createdAt: String(r.created_at),
-    }));
+    };
   }
 
   // --- Daily Cost Usage ---

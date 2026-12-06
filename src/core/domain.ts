@@ -62,6 +62,7 @@ export type AgentActivity = {
 
 export type RuntimeEvent =
   | { type: 'message'; message: ChatMessage }
+  | { type: 'message_deleted'; id: string; scope: string }
   | { type: 'ticket'; ticket: Ticket }
   | { type: 'ticket_deleted'; id: string; deletedMessageIds: string[] }
   | { type: 'project'; project: Project }

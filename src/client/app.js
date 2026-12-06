@@ -302,7 +302,9 @@ function render() {
       nodes.push(el('div', 'day', `${(lastDay = d)} ${clock(msg.createdAt)}`));
     }
     if (msg.role === 'system' && msg.kind === 'problem') {
-      nodes.push(el('div', 'note', escape(msg.text)));
+      const noteEl = el('div', 'note', escape(msg.text));
+      noteEl.dataset.msgId = msg.id;
+      nodes.push(noteEl);
       continue;
     }
 
@@ -1539,6 +1541,13 @@ function connectEvents() {
       }
       if (view && m.scope === view) void loadTranscript(view);
       render();
+    } else if (data.type === 'message_deleted') {
+      const list = state.messagesByScope.get(data.scope);
+      if (list) {
+        const filtered = list.filter((m) => m.id !== data.id);
+        if (filtered.length !== list.length) state.messagesByScope.set(data.scope, filtered);
+      }
+      render();
     } else if (data.type === 'ticket') {
       state.tickets.set(data.ticket.id, data.ticket);
       if (view === data.ticket.id) void loadTranscript(view);
@@ -1632,5 +1641,219 @@ document.addEventListener('visibilitychange', () => {
     void syncAfterReconnect();
   }
 });
+
+// Main/project chat 1-second left-click long-press action menu (display-only message delete)
+(() => {
+  const LONG_PRESS_MS = 1000;
+  const VISUAL_DELAY_MS = 180;
+  const MOVE_CANCEL_PX = 8;
+
+  let holdTimer = null;
+  let visualTimer = null;
+  let pressingEl = null;
+  let selectedEl = null;
+  let activeMenu = null;
+  let startX = 0;
+  let startY = 0;
+  let suppressNextClick = false;
+  let suppressResetTimer = null;
+
+  function clearHold() {
+    if (holdTimer) {
+      clearTimeout(holdTimer);
+      holdTimer = null;
+    }
+    if (visualTimer) {
+      clearTimeout(visualTimer);
+      visualTimer = null;
+    }
+    if (pressingEl) {
+      pressingEl.classList.remove('pressing');
+      pressingEl = null;
+    }
+  }
+
+  function closeMsgMenu() {
+    if (activeMenu) {
+      activeMenu.remove();
+      activeMenu = null;
+    }
+    if (selectedEl) {
+      selectedEl.classList.remove('msg-selected');
+      selectedEl = null;
+    }
+  }
+
+  function openMsgMenu(msg, targetEl, clientX, clientY) {
+    closeMsgMenu();
+    selectedEl = targetEl;
+    selectedEl.classList.add('msg-selected');
+
+    const menu = document.createElement('div');
+    menu.className = 'msg-menu';
+    menu.setAttribute('role', 'menu');
+
+    const hint = document.createElement('div');
+    hint.className = 'msg-menu-hint';
+    hint.textContent = msg.ticketId
+      ? '仅删除主界面显示，不影响对应会话、记忆与本地文件'
+      : '仅删除主界面显示，不影响后台记录';
+    menu.append(hint);
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.textContent = '复制消息内容';
+    copyBtn.onclick = async () => {
+      try {
+        await navigator.clipboard?.writeText(msg.text ?? '');
+      } catch {
+        // Ignore clipboard denial on non-HTTPS origins
+      }
+      closeMsgMenu();
+    };
+    menu.append(copyBtn);
+
+    if (msg.ticketId && state.tickets.has(msg.ticketId)) {
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.textContent = '进入对应会话 ›';
+      openBtn.onclick = () => {
+        closeMsgMenu();
+        go(msg.ticketId);
+      };
+      menu.append(openBtn);
+    }
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'danger';
+    delBtn.textContent = '删除此消息（仅主界面）';
+    delBtn.onclick = async () => {
+      delBtn.disabled = true;
+      try {
+        await api(`/api/messages/${encodeURIComponent(msg.id)}`, { method: 'DELETE' });
+        const list = state.messagesByScope.get(msg.scope);
+        if (list) {
+          state.messagesByScope.set(
+            msg.scope,
+            list.filter((m) => m.id !== msg.id),
+          );
+        }
+        closeMsgMenu();
+        render();
+      } catch (err) {
+        delBtn.disabled = false;
+        problem(err.message);
+      }
+    };
+    menu.append(delBtn);
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.textContent = '取消';
+    cancelBtn.onclick = () => closeMsgMenu();
+    menu.append(cancelBtn);
+
+    document.body.append(menu);
+    activeMenu = menu;
+
+    const rect = menu.getBoundingClientRect();
+    const pad = 12;
+    const left = Math.min(Math.max(pad, clientX - rect.width / 2), window.innerWidth - rect.width - pad);
+    const preferredTop = clientY - rect.height - 12;
+    const top =
+      preferredTop >= pad
+        ? preferredTop
+        : Math.min(clientY + 12, window.innerHeight - rect.height - pad);
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = `${Math.round(Math.max(pad, top))}px`;
+  }
+
+  timeline.addEventListener('pointerdown', (e) => {
+    if (view) return; // Only in main or project chat, never inside single-ticket transcript view
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (e.target.closest('a, .quote, .said-foot, input, textarea')) return;
+
+    const row = e.target.closest('[data-msg-id]');
+    if (!row) return;
+    const msgId = row.dataset.msgId;
+    const list = state.messagesByScope.get(currentScope()) ?? [];
+    const msg = list.find((m) => m.id === msgId);
+    if (!msg) return;
+
+    const targetEl = row.querySelector('.bubble') ?? row;
+    clearHold();
+    startX = e.clientX;
+    startY = e.clientY;
+    pressingEl = targetEl;
+
+    visualTimer = setTimeout(() => {
+      if (pressingEl) pressingEl.classList.add('pressing');
+    }, VISUAL_DELAY_MS);
+
+    holdTimer = setTimeout(() => {
+      const heldEl = pressingEl;
+      clearHold();
+      suppressNextClick = true;
+      window.getSelection?.()?.removeAllRanges();
+      if (heldEl && document.contains(heldEl)) {
+        openMsgMenu(msg, heldEl, startX, startY);
+      }
+    }, LONG_PRESS_MS);
+  });
+
+  timeline.addEventListener('pointermove', (e) => {
+    if (!holdTimer) return;
+    if (Math.hypot(e.clientX - startX, e.clientY - startY) > MOVE_CANCEL_PX) {
+      clearHold();
+    }
+  });
+
+  function onPointerRelease() {
+    clearHold();
+    if (suppressNextClick) {
+      clearTimeout(suppressResetTimer);
+      suppressResetTimer = setTimeout(() => {
+        suppressNextClick = false;
+      }, 400);
+    }
+  }
+
+  timeline.addEventListener('pointerup', onPointerRelease);
+  timeline.addEventListener('pointercancel', onPointerRelease);
+  timeline.addEventListener('contextmenu', clearHold);
+
+  // Prevent releasing left-click after 1s hold on an ack card from navigating into the ticket
+  timeline.addEventListener(
+    'click',
+    (e) => {
+      if (suppressNextClick) {
+        suppressNextClick = false;
+        clearTimeout(suppressResetTimer);
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    },
+    true,
+  );
+
+  scroller.addEventListener('scroll', () => {
+    clearHold();
+    closeMsgMenu();
+  });
+
+  document.addEventListener('pointerdown', (e) => {
+    if (activeMenu && !activeMenu.contains(e.target)) {
+      closeMsgMenu();
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      clearHold();
+      closeMsgMenu();
+    }
+  });
+})();
 
 void boot();

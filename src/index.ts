@@ -394,6 +394,18 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
         return sendJson(res, 200, { ok: true, profile: memory.store.getProfile() });
       }
 
+      const messageMatch = url.pathname.match(/^\/api\/messages\/([^/]+)$/);
+      if (messageMatch && method === 'DELETE') {
+        const msgId = messageMatch[1]!;
+        const existing = engine.getMessage(msgId);
+        if (!existing) return sendJson(res, 404, { error: 'Message not found' });
+        if (existing.scope !== 'main' && !existing.scope.startsWith('project:')) {
+          return sendJson(res, 400, { error: '仅支持删除主界面或项目聊天中的消息' });
+        }
+        engine.deleteMessage(existing.id);
+        return sendJson(res, 200, { ok: true, id: existing.id, scope: existing.scope });
+      }
+
       const ticketMatch = url.pathname.match(/^\/api\/tickets\/([^/]+)(?:\/(message|stop|transcript))?$/);
       if (ticketMatch) {
         const ticketId = ticketMatch[1]!;

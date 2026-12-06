@@ -168,6 +168,51 @@ describe('SuperPiEngine', () => {
       engine.close();
     }
   });
+
+  it('deleteMessage removes only that single main-chat message without touching the ticket or its internal messages', () => {
+    const dir = tempDir();
+    const engine = new SuperPiEngine(join(dir, 'engine.sqlite'));
+    try {
+      const deletedEvents: { id: string; scope: string }[] = [];
+      engine.subscribe((ev) => {
+        if (ev.type === 'message_deleted') deletedEvents.push({ id: ev.id, scope: ev.scope });
+      });
+
+      const userMsg = engine.addMessage({ scope: 'main', role: 'user', kind: 'chat', text: '帮我查一下日志' });
+      const ticket = engine.createTicket({
+        title: '查日志',
+        prompt: '帮我查一下日志',
+        machine: 'superpi-mini',
+        folder: '~/SuperPi-work',
+        originMessageId: userMsg.id,
+      });
+      const resultMsg = engine.addMessage({
+        scope: 'main',
+        role: 'assistant',
+        kind: 'result',
+        ticketId: ticket.id,
+        replyTo: userMsg.id,
+        text: '日志无异常',
+      });
+      const innerMsg = engine.addMessage({
+        scope: ticket.id,
+        role: 'user',
+        kind: 'chat',
+        ticketId: ticket.id,
+        text: '帮我查一下日志',
+      });
+
+      const removed = engine.deleteMessage(resultMsg.id);
+      expect(removed?.id).toBe(resultMsg.id);
+      expect(deletedEvents).toEqual([{ id: resultMsg.id, scope: 'main' }]);
+      // Only resultMsg is gone from main; userMsg, ticket, and inner ticket messages remain intact
+      expect(engine.listMessages('main', 20).map((m) => m.id)).toEqual([userMsg.id]);
+      expect(engine.getTicket(ticket.id)?.id).toBe(ticket.id);
+      expect(engine.listMessages(ticket.id, 20).map((m) => m.id)).toEqual([innerMsg.id]);
+    } finally {
+      engine.close();
+    }
+  });
 });
 
 describe('OpenAI-compatible LLM_* config & Router notice formatting', () => {

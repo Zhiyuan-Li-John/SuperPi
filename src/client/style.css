@@ -337,6 +337,81 @@ details.task > summary::-webkit-details-marker { display: none; }
 .ask-foot button[type=submit] { background: var(--accent); border-color: var(--accent); color: #fff; }
 .ask-foot button.danger { background: var(--bad); border-color: var(--bad); color: #fff; }
 
+/* Main/project message 1s long-press selection & floating action menu */
+.row[data-msg-id] .bubble,
+.note[data-msg-id] {
+  position: relative;
+  transition: transform .16s ease, box-shadow .16s ease;
+}
+.row[data-msg-id] .bubble.pressing,
+.note[data-msg-id].pressing {
+  transform: scale(.988);
+  box-shadow: 0 0 0 2px rgba(24,24,27,.14);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.row[data-msg-id] .bubble.pressing::after,
+.note[data-msg-id].pressing::after {
+  content: "";
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: 0;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--accent);
+  transform-origin: left center;
+  animation: msg-hold-progress .82s linear forwards;
+  pointer-events: none;
+}
+.row[data-msg-id] .bubble.msg-selected,
+.note[data-msg-id].msg-selected {
+  box-shadow: 0 0 0 2px rgba(24,24,27,.28);
+}
+@keyframes msg-hold-progress {
+  from { transform: scaleX(0); opacity: .45; }
+  to { transform: scaleX(1); opacity: .9; }
+}
+.msg-menu {
+  position: fixed;
+  z-index: 40;
+  min-width: 214px;
+  max-width: 268px;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  box-shadow: 0 10px 30px rgba(0,0,0,.14), 0 1px 3px rgba(0,0,0,.06);
+  animation: msg-menu-in .14s cubic-bezier(.2, .9, .3, 1);
+}
+@keyframes msg-menu-in {
+  from { opacity: 0; transform: scale(.94); }
+  to { opacity: 1; transform: scale(1); }
+}
+.msg-menu-hint {
+  padding: 6px 10px 7px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+.msg-menu button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+  text-align: left;
+}
+.msg-menu button:hover { background: #f4f4f5; }
+.msg-menu button.danger { color: var(--bad); }
+.msg-menu button.danger:hover { background: #fee2e2; }
+.msg-menu button:disabled { opacity: .5; cursor: default; }
+
 @media (max-width: 900px) {
   .drawer { position: fixed; right: 0; top: 0; bottom: 0; width: min(372px, calc(100vw - 52px)); box-shadow: -4px 0 16px rgba(0,0,0,.12); }
   .page-side { width: 160px; }
