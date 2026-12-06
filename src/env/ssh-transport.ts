@@ -12,6 +12,8 @@ import type { ExecutionHost, MachineStatus } from './protocol.ts';
  *   official Rust `pi-env` daemon over SSH without any custom agent code on Mac mini.
  * - `local` mode (Dev Mac testing): uses Pi Durable's `NodeExecutionEnv` directly in workspace.
  */
+const PROBE_CACHE_MS = 30_000;
+
 export class PiEnvExecutionHost implements ExecutionHost {
   readonly machineName: string;
   readonly mode: 'ssh' | 'local';
@@ -22,6 +24,7 @@ export class PiEnvExecutionHost implements ExecutionHost {
   #connection: Connection | undefined;
   readonly #envs = new Map<string, ExecutionEnv>();
   #lastStatus: MachineStatus;
+  #lastProbedAt = 0;
 
   constructor(execConfig: AppConfig['exec']) {
     this.#execConfig = execConfig;
@@ -89,7 +92,7 @@ export class PiEnvExecutionHost implements ExecutionHost {
     }
   }
 
-  async probe(): Promise<MachineStatus> {
+  async probe(force = false): Promise<MachineStatus> {
     if (this.mode === 'local') {
       this.#lastStatus = {
         name: this.machineName,
@@ -101,6 +104,11 @@ export class PiEnvExecutionHost implements ExecutionHost {
         platform: process.platform,
         arch: process.arch,
       };
+      this.#lastProbedAt = Date.now();
+      return this.#lastStatus;
+    }
+
+    if (!force && this.#lastStatus.online && Date.now() - this.#lastProbedAt < PROBE_CACHE_MS) {
       return this.#lastStatus;
     }
 
@@ -124,8 +132,10 @@ export class PiEnvExecutionHost implements ExecutionHost {
         platform,
         arch,
       };
+      this.#lastProbedAt = Date.now();
       return this.#lastStatus;
     } catch (err) {
+      this.#lastProbedAt = 0;
       this.#lastStatus = {
         ...this.#lastStatus,
         online: false,

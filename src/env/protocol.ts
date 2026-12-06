@@ -35,8 +35,8 @@ export interface ExecutionHost {
   /** Ensures a workspace directory exists on the execution node. */
   ensureDir(folder: string): Promise<void>;
 
-  /** Probes whether the execution node is currently reachable. */
-  probe(): Promise<MachineStatus>;
+  /** Probes whether the execution node is currently reachable (uses short online cache unless force=true). */
+  probe(force?: boolean): Promise<MachineStatus>;
 
   /** Gracefully closes remote connections and cleans up child processes. */
   close(): void;

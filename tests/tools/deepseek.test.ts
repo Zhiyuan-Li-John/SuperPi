@@ -23,22 +23,37 @@ function mockFetch(routes: Record<string, { status?: number; body: unknown }>): 
 }
 
 describe('DeepSeek cloud tools', () => {
-  it('runs web_search and web_fetch through DeepSeek tools API', async () => {
+  it('runs web_search (defaulting need_content=true) and web_fetch through DeepSeek tools API', async () => {
+    const searchBodies: Record<string, unknown>[] = [];
     const client = createDeepSeekToolsClient({
       apiKey: 'ds-test-key',
-      fetchImpl: mockFetch({
-        '/tools/search': {
-          body: {
-            results: [{ title: 'Pi Durable', url: 'https://example.com/pi', snippet: 'Durable harness' }],
+      fetchImpl: (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes('/tools/search')) {
+          searchBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
+          return new Response(
+            JSON.stringify({
+              results: [
+                {
+                  title: 'Pi Durable',
+                  url: 'https://example.com/pi',
+                  snippet: 'Durable harness',
+                  content: 'Full inline page content from DeepSeek Search',
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return mockFetch({
+          '/tools/fetch': {
+            body: {
+              title: 'Pi Durable',
+              content: '# Pi Durable\nHello world',
+            },
           },
-        },
-        '/tools/fetch': {
-          body: {
-            title: 'Pi Durable',
-            content: '# Pi Durable\nHello world',
-          },
-        },
-      }),
+        })(input, init);
+      }) as typeof fetch,
     });
 
     const searchTool = createWebSearchTool(client);
@@ -48,7 +63,17 @@ describe('DeepSeek cloud tools', () => {
       { abortSignal: new AbortController().signal } as never,
     );
     expect(searchRes.isError).toBeUndefined();
-    expect(searchRes.output?.[0]?.type === 'text' ? searchRes.output[0].text : '').toContain('Pi Durable');
+    expect(searchBodies[0]?.need_content).toBe(true);
+    const searchText = searchRes.output?.[0]?.type === 'text' ? searchRes.output[0].text : '';
+    expect(searchText).toContain('Pi Durable');
+    expect(searchText).toContain('Full inline page content');
+
+    await searchTool.execute(
+      { query: 'pi-durable', content: false },
+      {} as never,
+      { abortSignal: new AbortController().signal } as never,
+    );
+    expect(searchBodies[1]?.need_content).toBe(false);
 
     const fetchTool = createWebFetchTool(client);
     const fetchRes = await fetchTool.execute(

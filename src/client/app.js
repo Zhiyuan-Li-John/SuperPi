@@ -934,6 +934,10 @@ async function sendMessage(text) {
   scroller.scrollTop = scroller.scrollHeight;
   try {
     await api('/api/chat', 'POST', { text, ...(hereScope ? { projectId: hereScope } : {}) });
+    if (!sse || sse.readyState !== EventSource.OPEN) {
+      connectEvents();
+      setTimeout(() => void syncAfterReconnect(), 2500);
+    }
   } catch (err) {
     state.pending = state.pending.filter((x) => x !== pending);
     problem(`发送失败：${err.message}`);
@@ -1404,11 +1408,24 @@ function renderAccount() {
   $('account-body').replaceChildren(budgetCard, modelsCard, securityCard);
 }
 
-// SSE live synchronization
+// SSE live synchronization with auto-resync on reconnect & tab resume
+async function syncAfterReconnect() {
+  try {
+    await refreshState();
+    if (!view && scope) await loadProjectMessages(scope);
+    if (view && view !== NEW) await loadTranscript(view);
+  } catch {}
+}
+
+let sseConnectedBefore = false;
 function connectEvents() {
   sse?.close();
   sse = new EventSource('/api/events');
-  sse.onopen = () => problem();
+  sse.onopen = () => {
+    problem();
+    if (sseConnectedBefore) void syncAfterReconnect();
+    sseConnectedBefore = true;
+  };
   sse.onerror = () => {
     problem('连接中断，正在重连…');
   };
@@ -1513,5 +1530,12 @@ async function boot() {
   connectEvents();
   route();
 }
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && state.loaded) {
+    if (!sse || sse.readyState === EventSource.CLOSED) connectEvents();
+    void syncAfterReconnect();
+  }
+});
 
 void boot();

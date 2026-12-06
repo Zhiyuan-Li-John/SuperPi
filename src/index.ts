@@ -156,6 +156,16 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
   };
 
   const sseClients = new Set<ServerResponse>();
+  const sseBeat = setInterval(() => {
+    for (const client of sseClients) {
+      try {
+        client.write(': keep-alive\n\n');
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  }, 15_000);
+  sseBeat.unref();
   const unsubscribe = engine.subscribe((event) => {
     const line = `data: ${JSON.stringify(event)}\n\n`;
     for (const res of sseClients) {
@@ -221,12 +231,15 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
       }
 
       if (method === 'GET' && url.pathname === '/api/events') {
+        res.setTimeout(0);
+        req.socket.setKeepAlive(true, 15_000);
         res.writeHead(200, {
           'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-cache, no-transform',
           connection: 'keep-alive',
+          'x-accel-buffering': 'no',
         });
-        res.write(': connected\n\n');
+        res.write('retry: 1500\n: connected\n\n');
         sseClients.add(res);
         req.on('close', () => sseClients.delete(res));
         return;
@@ -251,7 +264,7 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
       }
 
       if (method === 'POST' && url.pathname === '/api/machine/probe') {
-        const status = await host.probe();
+        const status = await host.probe(true);
         return sendJson(res, 200, { machine: status });
       }
 
@@ -426,6 +439,8 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
     }
   });
 
+  server.requestTimeout = 0;
+
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(config.port, config.host, () => resolve());
@@ -440,6 +455,7 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
   }
 
   const close = async () => {
+    clearInterval(sseBeat);
     unsubscribe();
     for (const res of sseClients) res.end();
     sseClients.clear();

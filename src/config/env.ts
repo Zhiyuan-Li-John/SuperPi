@@ -66,11 +66,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const defaultProvider: 'openai' | 'deepseek' = openaiApiKey ? 'openai' : 'deepseek';
   const defaultWorker: ModelChoice =
     defaultProvider === 'openai'
-      ? { provider: 'openai', modelId: 'gpt-5.2' }
-      : { provider: 'deepseek', modelId: 'deepseek-v4-pro' };
+      ? { provider: 'openai', modelId: 'gpt-5.4-mini' }
+      : { provider: 'deepseek', modelId: 'deepseek-flash' };
   const defaultFast: ModelChoice = deepseekApiKey
     ? { provider: 'deepseek', modelId: 'deepseek-flash' }
-    : { provider: 'openai', modelId: 'gpt-5-mini' };
+    : { provider: 'openai', modelId: 'gpt-5.4-mini' };
 
   const defaultDataDir = appEnv === 'production' ? '/srv/superpi/data' : join(homedir(), '.local/share/superpi');
   const dataDir = resolve(expandHome(env.SUPERPI_DATA_DIR || defaultDataDir));

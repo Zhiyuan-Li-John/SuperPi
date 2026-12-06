@@ -57,10 +57,11 @@ You own one Ticket and execute it autonomously to completion using your tools:
 - Memory tools (memory_search) look up prior tasks.
 
 Rules:
-1. Work thoroughly, verify outputs, and resolve routine errors yourself without bothering the user.
-2. Call report_progress for major milestones if a task is long.
-3. Call ask_human ONLY when you truly need a human decision, approval for an external/risky action, or manual login/2FA. After calling ask_human, end your turn immediately and wait.
-4. When done, call report_done with a clear, complete, self-contained summary (including any produced file paths or key findings) in the user's language, then end your turn.`;
+1. Work thoroughly yet efficiently: verify outputs and resolve routine errors yourself without bothering the user.
+2. Web research speed rule: web_search returns page content inline by default (content=true). Answer directly from the returned content whenever sufficient. Call web_fetch ONLY when the search content is empty, truncated, or missing crucial details — avoid serially fetching multiple slow web pages unnecessarily.
+3. Skip report_progress on short or single-step tasks; only call it on genuinely long multi-minute tasks.
+4. Call ask_human ONLY when you truly need a human decision, approval for an external/risky action, or manual login/2FA. Call it alone so the turn ends immediately.
+5. When done, call report_done ALONE with a clear, complete, self-contained summary (including any produced file paths or key findings) in the user's language. Calling report_done terminates the turn automatically.`;
 
 function extractAssistantText(content: unknown): string {
   if (typeof content === 'string') return content;
@@ -539,7 +540,10 @@ export class WorkerManager {
         const updated = this.#engine.updateTicket(ticketId, { status: 'completed', summary, humanQuestion: null });
         this.#engine.addMessage({ scope: ticketId, role: 'assistant', kind: 'result', ticketId, text: summary });
         if (updated) this.#callbacks.onTicketFinished(updated);
-        return { output: [{ type: 'text', text: 'Ticket marked completed. End your turn now.' }] };
+        return {
+          output: [{ type: 'text', text: 'Ticket marked completed.' }],
+          control: { terminate: true },
+        };
       },
     }) as ToolRegistration;
   }
@@ -555,7 +559,10 @@ export class WorkerManager {
         const updated = this.#engine.updateTicket(ticketId, { status: 'waiting_human', humanQuestion: question });
         this.#engine.addMessage({ scope: ticketId, role: 'assistant', kind: 'attention', ticketId, text: question });
         if (updated) this.#callbacks.onTicketNeedsHuman(updated, question);
-        return { output: [{ type: 'text', text: 'Question sent to user. End your turn now and wait for their reply.' }] };
+        return {
+          output: [{ type: 'text', text: 'Question sent to user.' }],
+          control: { terminate: true },
+        };
       },
     }) as ToolRegistration;
   }

@@ -6,7 +6,7 @@ export function createWebFetchTool(call: DeepSeekToolsClient): ToolRegistration 
   return defineTool({
     name: 'web_fetch',
     description:
-      'Fetch a public web page as clean Markdown via DeepSeek Fetch API (runs on cloud control plane). For login-gated or heavily interactive JS sites, use the Playwright browser tools on the execution node instead.',
+      'Fetch a specific public web page as clean Markdown via DeepSeek Fetch API (runs on cloud control plane). Use ONLY when web_search content is empty, truncated, or missing key details — avoid serially fetching multiple slow pages when web_search content is already sufficient. For login-gated or interactive JS sites, use Playwright browser tools instead.',
     parameters: obj({
       url: str({ minLength: 1, maxLength: 4096, description: 'Full http:// or https:// URL to fetch.' }),
     }),

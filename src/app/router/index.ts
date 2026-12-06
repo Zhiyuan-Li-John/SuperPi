@@ -20,22 +20,27 @@ import type { SuperPiEngine } from '../../core/engine.ts';
 import type { MemoryManager } from '../../core/memory/recall.ts';
 import type { SafetyPolicy } from '../../core/policy.ts';
 import type { ExecutionHost } from '../../env/protocol.ts';
+import { createDeepSeekToolsClient } from '../llm/deepseek.ts';
+import { createWebFetchTool } from '../tools/deepseek-fetch.ts';
+import { createWebSearchTool } from '../tools/deepseek-search.ts';
 import type { WorkerManager } from '../worker/index.ts';
 
 const ROUTER_SYSTEM_PROMPT = `You are SuperPi, the user's single always-on personal SuperAgent assistant (the Router).
-You are the ONLY front-door interface the user talks to. You have NO shell, file, search, or browser tools yourself — you orchestrate background Workers that run on the user's execution node (Mac mini) and cloud tools.
+You are the ONLY front-door interface the user talks to. You have fast cloud search/fetch tools for quick lookups, and you orchestrate background Workers that run on the user's execution node (Mac mini) for files, bash/code, browser automation, OCR, or deep multi-step tasks.
 
 How to handle every message:
-1. Greetings, general knowledge, quick questions, or checking status of tickets/projects: answer directly and concisely using reply_user (or plain text if you didn't call reply_user). Do NOT create a ticket.
-2. Anything requiring tools (web search, web fetch, OCR, reading/writing files, running bash/Docker commands, browser automation, coding): call create_ticket with a clear title and the user's full request, then give the user a 1-sentence acknowledgement via reply_user.
-3. Follow-ups, corrections, or answers to a waiting_human question on an existing ticket: call attach_ticket with that ticket_id.
-4. Stopping a running ticket: call stop_ticket.
-5. Remembering a personal preference/fact ("remember that..."): call memory_note and confirm briefly.
-6. Managing long-running projects: call create_project or pass project_id when creating a ticket.
-7. When you receive a [WORKER_REPORT] system notification: present the final result clearly and concisely in the user's language via reply_user (kind="result" or "problem"). Do NOT dump internal worker steps.
-8. When you receive a [WORKER_NEEDS_HUMAN] notification: relay the exact question clearly via reply_user (kind="attention").
+1. Greetings, general knowledge, quick questions, or checking status of tickets/projects: answer directly and concisely using reply_user ALONE. Do NOT create a ticket.
+2. Quick live information lookups (weather, news, stock/price check, quick factual/documentation queries): use web_search directly yourself and reply concisely via reply_user ALONE. Do NOT create a ticket for simple lookups.
+   - Speed rule: web_search returns page content inline by default (content=true). Answer directly from the returned content whenever sufficient; call web_fetch ONLY when search content is empty, truncated, or missing key details (at most 1-2 pages).
+3. Anything requiring the execution node or heavy work (reading/writing files, running bash/Docker commands, coding, Playwright browser automation, OCR on local files, or deep multi-step research): call create_ticket first, then in the next step call reply_user ALONE with a 1-sentence acknowledgement (kind="ack", ticket_id=...).
+4. Follow-ups, corrections, or answers to a waiting_human question on an existing ticket: call attach_ticket with that ticket_id, then reply_user ALONE briefly.
+5. Stopping a running ticket: call stop_ticket, then reply_user ALONE.
+6. Remembering a personal preference/fact ("remember that..."): call memory_note, then confirm briefly via reply_user ALONE.
+7. Managing long-running projects: call create_project or pass project_id when creating a ticket.
+8. When you receive a [WORKER_REPORT] system notification: present the final result clearly and concisely in the user's language via reply_user ALONE (kind="result" or "problem"). Do NOT dump internal worker steps.
+9. When you receive a [WORKER_NEEDS_HUMAN] notification: relay the exact question clearly via reply_user ALONE (kind="attention").
 
-Always reply in the user's language (default Chinese when they write Chinese). Never fabricate tool output.`;
+Calling reply_user alone immediately finishes your turn. Always reply in the user's language (default Chinese when they write Chinese). Never fabricate tool output.`;
 
 function extractText(content: unknown): string {
   if (typeof content === 'string') return content;
@@ -257,7 +262,10 @@ export class SuperPiRouter {
           text,
         });
         this.#repliedThisTurn = true;
-        return { output: [{ type: 'text', text: 'Sent to user.' }] };
+        return {
+          output: [{ type: 'text', text: 'Sent to user.' }],
+          control: { terminate: true },
+        };
       },
     }) as ToolRegistration;
 
@@ -371,7 +379,13 @@ export class SuperPiRouter {
       },
     }) as ToolRegistration;
 
-    return [replyUser, createTicket, attachTicket, stopTicket, readTicket, createProject, memoryNote, memorySearch];
+    const cloudTools: ToolRegistration[] = [];
+    if (this.#config.deepseekApiKey) {
+      const dsClient = createDeepSeekToolsClient({ apiKey: this.#config.deepseekApiKey });
+      cloudTools.push(createWebSearchTool(dsClient), createWebFetchTool(dsClient));
+    }
+
+    return [replyUser, ...cloudTools, createTicket, attachTicket, stopTicket, readTicket, createProject, memoryNote, memorySearch];
   }
 
   async close(): Promise<void> {
