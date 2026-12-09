@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BACKGROUND_CONTEXT as CONTEXT } from '@earendil-works/chord/context';
-import { createModelRegistry, resolveModelChoice } from './app/llm/openai.ts';
+import { formatMinds } from './app/llm/registry.ts';
 import { SuperPiRouter } from './app/router/index.ts';
 import { WorkerManager } from './app/worker/index.ts';
 import { type AppConfig, loadConfig } from './config/env.ts';
@@ -94,10 +94,7 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
   const ownerSecret = loadOrCreateOwnerSecret(config.dataDir, config.ownerToken);
   const expectedCookie = signCookie(ownerSecret);
 
-  const models = createModelRegistry(config);
-  const routerModel = resolveModelChoice(models, config.routerModel);
-  const workerModel = resolveModelChoice(models, config.workerModel);
-  const memoryModel = resolveModelChoice(models, config.memoryModel);
+  const { models, minds } = config;
 
   const engine = new SuperPiEngine(join(config.dataDir, 'engine.sqlite'));
   const policy = new SafetyPolicy({ maxDailyCostUsd: config.maxDailyCostUsd, dryRun: config.dryRun });
@@ -105,7 +102,7 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
   const memory = new MemoryManager({
     path: join(config.dataDir, 'memory', 'memory.sqlite'),
     models,
-    model: memoryModel,
+    mind: minds.memory,
     onChanged: () => engine.emit({ type: 'memory_updated' }),
   });
 
@@ -114,7 +111,8 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
     config,
     engine,
     models,
-    model: workerModel,
+    workerMind: minds.worker,
+    subagentMind: minds.subagent,
     host,
     memory,
     policy,
@@ -128,7 +126,7 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
     config,
     engine,
     models,
-    model: routerModel,
+    mind: minds.router,
     host,
     memory,
     policy,
@@ -185,7 +183,8 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
         return sendJson(res, 200, {
           ok: true,
           env: config.appEnv,
-          models: { router: routerModel, worker: workerModel, memory: memoryModel },
+          models: minds,
+          limits: config.limits,
           machine: host.lastStatus(),
         });
       }
@@ -258,7 +257,8 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
           watchdog: watchdog.status(),
           usage: engine.getDailyUsage(),
           budgetUsd: config.maxDailyCostUsd,
-          models: { router: routerModel, worker: workerModel, memory: memoryModel },
+          models: minds,
+          limits: config.limits,
         });
       }
 
@@ -440,6 +440,7 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
           await workers.deleteTicket(ticketId);
           memory.forgetTicket(ticketId);
           engine.deleteTicket(ticketId);
+          router.recordTicketRemoved(ticketId);
           return sendJson(res, 200, { ok: true });
         }
       }
@@ -460,7 +461,8 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
 
   const url = `http://${config.host}:${config.port}`;
   console.log(`SuperPi listening on ${url}`);
-  console.log(`  Models: router=${routerModel.provider}:${routerModel.modelId}, worker=${workerModel.provider}:${workerModel.modelId}`);
+  console.log(`  Models: ${formatMinds(minds)}`);
+  console.log(`  Limits: bashTimeout=${config.limits.bashTimeoutSeconds}s, maxTurns=${config.limits.maxTurns}, maxSubagents=${config.limits.maxSubagents}`);
   console.log(`  Exec node: ${host.machineName} (${host.mode}, cwd=${host.defaultWorkDir})`);
   if (!config.allowNoAuthLoopback) {
     console.log(`  Owner token file: ${join(config.dataDir, 'owner-token.txt')}`);

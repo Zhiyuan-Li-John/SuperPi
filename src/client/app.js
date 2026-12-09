@@ -165,9 +165,14 @@ const TOOLS = {
   report_done: '完成汇报',
   report_failed: '汇报失败',
   ask_human: '向你提问',
+  subagent: '调度子代理',
 };
-const doingText = (doing) =>
-  doing?.tool ? `${TOOLS[doing.tool] ?? doing.tool}${doing.detail ? `：${doing.detail}` : ''}` : '正在处理…';
+const doingText = (doing) => {
+  const prefix = doing?.agent ? `[子代理 ${doing.agent}] ` : '';
+  if (doing?.waiting) return `${prefix}等待回应…`;
+  return doing?.tool ? `${prefix}${TOOLS[doing.tool] ?? doing.tool}${doing.detail ? `：${doing.detail}` : ''}` : `${prefix}正在处理…`;
+};
+const formatMind = (m) => (m ? `${m.provider}/${m.modelId}${m.thinking ? `:${m.thinking}` : ''}` : '-');
 
 // Application state
 const state = {
@@ -351,7 +356,6 @@ function render() {
   if (panel === 'machines') renderMachines();
   if (panel === 'account') renderAccount();
   if (panel === 'project') renderProjectDrawer();
-  if (panel === 'memory') renderMemory();
 
   // Top header & view chrome
   updateHeader();
@@ -934,8 +938,6 @@ addEventListener('popstate', route);
 const PANELS = {
   projects: () => renderBoard(),
   machines: () => renderMachines(),
-  memory: () => renderMemory(),
-  files: () => void loadFiles(),
   account: () => renderAccount(),
   project: () => renderProjectDrawer(),
 };
@@ -1293,12 +1295,6 @@ function renderProjectDrawer() {
   about.append(form);
 
   const foot = el('div', 'task-foot', `<span title="${escape(project.folder)}">${escape(project.folder)}</span>`);
-  const browseBtn = el('button', 'link', '查看文件');
-  browseBtn.type = 'button';
-  browseBtn.onclick = () => {
-    filesState.path = project.folder;
-    show('files');
-  };
   const delBtn = el('button', 'link danger', '删除项目');
   delBtn.type = 'button';
   delBtn.onclick = () =>
@@ -1314,7 +1310,7 @@ function renderProjectDrawer() {
         show('projects');
       },
     });
-  foot.append(browseBtn, delBtn);
+  foot.append(delBtn);
 
   container.replaceChildren(about, foot);
 }
@@ -1369,13 +1365,7 @@ function renderMachines() {
       }
       render();
     };
-    const browseBtn = el('button', '', '浏览文件');
-    browseBtn.type = 'button';
-    browseBtn.onclick = () => {
-      filesState.path = m?.workDir ?? '';
-      show('files');
-    };
-    acts.append(testBtn, browseBtn);
+    acts.append(testBtn);
 
     body.replaceChildren(
       el('h1', '', `${escape(m?.name ?? '执行节点')}<span class="chip ${online ? 'ok' : 'bad'}">${online ? '在线' : '离线'}</span>`),
@@ -1387,9 +1377,10 @@ function renderMachines() {
   } else {
     const models = state.models ?? {};
     const facts = [
-      ['主助手模型 (Router)', models.router ? `${models.router.provider}:${models.router.modelId}` : '-'],
-      ['执行专家模型 (Worker)', models.worker ? `${models.worker.provider}:${models.worker.modelId}` : '-'],
-      ['记忆归并模型 (Memory)', models.memory ? `${models.memory.provider}:${models.memory.modelId}` : '-'],
+      ['路由调度 (Router)', formatMind(models.router)],
+      ['主执行专家 (Worker)', formatMind(models.worker)],
+      ['并发子代理 (Subagent)', formatMind(models.subagent)],
+      ['长期记忆 (Memory)', formatMind(models.memory)],
       ['云端直连工具', 'DeepSeek web_search / web_fetch / ocr（API Key 仅驻留控制面内存）'],
       ['今日花费 / 限额', `$${(state.usage?.costUsd ?? 0).toFixed(4)} / $${state.budgetUsd.toFixed(2)} USD`],
       ['今日 Token', `输入 ${(state.usage?.inputTokens ?? 0).toLocaleString()} · 输出 ${(state.usage?.outputTokens ?? 0).toLocaleString()}`],
@@ -1401,138 +1392,6 @@ function renderMachines() {
     );
   }
 }
-
-// Memory Drawer
-function renderMemory() {
-  const mem = state.memory ?? { profile: null, notes: [], records: [] };
-  const field = $('profile-text');
-  const loaded = mem.profile?.text ?? '';
-  if (field.value === (field.dataset.loaded ?? '')) field.value = loaded;
-  field.dataset.loaded = loaded;
-  $('profile-at').textContent = mem.profile?.updatedAt ? `更新于 ${day(mem.profile.updatedAt)} ${clock(mem.profile.updatedAt)}` : '';
-
-  const unmerged = (mem.notes ?? []).filter((n) => !n.merged);
-  $('memory-notes').replaceChildren(
-    ...(unmerged.length
-      ? [el('div', 'task', `<div class="card-title">待归并笔记</div><div class="task-body md">${markdown(unmerged.map((n) => `- ${n.text}`).join('\n'))}</div>`)]
-      : []),
-  );
-
-  const records = mem.records ?? [];
-  $('memory-tasks').replaceChildren(
-    ...(records.length
-      ? records.map((r) => {
-          const [label, tone] = STATES[r.status] ?? [r.status, ''];
-          const d = el('details', 'task');
-          d.append(
-            el('summary', '', `<div class="card-head"><span class="card-title">${escape(r.title)}</span><span class="chip ${tone}">${label}</span></div>${r.line ? `<div class="card-line">${escape(r.line)}</div>` : ''}`),
-            el('div', 'task-body md', r.record ? markdown(r.record) : '<p>无详细记录</p>'),
-            el('div', 'task-foot', `<span>${day(r.updatedAt)}</span>`),
-          );
-          return d;
-        })
-      : [el('div', 'none', '还没有任务记忆')]),
-  );
-}
-$('profile-form').onsubmit = async (e) => {
-  e.preventDefault();
-  const errEl = $('profile-error');
-  errEl.hidden = true;
-  try {
-    const res = await api('/api/memory/profile', 'PUT', { text: $('profile-text').value });
-    state.memory.profile = res.profile;
-    $('profile-text').dataset.loaded = $('profile-text').value;
-    renderMemory();
-  } catch (err) {
-    errEl.textContent = err.message;
-    errEl.hidden = false;
-  }
-};
-
-// Remote Mac mini Files Drawer
-function filesNote(text, bad = false) {
-  const n = $('files-note');
-  n.textContent = text ?? '';
-  n.hidden = !text;
-  n.classList.toggle('machine-error', bad);
-}
-const parentPath = (p) => {
-  const clean = p.replace(/\/+$/, '');
-  const idx = clean.lastIndexOf('/');
-  return idx <= 0 ? '/' : clean.slice(0, idx);
-};
-async function loadFiles(path = filesState.path) {
-  filesNote('正在读取…');
-  try {
-    const q = path ? `?${new URLSearchParams({ path })}` : '';
-    const data = await api(`/api/files${q}`);
-    filesState.path = data.path;
-    filesState.entries = data.entries ?? [];
-    $('files-machine-badge').textContent = data.machine ?? state.machine?.name ?? 'exec';
-    filesNote();
-  } catch (err) {
-    filesNote(err.message, true);
-  }
-  renderFiles();
-}
-function renderFiles() {
-  $('files-path').textContent = filesState.path || '';
-  $('files-parent').disabled = !filesState.path || filesState.path === '/';
-  const list = $('files-list');
-  if (!filesState.entries.length) {
-    list.replaceChildren(el('div', 'none', '这个文件夹是空的'));
-    return;
-  }
-  list.replaceChildren(
-    ...filesState.entries.map((entry) => {
-      const node = el('div', 'file');
-      const isDir = entry.kind === 'directory';
-      const link = isDir ? el('button', 'file-name folder', escape(entry.name)) : el('a', 'file-name', escape(entry.name));
-      if (isDir) {
-        link.type = 'button';
-        link.onclick = () => void loadFiles(entry.path);
-      } else {
-        link.href = `/api/files/download?${new URLSearchParams({ path: entry.path })}`;
-        link.download = entry.name;
-      }
-      node.append(link);
-      node.append(el('span', 'file-meta', `${isDir ? '' : `${sizeText(entry.size)} · `}${day(entry.mtimeMs)} ${clock(entry.mtimeMs)}`));
-      const acts = el('span', 'file-acts');
-      const del = el('button', '', '删除');
-      del.type = 'button';
-      del.onclick = () =>
-        askDialog({
-          title: `删除 ${entry.name}`,
-          text: `确定要永久删除 ${entry.path} 吗？`,
-          label: '删除',
-          danger: true,
-          run: async () => {
-            await api(`/api/files?${new URLSearchParams({ path: entry.path })}`, 'DELETE');
-            await loadFiles();
-          },
-        });
-      acts.append(del);
-      node.append(acts);
-      return node;
-    }),
-  );
-}
-$('files-parent').onclick = () => void loadFiles(parentPath(filesState.path));
-$('files-refresh').onclick = () => void loadFiles();
-$('files-input').onchange = async (e) => {
-  const list = [...(e.target.files ?? [])];
-  e.target.value = '';
-  for (const f of list) {
-    filesNote(`正在上传 ${f.name}…`);
-    const dest = `${filesState.path.replace(/\/$/, '')}/${f.name}`;
-    const res = await fetch(`/api/files/upload?${new URLSearchParams({ path: dest })}`, { method: 'PUT', body: f });
-    if (!res.ok) {
-      filesNote(`上传 ${f.name} 失败`, true);
-      return;
-    }
-  }
-  await loadFiles();
-};
 
 // Control Plane, Budget & Lock Drawer
 function renderAccount() {
@@ -1554,9 +1413,10 @@ function renderAccount() {
     'div',
     'task',
     `<div class="card-title">模型路由</div><div class="task-body">` +
-      `<div>Router：<code>${escape(models.router ? `${models.router.provider}:${models.router.modelId}` : '-')}</code></div>` +
-      `<div>Worker：<code>${escape(models.worker ? `${models.worker.provider}:${models.worker.modelId}` : '-')}</code></div>` +
-      `<div>Memory：<code>${escape(models.memory ? `${models.memory.provider}:${models.memory.modelId}` : '-')}</code></div>` +
+      `<div>Router：<code>${escape(formatMind(models.router))}</code></div>` +
+      `<div>Worker：<code>${escape(formatMind(models.worker))}</code></div>` +
+      `<div>Subagent：<code>${escape(formatMind(models.subagent))}</code></div>` +
+      `<div>Memory：<code>${escape(formatMind(models.memory))}</code></div>` +
       `</div>`,
   );
 

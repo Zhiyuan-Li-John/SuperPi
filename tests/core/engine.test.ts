@@ -2,8 +2,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createModelRegistry, resolveModelChoice } from '../../src/app/llm/openai.ts';
-import { formatTicketNotice, ROUTER_BOUND, ROUTER_SYSTEM_PROMPT } from '../../src/app/router/index.ts';
+import { buildLlmRegistry } from '../../src/app/llm/registry.ts';
+import { formatTicketNotice, formatTicketRemoved, ROUTER_BOUND, ROUTER_SYSTEM_PROMPT } from '../../src/app/router/index.ts';
+import { createBoundedBashTool } from '../../src/app/tools/bash.ts';
+import { WORKER_SYSTEM_PROMPT } from '../../src/app/worker/index.ts';
 import { loadConfig } from '../../src/config/env.ts';
 import { SuperPiEngine } from '../../src/core/engine.ts';
 import { MemoryStore } from '../../src/core/memory/sqlite.ts';
@@ -215,35 +217,74 @@ describe('SuperPiEngine', () => {
   });
 });
 
-describe('OpenAI-compatible LLM_* config & Router notice formatting', () => {
-  it('registers openai-compatible provider when LLM_BASE_URL is configured', () => {
+describe('3-provider LLM_* registry, bounded bash, and pure orchestrator notices', () => {
+  it('registers openai, deepseek, and local providers simultaneously with per-role thinking levels', () => {
     const cfg = loadConfig({
-      LLM_BASE_URL: 'https://llm.example.com/v1/chat/completions',
-      LLM_API_KEY: 'test-compat-key',
-      LLM_MODEL: 'qwen-3-max',
-      LLM_CONTEXT_WINDOW: '65536',
-      LLM_MAX_TOKENS: '8192',
+      OPENAI_API_KEY: 'test-openai-key',
+      DEEPSEEK_API_KEY: 'test-deepseek-key',
+      LLM_LOCAL_URL: 'https://llm.example.com/v1/chat/completions',
+      LLM_LOCAL_KEY: 'test-local-key',
+      LLM_LOCAL_CONTEXT: '1000000',
+      LLM_LOCAL_MAX_TOKENS: '32768',
+      LLM_LOCAL_THINKING: '1',
+      LLM_LOCAL_IMAGES: '1',
+      LLM_ROUTER: 'local/qwen4-35b-a3b:low',
+      LLM_WORKER: 'openai/gpt-6.2-astra:high',
+      LLM_SUBAGENT: 'deepseek/deepseek-flash:high',
+      LLM_MEMORY: 'local/qwen4-35b-a3b:off',
+      BASH_TIMEOUT_SECONDS: '90',
+      WORKER_MAX_TURNS: '150',
     });
-    expect(cfg.compatibleLlm?.baseUrl).toBe('https://llm.example.com/v1');
-    expect(cfg.routerModel).toEqual({ provider: 'openai-compatible', modelId: 'qwen-3-max' });
-    expect(cfg.workerModel).toEqual({ provider: 'openai-compatible', modelId: 'qwen-3-max' });
 
-    const models = createModelRegistry(cfg);
-    const resolved = resolveModelChoice(models, cfg.workerModel);
-    expect(resolved).toEqual({ provider: 'openai-compatible', modelId: 'qwen-3-max' });
-    expect(models.getModel('openai-compatible', 'qwen-3-max')?.contextWindow).toBe(65536);
+    expect(cfg.minds.router).toEqual({ provider: 'local', modelId: 'qwen4-35b-a3b', thinking: 'low' });
+    expect(cfg.minds.worker).toEqual({ provider: 'openai', modelId: 'gpt-6.2-astra', thinking: 'high' });
+    expect(cfg.minds.subagent).toEqual({ provider: 'deepseek', modelId: 'deepseek-flash', thinking: 'high' });
+    expect(cfg.minds.memory).toEqual({ provider: 'local', modelId: 'qwen4-35b-a3b', thinking: 'off' });
+    expect(cfg.limits).toEqual({ bashTimeoutSeconds: 90, maxTurns: 150, maxSubagents: 4 });
+
+    const localModel = cfg.models.getModel('local', 'qwen4-35b-a3b');
+    expect(localModel?.contextWindow).toBe(1_000_000);
+    expect(localModel?.reasoning).toBe(true);
+    expect(localModel?.input).toEqual(['text', 'image']);
   });
 
-  it('formats compact bounded zero-LLM ticket notices and enforces pure orchestrator router prompt', () => {
+  it('rejects invalid provider keys or unsupported thinking levels at startup', () => {
+    expect(() =>
+      buildLlmRegistry({
+        DEEPSEEK_API_KEY: 'test-ds-key',
+        LLM_WORKER: 'openai/gpt-6.2-astra:high',
+      }),
+    ).toThrow(/OPENAI_API_KEY/);
+
+    expect(() =>
+      buildLlmRegistry({
+        OPENAI_API_KEY: 'test-key',
+        LLM_DEFAULT: 'openai/gpt-5.4-mini',
+        LLM_WORKER: 'openai/gpt-6.2-astra:off',
+      }),
+    ).toThrow(/supports:/);
+  });
+
+  it('wraps bash tool with default timeout guidance and aligns router/worker prompts', () => {
+    const tool = createBoundedBashTool(120);
+    expect(tool.name).toBe('bash');
+    expect(tool.description).toContain('120 seconds');
+
     const notice = formatTicketNotice('abc123', 'result', 'A'.repeat(260));
     expect(notice.startsWith('[ticket abc123 | result] told the person: ')).toBe(true);
     expect(notice.endsWith('…')).toBe(true);
     expect(notice.length).toBeLessThan(260);
+
+    expect(formatTicketRemoved('abc123')).toBe(
+      '[ticket abc123] removed by the person: the task, what it said and what it made are gone.',
+    );
+
     expect(ROUTER_BOUND.tokens).toBe(30_000);
     expect(ROUTER_BOUND.keep).toBe(6_000);
     expect(ROUTER_SYSTEM_PROMPT).toContain('NO tools to search the web');
-    expect(ROUTER_SYSTEM_PROMPT).toContain('orchestrator_route');
-    expect(ROUTER_SYSTEM_PROMPT).not.toContain('call `web_search` directly');
+    expect(ROUTER_SYSTEM_PROMPT).toContain('question of fact, a calculation, or a translation');
+    expect(ROUTER_SYSTEM_PROMPT).toContain('removed by the person');
+    expect(WORKER_SYSTEM_PROMPT).toContain('subagent');
   });
 });
 

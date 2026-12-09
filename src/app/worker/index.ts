@@ -17,19 +17,29 @@ import {
 } from '@earendil-works/pi-durable';
 import { createNodePiImages } from '@earendil-works/pi-durable/images/pi-images/node';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
-import { createCodingTools, type ImageProcessor } from '@earendil-works/pi-durable/tools';
+import { createEditTool, createReadTool, createWriteTool, type ImageProcessor } from '@earendil-works/pi-durable/tools';
 import { int, obj, opt, str } from '@earendil-works/pi-schema';
-import type { AppConfig, ModelChoice } from '../../config/env.ts';
+import type { AppConfig, Mind } from '../../config/env.ts';
 import type { Ticket } from '../../core/domain.ts';
 import type { SuperPiEngine } from '../../core/engine.ts';
 import type { MemoryManager } from '../../core/memory/recall.ts';
 import type { SafetyPolicy } from '../../core/policy.ts';
 import type { ExecutionHost } from '../../env/protocol.ts';
 import { createDeepSeekToolsClient } from '../llm/deepseek.ts';
+import { WORKER_PROMPT } from '../prompts.ts';
+import { createBoundedBashTool } from '../tools/bash.ts';
 import { PlaywrightMcpBridge } from '../tools/browser.ts';
 import { createOcrTool } from '../tools/deepseek-ocr.ts';
 import { createWebFetchTool } from '../tools/deepseek-fetch.ts';
 import { createWebSearchTool } from '../tools/deepseek-search.ts';
+import { waitUntilHarnessRests } from './activity.ts';
+import {
+  createSubagentsExtension,
+  dismissSubagents,
+  locateFolder,
+  memberName,
+  rethinkSubagents,
+} from './subagents.ts';
 
 type OpenWorker = {
   harness: Harness;
@@ -60,34 +70,13 @@ export type WorkerCallbacks = {
   onTicketNotice: (ticket: Ticket, kind: 'result' | 'question' | 'failed', text: string) => void;
 };
 
-/**
- * Worker instructions aligned with super_pi's prompts/worker.md:
- * owns one Ticket end-to-end, executes all tool work (web, files, bash, browser, OCR),
- * and delivers results/questions/failures directly to the user verbatim.
- */
-export const WORKER_SYSTEM_PROMPT = `You are a durable background Worker of SuperPi, a personal assistant's orchestrator. You own one Ticket: a request of the person, which you carry out with your tools from start to checked result.
+export const WORKER_SYSTEM_PROMPT = WORKER_PROMPT;
 
-Your tools:
-- File & shell tools (\`read\`, \`write\`, \`edit\`, \`bash\`) run on the person's execution node (Mac mini / workspace). What you find there is theirs, and what you change stays.
-- Cloud tools (\`web_search\`, \`web_fetch\`, \`ocr\`) run on the cloud control plane (never need local keys).
-- Browser automation tools (\`browser_list_tools\`, \`browser_call\`) drive Playwright MCP on the execution node with persistent login state.
-- Context tools (\`memory_search\`, \`read_ticket\`) read past task records and full results of earlier tickets.
-
-Messages you receive:
-- Your first message is JSON (\`kind="ticket"\`) with \`ticket_id\`, \`title\`, \`machine\`, \`cwd\`, optional \`project_id\` and routing \`note\`, and the person's verbatim \`user_message\`.
-- Later messages are JSON (\`kind="follow_up"\`) with \`from\` (\`"chat"\` or \`"ticket"\`), \`text\`, and optional routing \`note\`.
-
-How to work:
-1. The Router already acknowledged the initial request that started this ticket. When a later follow-up from \`"chat"\` asks for substantial new work, acknowledge it first with \`ack_user\` (one short sentence in their language naming what you are about to do). Skip \`ack_user\` for quick follow-ups or messages from \`"ticket"\`.
-2. Do the work thoroughly yet efficiently. Choose the approach yourself, resolve routine problems yourself, and verify the result before reporting it. Do not ask the person what you can decide or find out.
-3. Web research speed rule: \`web_search\` returns page content inline by default (\`content=true\`). Answer directly from the returned search content whenever sufficient. Call \`web_fetch\` ONLY when search content is empty, truncated, or missing crucial details (at most 1-2 pages).
-4. Skip \`report_progress\` on short or single-step tasks; only call it on genuinely long multi-minute tasks.
-5. Finish with ONE terminal report tool ALONE (calling it terminates your turn automatically):
-   - \`report_done\`: when the request is complete. Write \`summary\` directly for the person in their language (default Chinese when they write Chinese): complete, self-contained, leading with what they asked for, including produced file paths or sources when relevant, WITHOUT internal steps, tool names, or ticket IDs. It is sent to the person verbatim as the assistant's answer.
-   - \`ask_human\`: ONLY when the person must decide, supply missing info, approve a risky/external action, or complete manual login/2FA. Write one concrete \`question\` sent to them verbatim.
-   - \`report_failed\`: ONLY when the work cannot proceed and nothing the person could say right now would change that. Write \`reason\` in the person's words explaining what could not be done, why, and what they can do about it.
-
-The person sees nothing you write as plain text: reach them only through \`ack_user\`, \`ask_human\`, \`report_done\`, or \`report_failed\`.`;
+const PAUSED_SAID_CHARS = 600;
+const formatPausedNotice = (turns: number, said: string): string =>
+  `这个任务已经连续做了 ${turns} 步，还没有做完，先停在这里。${
+    said ? `它最后说的是：\n\n${said.length > PAUSED_SAID_CHARS ? `${said.slice(0, PAUSED_SAID_CHARS)}…` : said}\n\n` : ''
+  }要它接着做，回复“继续”；也可以补充要求，或者让它停下。`;
 
 function extractAssistantText(content: unknown): string {
   if (typeof content === 'string') return content;
@@ -102,9 +91,19 @@ function extractUserInputText(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed.startsWith('{')) {
     try {
-      const parsed = JSON.parse(trimmed) as { kind?: string; user_message?: string; text?: string };
+      const parsed = JSON.parse(trimmed) as {
+        kind?: string;
+        user_message?: string;
+        text?: string;
+        from?: string;
+        intent?: string;
+      };
       if (parsed.kind === 'ticket' && typeof parsed.user_message === 'string') return parsed.user_message.trim();
       if (parsed.kind === 'follow_up' && typeof parsed.text === 'string') return parsed.text.trim();
+      if (parsed.kind === 'subagent_message' && typeof parsed.from === 'string') {
+        const prefix = parsed.intent === 'failed' ? `[子代理 ${parsed.from} 失败]` : `[子代理 ${parsed.from} 回报]`;
+        return `${prefix}\n${(parsed.text ?? '').trim()}`;
+      }
     } catch {
       // Fall through to legacy plain-text extraction
     }
@@ -130,7 +129,8 @@ export class WorkerManager {
   readonly #config: AppConfig;
   readonly #engine: SuperPiEngine;
   readonly #models: Models;
-  readonly #model: ModelChoice;
+  readonly #workerMind: Mind;
+  readonly #subagentMind: Mind;
   readonly #host: ExecutionHost;
   readonly #memory: MemoryManager;
   readonly #policy: SafetyPolicy;
@@ -149,7 +149,8 @@ export class WorkerManager {
     config: AppConfig;
     engine: SuperPiEngine;
     models: Models;
-    model: ModelChoice;
+    workerMind: Mind;
+    subagentMind: Mind;
     host: ExecutionHost;
     memory: MemoryManager;
     policy: SafetyPolicy;
@@ -158,7 +159,8 @@ export class WorkerManager {
     this.#config = options.config;
     this.#engine = options.engine;
     this.#models = options.models;
-    this.#model = options.model;
+    this.#workerMind = options.workerMind;
+    this.#subagentMind = options.subagentMind;
     this.#host = options.host;
     this.#memory = options.memory;
     this.#policy = options.policy;
@@ -234,7 +236,6 @@ export class WorkerManager {
       ticketId: ticket.id,
       text,
     });
-    // Deliver directly into main/project chat unless this turn originated inside the standalone ticket view
     if (!isDirect && (replyTo || ticket.originMessageId || ticket.projectId)) {
       const targetScope = ticket.projectId ? `project:${ticket.projectId}` : 'main';
       this.#engine.addMessage({
@@ -247,6 +248,13 @@ export class WorkerManager {
       });
     }
     this.#callbacks.onTicketNotice(ticket, noticeKind, text);
+  }
+
+  async #dismissTicketSubagents(ticketId: string): Promise<void> {
+    const open = await this.#open.get(ticketId)?.catch(() => undefined);
+    if (open) {
+      await dismissSubagents(open.harness, CONTEXT).catch(() => {});
+    }
   }
 
   async #runLaunch(ticketId: string, opts: LaunchOptions): Promise<void> {
@@ -266,7 +274,6 @@ export class WorkerManager {
       return;
     }
 
-    // Ensure execution node is reachable; if offline, leave ticket queued for Watchdog recovery
     const machine = await this.#host.probe();
     if (!machine.online && this.#host.mode === 'ssh') {
       this.#engine.updateTicket(ticketId, {
@@ -296,6 +303,11 @@ export class WorkerManager {
       openHarness = harness;
       usageBefore = sumUsageState(await harness.usage(CONTEXT));
 
+      const references = ticket.parentIds
+        .map((id) => this.#engine.getTicket(id))
+        .filter((t): t is Ticket => Boolean(t))
+        .map((ref) => this.#memory.formatReference(ref));
+
       const input = opts.followUp
         ? JSON.stringify({
             kind: 'follow_up',
@@ -311,6 +323,7 @@ export class WorkerManager {
             cwd: workDir,
             ...(ticket.projectId ? { project_id: ticket.projectId } : {}),
             ...(opts.note ? { note: opts.note } : {}),
+            ...(references.length ? { references } : {}),
             user_message: ticket.prompt,
           });
 
@@ -325,17 +338,35 @@ export class WorkerManager {
       );
       await submission.wait(CONTEXT);
 
+      // Keep harness alive until all spawned subagents & reporter tasks settle too!
+      const failure = await waitUntilHarnessRests(harness, root, (waiting) => {
+        this.#engine.emit({ type: 'activity', activity: { session: ticketId, working: true, waiting } });
+      });
+
       const latest = this.#engine.getTicket(ticketId);
       if (latest && latest.status === 'working') {
-        // Worker ended turn without calling report_done / ask_human / report_failed — surface last text
-        const { items } = await root.entries({ order: 'descending' }, 10, undefined, CONTEXT);
+        const { items } = await root.entries({ order: 'descending' }, 20, undefined, CONTEXT);
         const lastAssistant = items.find((e) => e.kind === 'pi.assistant') as
           | { model?: readonly { content?: unknown }[] }
           | undefined;
-        const text = extractAssistantText(lastAssistant?.model?.at(-1)?.content) || 'Task finished.';
-        const done = this.#engine.updateTicket(ticketId, { status: 'completed', summary: text });
-        if (done) {
-          this.#deliverOutcome(done, 'result', 'result', text);
+        const lastText = extractAssistantText(lastAssistant?.model?.at(-1)?.content);
+
+        if (failure?.reason === 'turn_limit') {
+          const pausedText = formatPausedNotice(this.#config.limits.maxTurns, lastText);
+          const paused = this.#engine.updateTicket(ticketId, {
+            status: 'waiting_human',
+            humanQuestion: pausedText,
+            summary: lastText || latest.summary,
+          });
+          if (paused) this.#deliverOutcome(paused, 'attention', 'question', pausedText);
+        } else if (failure) {
+          const errText = `任务在执行中停下了（${failure.detail ? `${failure.detail} (${failure.reason})` : failure.reason}）。你可以回复重试。`;
+          const failed = this.#engine.updateTicket(ticketId, { status: 'failed', error: errText });
+          if (failed) this.#deliverOutcome(failed, 'problem', 'failed', errText);
+        } else {
+          const text = lastText || 'Task finished.';
+          const done = this.#engine.updateTicket(ticketId, { status: 'completed', summary: text });
+          if (done) this.#deliverOutcome(done, 'result', 'result', text);
         }
       }
 
@@ -374,12 +405,13 @@ export class WorkerManager {
     this.#engine.updateTicket(ticketId, { status: 'stopped', humanQuestion: null });
     const open = await this.#open.get(ticketId)?.catch(() => undefined);
     if (open) {
+      await dismissSubagents(open.harness, CONTEXT).catch(() => {});
       await open.root.abort(CONTEXT, { background: true }).catch(() => {});
     }
     await this.#closeHarness(ticketId);
   }
 
-  /** Stops the worker, closes its SQLite harness, and deletes its persisted SQLite files from GCP disk. */
+  /** Stops the worker & its subagents, closes its SQLite harness, and deletes its persisted SQLite files from disk. */
   async deleteTicket(ticketId: string): Promise<void> {
     await this.stop(ticketId);
     const base = this.#statePath(ticketId);
@@ -521,12 +553,23 @@ export class WorkerManager {
 
     const promise = (async (): Promise<OpenWorker> => {
       const registry = createRegistry();
-      const coding = createCodingTools(this.#images ? { images: this.#images } : {});
-      registry.install(coding);
 
-      const workerTools: ToolRegistration[] = [
+      // Bounded coding tools (read, write, edit + 120s default-timeout bash)
+      const codingTools: ToolRegistration[] = [
+        createReadTool(this.#images ? { images: this.#images } : {}),
+        createWriteTool(),
+        createEditTool(),
+        createBoundedBashTool(this.#config.limits.bashTimeoutSeconds),
+      ] as ToolRegistration[];
+      registry.install(defineExtension({ name: 'coding-tools', tools: codingTools }));
+
+      const sharedTools: ToolRegistration[] = [
+        ...codingTools,
         ...this.#cloudTools,
         ...(this.#browserBridge ? this.#browserBridge.tools() : []),
+      ];
+
+      const hostWorkerTools: ToolRegistration[] = [
         this.#memorySearchTool(ticket.projectId),
         this.#readTicketTool(),
         this.#ackUserTool(ticket.id),
@@ -536,43 +579,63 @@ export class WorkerManager {
         this.#reportFailedTool(ticket.id),
       ];
 
+      const crew = createSubagentsExtension({
+        mind: this.#subagentMind,
+        machineName: this.#host.machineName,
+        homeFolder: workDir,
+        tools: sharedTools,
+        limit: this.#config.limits.maxSubagents,
+        turns: this.#config.limits.maxTurns,
+        changed: () => {
+          this.#engine.emit({ type: 'activity', activity: { session: ticket.id, working: true } });
+        },
+      });
+      registry.install(crew.extension);
+
+      if (this.#cloudTools.length || this.#browserBridge) {
+        registry.install(
+          defineExtension({
+            name: 'toolbox',
+            tools: [...this.#cloudTools, ...(this.#browserBridge ? this.#browserBridge.tools() : [])],
+          }),
+        );
+      }
+
+      // Prompt-cache optimal section order (least-frequently-changing -> most-frequently-changing),
+      // scoped strictly to the root Worker conversation (never leaked into Subagents).
+      let ownConversationId: number | undefined;
+      const ownOnly = (render: () => string | undefined) => (input: { conversationId: number }) =>
+        input.conversationId === ownConversationId ? render() : undefined;
+
       const sections = [
-        section('profile', () => this.#memory.renderProfileSection()),
-        section('tasks', () => this.#memory.renderTasksSection(ticket.projectId, ticket.id)),
+        section('worker', ownOnly(() => WORKER_PROMPT)),
+        section('memory', ownOnly(() => this.#memory.renderUsageSection())),
+        section('profile', ownOnly(() => this.#memory.renderProfileSection())),
         ...(ticket.projectId
           ? [
-              section('project', () => {
-                const p = this.#engine.getProject(ticket.projectId!);
-                return p ? `## Project: ${p.name}\nFolder: ${p.folder}\n${p.description}\n${p.summary}` : undefined;
-              }),
+              section(
+                'project',
+                ownOnly(() => {
+                  const p = this.#engine.getProject(ticket.projectId!);
+                  return p ? `## Project: ${p.name}\nFolder: ${p.folder}\n${p.description}\n${p.summary}` : undefined;
+                }),
+              ),
             ]
           : []),
-        ...(ticket.parentIds.length
-          ? [
-              section('references', () => {
-                const parts: string[] = [];
-                for (const refId of ticket.parentIds) {
-                  const refTicket = this.#engine.getTicket(refId);
-                  const refMem = this.#memory.store.getRecord(refId);
-                  if (!refTicket && !refMem) continue;
-                  const title = refTicket?.title ?? refMem?.title ?? refId;
-                  const body = refMem?.record || refTicket?.summary || '(no summary)';
-                  parts.push(`### Referenced Task [${refId}] ${title}\nFolder: ${refTicket?.folder ?? workDir}\n${body.slice(0, 4000)}`);
-                }
-                return parts.length ? `## Referenced Prior Tasks\n${parts.join('\n\n')}` : undefined;
-              }),
-            ]
-          : []),
+        section(
+          'machine',
+          ownOnly(() => `## Execution Machine: ${this.#host.machineName}\nMode: ${this.#host.mode}\nWorkspace: ${workDir}`),
+        ),
       ];
 
       registry.install(
         defineExtension({
           name: 'superpi-worker',
-          tools: workerTools,
+          tools: hostWorkerTools,
           sections,
           hooks: [
             hook(ToolTask, {
-              beforeTool: async (call) => {
+              beforeTool: async (call, api) => {
                 const { name, arguments: args } = call as { name?: string; arguments?: Record<string, unknown> };
                 if (name === 'bash' && typeof args?.command === 'string') {
                   const blocked = this.#policy.isDangerousCommand(args.command);
@@ -580,14 +643,16 @@ export class WorkerManager {
                     throw new Error(`SafetyPolicy blocked command: ${blocked}`);
                   }
                 }
-                const detail = [args?.command, args?.path, args?.query, args?.url, args?.tool].find(
+                const detail = [args?.command, args?.path, args?.query, args?.url, args?.tool, args?.name].find(
                   (v): v is string => typeof v === 'string',
                 );
+                const subName = await memberName(api, api.conversationId, CONTEXT);
                 this.#engine.emit({
                   type: 'activity',
                   activity: {
                     session: ticket.id,
                     working: true,
+                    ...(subName ? { agent: subName } : {}),
                     tool: name,
                     detail: detail?.replace(/\s+/g, ' ').slice(0, 120),
                   },
@@ -604,20 +669,27 @@ export class WorkerManager {
         {
           models: this.#models,
           registry,
-          env: async () => this.#host.envAt(workDir),
+          env: async (target) => {
+            const folder = await locateFolder(target.read, target.conversationId, workDir, CONTEXT);
+            return this.#host.envAt(folder);
+          },
         },
         CONTEXT,
       );
 
-      const allTools = [...((coding.tools ?? []) as ToolRegistration[]), ...workerTools];
+      const allWorkerTools = [...sharedTools, ...hostWorkerTools, crew.tool];
       const agent = {
-        model: this.#model,
-        instructions: WORKER_SYSTEM_PROMPT,
+        model: { provider: this.#workerMind.provider, modelId: this.#workerMind.modelId },
+        thinkingLevel: this.#workerMind.thinking,
         cwd: workDir,
-        tools: allTools,
+        maxTurns: this.#config.limits.maxTurns,
+        tools: allWorkerTools,
       };
       const root = await harness.root(CONTEXT, { agent });
-      await root.configure(agent, CONTEXT);
+      ownConversationId = root.id;
+      // Worker instructions live in section('worker') for KV cache prefix ordering; clear any legacy instructions.
+      await root.configure({ ...agent, instructions: null }, CONTEXT);
+      await rethinkSubagents(harness, this.#subagentMind, CONTEXT);
       harness.resume();
       return { harness, root };
     })();
@@ -741,6 +813,7 @@ export class WorkerManager {
         summary: str({ minLength: 1, maxLength: 20_000, description: 'Complete, self-contained final result.' }),
       }),
       execute: async ({ summary }) => {
+        await this.#dismissTicketSubagents(ticketId);
         const updated = this.#engine.updateTicket(ticketId, { status: 'completed', summary, humanQuestion: null });
         if (updated) this.#deliverOutcome(updated, 'result', 'result', summary);
         return {
@@ -777,6 +850,7 @@ export class WorkerManager {
         reason: str({ minLength: 1, maxLength: 4000, description: 'Clear user-facing explanation of the blocker/failure.' }),
       }),
       execute: async ({ reason }) => {
+        await this.#dismissTicketSubagents(ticketId);
         const updated = this.#engine.updateTicket(ticketId, { status: 'failed', error: reason, humanQuestion: null });
         if (updated) this.#deliverOutcome(updated, 'problem', 'failed', reason);
         return {

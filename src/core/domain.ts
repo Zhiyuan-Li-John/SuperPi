@@ -56,6 +56,8 @@ export type DailyUsage = {
 export type AgentActivity = {
   session: string;
   working: boolean;
+  waiting?: boolean;
+  agent?: string;
   tool?: string;
   detail?: string;
 };

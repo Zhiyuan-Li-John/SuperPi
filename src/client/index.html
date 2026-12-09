@@ -48,14 +48,6 @@
 
     <div class="rail-space"></div>
 
-    <button data-panel="memory" class="rail-button" title="记忆" aria-label="记忆">
-      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3z"/><path d="M5 17a3 3 0 0 1 3-3h11M9 8h6M9 11h4"/></svg>
-    </button>
-
-    <button data-panel="files" class="rail-button" title="文件" aria-label="文件">
-      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-    </button>
-
     <button id="avatar" data-panel="account" class="avatar" title="控制面与预算" aria-label="控制面与预算">π</button>
   </aside>
 
@@ -154,38 +146,6 @@
   <aside id="panel-project" class="drawer" hidden>
     <header><h2 id="project-name"></h2><button data-close aria-label="关闭">×</button></header>
     <div id="project" class="tasks"></div>
-  </aside>
-
-  <!-- Memory drawer -->
-  <aside id="panel-memory" class="drawer" hidden>
-    <header><h2>记忆</h2><button data-close aria-label="关闭">×</button></header>
-    <div class="tasks">
-      <p class="hint-text">助手记住的关于你的事，和每个任务留下的记录。任务完成后自动整理；对助手说“记住……”会立刻生效。档案可以直接编辑。</p>
-      <form id="profile-form" class="task machine-form">
-        <div class="card-title">关于你</div>
-        <textarea id="profile-text" rows="10" placeholder="还没有内容。完成几个任务，或者直接告诉助手“记住……”。"></textarea>
-        <div class="task-foot"><span id="profile-at"></span><button type="submit">保存</button></div>
-        <div id="profile-error" class="machine-error" hidden></div>
-      </form>
-      <div id="memory-notes"></div>
-      <div id="memory-tasks"></div>
-    </div>
-  </aside>
-
-  <!-- Remote Mac mini Files drawer -->
-  <aside id="panel-files" class="drawer" hidden>
-    <header><h2>文件</h2><button data-close aria-label="关闭">×</button></header>
-    <div class="tasks">
-      <div class="files-bar">
-        <span id="files-machine-badge" class="files-machine-badge"></span>
-        <button id="files-parent" type="button" title="上一级" aria-label="上一级">↑</button>
-        <button id="files-refresh" type="button" title="刷新" aria-label="刷新">↻</button>
-        <label class="files-upload">上传<input id="files-input" type="file" multiple hidden></label>
-      </div>
-      <div id="files-path" class="files-path"></div>
-      <div id="files-note" class="hint-text" hidden></div>
-      <div id="files-list" class="files-list"></div>
-    </div>
   </aside>
 
   <!-- Control Plane, Budget & Lock drawer -->

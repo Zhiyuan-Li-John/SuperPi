@@ -1,20 +1,9 @@
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import type { MutableModels } from '@earendil-works/pi-ai/models';
+import { buildLlmRegistry, type Minds } from '../app/llm/registry.ts';
 
-export type ModelProvider = 'openai' | 'deepseek' | 'openai-compatible';
-
-export type ModelChoice = {
-  provider: ModelProvider;
-  modelId: string;
-};
-
-export type CompatibleLlmConfig = {
-  baseUrl: string;
-  apiKey: string;
-  modelId: string;
-  contextWindow: number;
-  maxTokens: number;
-};
+export type { Mind, Minds } from '../app/llm/registry.ts';
 
 export type AppConfig = {
   appEnv: 'local' | 'production';
@@ -27,10 +16,13 @@ export type AppConfig = {
   maxDailyCostUsd: number;
   openaiApiKey: string;
   deepseekApiKey: string;
-  compatibleLlm?: CompatibleLlmConfig;
-  routerModel: ModelChoice;
-  workerModel: ModelChoice;
-  memoryModel: ModelChoice;
+  models: MutableModels;
+  minds: Minds;
+  limits: {
+    bashTimeoutSeconds: number;
+    maxTurns: number;
+    maxSubagents: number;
+  };
   exec: {
     mode: 'ssh' | 'local';
     machineName: string;
@@ -45,19 +37,6 @@ export type AppConfig = {
     enableBrowserMcp: boolean;
   };
 };
-
-function parseModel(raw: string, fallback: ModelChoice): ModelChoice {
-  const trimmed = raw.trim();
-  if (!trimmed) return fallback;
-  const idx = trimmed.indexOf(':');
-  if (idx === -1) return { provider: fallback.provider, modelId: trimmed };
-  const provider = trimmed.slice(0, idx).trim();
-  const modelId = trimmed.slice(idx + 1).trim();
-  if ((provider !== 'openai' && provider !== 'deepseek' && provider !== 'openai-compatible') || !modelId) {
-    throw new Error(`Invalid model spec "${raw}". Expected "openai:<id>", "deepseek:<id>", or "openai-compatible:<id>".`);
-  }
-  return { provider, modelId };
-}
 
 function parsePositiveInt(raw: string | undefined, fallback: number, name: string): number {
   const val = Number(raw || fallback);
@@ -77,31 +56,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const appEnv = env.APP_ENV === 'production' ? 'production' : 'local';
   const openaiApiKey = (env.OPENAI_API_KEY ?? '').trim();
   const deepseekApiKey = (env.DEEPSEEK_API_KEY ?? '').trim();
-  const rawCompatBaseUrl = (env.LLM_BASE_URL ?? '').trim();
-  const compatibleLlm: CompatibleLlmConfig | undefined = rawCompatBaseUrl
-    ? {
-        baseUrl: rawCompatBaseUrl.replace(/\/+$/, '').replace(/\/chat\/completions$/, ''),
-        apiKey: (env.LLM_API_KEY ?? '').trim(),
-        modelId: (env.LLM_MODEL ?? 'gpt-4o-mini').trim(),
-        contextWindow: parsePositiveInt(env.LLM_CONTEXT_WINDOW, 128_000, 'LLM_CONTEXT_WINDOW'),
-        maxTokens: parsePositiveInt(env.LLM_MAX_TOKENS, 32_768, 'LLM_MAX_TOKENS'),
-      }
-    : undefined;
 
-  if (!openaiApiKey && !deepseekApiKey && !compatibleLlm) {
-    throw new Error('At least one of OPENAI_API_KEY, DEEPSEEK_API_KEY, or LLM_BASE_URL must be set.');
-  }
-
-  const defaultWorker: ModelChoice = openaiApiKey
-    ? { provider: 'openai', modelId: 'gpt-5.4-mini' }
-    : deepseekApiKey
-      ? { provider: 'deepseek', modelId: 'deepseek-flash' }
-      : { provider: 'openai-compatible', modelId: compatibleLlm!.modelId };
-  const defaultFast: ModelChoice = deepseekApiKey
-    ? { provider: 'deepseek', modelId: 'deepseek-flash' }
-    : openaiApiKey
-      ? { provider: 'openai', modelId: 'gpt-5.4-mini' }
-      : { provider: 'openai-compatible', modelId: compatibleLlm!.modelId };
+  const { models, minds } = buildLlmRegistry(env);
 
   const defaultDataDir = appEnv === 'production' ? '/srv/superpi/data' : join(homedir(), '.local/share/superpi');
   const dataDir = resolve(expandHome(env.SUPERPI_DATA_DIR || defaultDataDir));
@@ -133,10 +89,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     maxDailyCostUsd,
     openaiApiKey,
     deepseekApiKey,
-    ...(compatibleLlm ? { compatibleLlm } : {}),
-    routerModel: parseModel(env.ROUTER_MODEL ?? '', defaultFast),
-    workerModel: parseModel(env.WORKER_MODEL ?? '', defaultWorker),
-    memoryModel: parseModel(env.MEMORY_MODEL ?? '', defaultFast),
+    models,
+    minds,
+    limits: {
+      bashTimeoutSeconds: parsePositiveInt(env.BASH_TIMEOUT_SECONDS, 120, 'BASH_TIMEOUT_SECONDS'),
+      maxTurns: parsePositiveInt(env.WORKER_MAX_TURNS, 200, 'WORKER_MAX_TURNS'),
+      maxSubagents: parsePositiveInt(env.WORKER_MAX_SUBAGENTS, 4, 'WORKER_MAX_SUBAGENTS'),
+    },
     exec: {
       mode: execMode,
       machineName: (env.PI_ENV_NAME ?? (execMode === 'local' ? 'local-dev' : 'superpi-mini')).trim(),
