@@ -160,7 +160,7 @@ docker run -d \\
 echo "WORKDIR=$WORKDIR"
 `;
 
-  const started = await runWslScript(cfg, startScript, 600_000);
+  const started = await runWslScript(cfg, startScript, 1_800_000);
   if (started.code !== 0) {
     throw new Error(`Failed to start container ${opts.containerName} (${opts.image}): ${started.stderr || started.stdout}`);
   }
