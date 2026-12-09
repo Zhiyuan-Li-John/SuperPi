@@ -4,10 +4,12 @@ import { BACKGROUND_CONTEXT as CONTEXT } from '@earendil-works/chord/context';
 import type { Models } from '@earendil-works/pi-ai/models';
 import {
   AgentDoc,
+  AssistantEntry,
   type Conversation,
   createRegistry,
   defineExtension,
   defineTool,
+  GenerationTask,
   Harness,
   hook,
   ROOT_CONVERSATION_ID,
@@ -45,6 +47,19 @@ type TurnContext = {
   replyToMessageId: string | null;
   direct: boolean;
 };
+
+type RunMeter = {
+  startedAt: number;
+  turn: number;
+  lastInputTokens: number;
+  runCostUsd: number;
+};
+
+function formatCompactTokens(tokens: number): string {
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
+  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}k`;
+  return String(tokens);
+}
 
 export type LaunchOptions = {
   followUp?: string;
@@ -132,6 +147,7 @@ export class WorkerManager {
   readonly #running = new Set<string>();
   readonly #ticketQueues = new Map<string, Promise<void>>();
   readonly #turnContext = new Map<string, TurnContext>();
+  readonly #meters = new Map<string, RunMeter>();
   readonly #ensuredDirs = new Set<string>();
   #images: ImageProcessor | undefined;
   #closed = false;
@@ -278,6 +294,7 @@ export class WorkerManager {
 
     this.#engine.updateTicket(ticketId, { status: 'working', humanQuestion: null, error: null });
     this.#running.add(ticketId);
+    this.#meters.set(ticketId, { startedAt: Date.now(), turn: 0, lastInputTokens: 0, runCostUsd: 0 });
     this.#engine.emit({ type: 'activity', activity: { session: ticketId, working: true } });
 
     let openHarness: Harness | undefined;
@@ -320,7 +337,7 @@ export class WorkerManager {
         },
         CONTEXT,
       );
-      await submission.wait(CONTEXT);
+      const settled = await submission.wait(CONTEXT);
 
       // Wait until the full task graph (root Worker + any foreground subagent tool calls) settles.
       const failure = await waitUntilHarnessRests(harness, root, (waiting) => {
@@ -329,11 +346,18 @@ export class WorkerManager {
 
       const latest = this.#engine.getTicket(ticketId);
       if (latest && latest.status === 'working') {
-        const { items } = await root.entries({ order: 'descending' }, 20, undefined, CONTEXT);
-        const lastAssistant = items.find((e) => e.kind === 'pi.assistant') as
-          | { model?: readonly { content?: unknown }[] }
-          | undefined;
-        const lastText = extractAssistantText(lastAssistant?.model?.at(-1)?.content);
+        let lastText = '';
+        if (settled.status === 'done' && settled.answer !== undefined) {
+          const entry = await harness.commit((tx) => tx.entry(AssistantEntry, settled.answer!), CONTEXT);
+          lastText = extractAssistantText(entry?.model?.at(-1)?.content);
+        }
+        if (!lastText) {
+          const { items } = await root.entries({ order: 'descending' }, 20, undefined, CONTEXT);
+          const lastAssistant = items.find((e) => e.kind === 'pi.assistant') as
+            | { model?: readonly { content?: unknown }[] }
+            | undefined;
+          lastText = extractAssistantText(lastAssistant?.model?.at(-1)?.content);
+        }
 
         if (failure?.reason === 'turn_limit') {
           const pausedText = formatPausedNotice(this.#config.limits.maxTurns, lastText);
@@ -379,6 +403,7 @@ export class WorkerManager {
         }
       }
       this.#turnContext.delete(ticketId);
+      this.#meters.delete(ticketId);
       this.#running.delete(ticketId);
       this.#engine.emit({ type: 'activity', activity: { session: ticketId, working: false } });
       await this.#closeHarness(ticketId);
@@ -480,6 +505,9 @@ export class WorkerManager {
         const lastModel = entry.model?.at(-1);
         const msgAt = typeof lastModel?.timestamp === 'number' ? lastModel.timestamp : at;
         const blocks = Array.isArray(lastModel?.content) ? lastModel.content : [];
+        const hasToolCalls = blocks.some(
+          (b) => Boolean(b && typeof b === 'object' && (b as Record<string, unknown>).type === 'toolCall'),
+        );
         let part = 0;
         for (const block of blocks) {
           if (!block || typeof block !== 'object') continue;
@@ -487,7 +515,11 @@ export class WorkerManager {
           if (b.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim()) {
             out.push({ id: `${baseId}:t${part++}`, kind: 'thinking', text: b.thinking.trim(), at: msgAt });
           } else if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
-            out.push({ id: `${baseId}:s${part++}`, kind: 'said', text: b.text.trim(), at: msgAt });
+            if (!hasToolCalls) {
+              out.push({ id: `${baseId}:r${part++}`, kind: 'reply', text: b.text.trim(), state: 'completed', at: msgAt });
+            } else {
+              out.push({ id: `${baseId}:s${part++}`, kind: 'said', text: b.text.trim(), at: msgAt });
+            }
           } else if (b.type === 'toolCall' && typeof b.name === 'string') {
             const argsObj = (b.arguments && typeof b.arguments === 'object' ? b.arguments : {}) as Record<string, unknown>;
             if (b.name === 'report_done' && typeof argsObj.summary === 'string') {
@@ -555,11 +587,7 @@ export class WorkerManager {
       const hostWorkerTools: ToolRegistration[] = [
         this.#memorySearchTool(ticket.projectId),
         this.#readTicketTool(),
-        this.#ackUserTool(ticket.id),
-        this.#reportProgressTool(ticket.id),
-        this.#reportDoneTool(ticket.id),
         this.#askHumanTool(ticket.id),
-        this.#reportFailedTool(ticket.id),
       ];
 
       const subagentExt = createSubagentExtension({
@@ -613,6 +641,47 @@ export class WorkerManager {
           tools: hostWorkerTools,
           sections,
           hooks: [
+            hook(GenerationTask, {
+              beforeRequest: (request, api) => {
+                if (api.conversationId !== ownConversationId) return undefined;
+                const meter = this.#meters.get(ticket.id);
+                if (!meter || !request.messages.length) return undefined;
+                meter.turn += 1;
+                const lastIdx = request.messages.length - 1;
+                const last = request.messages[lastIdx];
+                if (!last || (last.role !== 'user' && last.role !== 'toolResult')) return undefined;
+                const elapsedSec = Math.max(0, Math.round((Date.now() - meter.startedAt) / 1000));
+                const estCtx =
+                  meter.lastInputTokens > 0
+                    ? meter.lastInputTokens
+                    : Math.round(JSON.stringify(request.messages).length / 4);
+                const ctxWindow = this.#models.getModel(this.#workerMind.provider, this.#workerMind.modelId)?.contextWindow;
+                const ctxLabel = `${meter.lastInputTokens > 0 ? '' : '~'}${formatCompactTokens(estCtx)}${
+                  ctxWindow ? `/${formatCompactTokens(ctxWindow)}` : ''
+                }`;
+                const meterLine = `[meter: turn ${meter.turn}/${this.#config.limits.maxTurns} | ctx ${ctxLabel} | elapsed ${elapsedSec}s | cost $${meter.runCostUsd.toFixed(4)}]`;
+                const existing =
+                  typeof last.content === 'string'
+                    ? [{ type: 'text' as const, text: last.content }]
+                    : last.content;
+                return {
+                  messages: request.messages.map((msg, idx) =>
+                    idx === lastIdx
+                      ? ({ ...msg, content: [...existing, { type: 'text' as const, text: `\n\n${meterLine}` }] } as typeof msg)
+                      : msg,
+                  ),
+                };
+              },
+              afterResponse: (message, api) => {
+                if (api.conversationId !== ownConversationId || !message.usage) return;
+                const meter = this.#meters.get(ticket.id);
+                if (!meter) return;
+                const input =
+                  (message.usage.input ?? 0) + (message.usage.cacheRead ?? 0) + (message.usage.cacheWrite ?? 0);
+                if (input > 0) meter.lastInputTokens = input;
+                meter.runCostUsd += message.usage.cost?.total ?? 0;
+              },
+            }),
             hook(ToolTask, {
               beforeTool: async (call, api) => {
                 const { name, arguments: args } = call as { name?: string; arguments?: Record<string, unknown> };
@@ -742,67 +811,6 @@ export class WorkerManager {
     }) as ToolRegistration;
   }
 
-  #ackUserTool(ticketId: string): ToolRegistration {
-    return defineTool({
-      name: 'ack_user',
-      description:
-        'Send one brief sentence to the user acknowledging a substantial follow-up request before starting heavy work.',
-      parameters: obj({
-        text: str({ minLength: 1, maxLength: 300 }),
-      }),
-      execute: async ({ text }) => {
-        const ticket = this.#engine.getTicket(ticketId);
-        if (!ticket) return { output: [{ type: 'text', text: 'Ticket not found.' }], isError: true };
-        const ctx = this.#turnContext.get(ticketId);
-        if (!ctx?.direct && (ctx?.replyToMessageId || ticket.originMessageId || ticket.projectId)) {
-          const targetScope = ticket.projectId ? `project:${ticket.projectId}` : 'main';
-          this.#engine.addMessage({
-            scope: targetScope,
-            role: 'assistant',
-            kind: 'ack',
-            ticketId: ticket.id,
-            replyTo: ctx?.replyToMessageId ?? ticket.originMessageId,
-            text,
-          });
-        }
-        return { output: [{ type: 'text', text: 'Acknowledgement sent.' }] };
-      },
-    }) as ToolRegistration;
-  }
-
-  #reportProgressTool(ticketId: string): ToolRegistration {
-    return defineTool({
-      name: 'report_progress',
-      description: 'Record a brief progress milestone visible in the Ticket detail panel.',
-      parameters: obj({
-        summary: str({ minLength: 1, maxLength: 1000 }),
-      }),
-      execute: async ({ summary }) => {
-        this.#engine.updateTicket(ticketId, { summary });
-        this.#engine.addMessage({ scope: ticketId, role: 'assistant', kind: 'progress', ticketId, text: summary });
-        return { output: [{ type: 'text', text: 'Progress recorded.' }] };
-      },
-    }) as ToolRegistration;
-  }
-
-  #reportDoneTool(ticketId: string): ToolRegistration {
-    return defineTool({
-      name: 'report_done',
-      description: 'Mark this Ticket completed and deliver the complete final answer/result directly to the user.',
-      parameters: obj({
-        summary: str({ minLength: 1, maxLength: 20_000, description: 'Complete, self-contained final result.' }),
-      }),
-      execute: async ({ summary }) => {
-        const updated = this.#engine.updateTicket(ticketId, { status: 'completed', summary, humanQuestion: null });
-        if (updated) this.#deliverOutcome(updated, 'result', 'result', summary);
-        return {
-          output: [{ type: 'text', text: 'Ticket marked completed.' }],
-          control: { terminate: true },
-        };
-      },
-    }) as ToolRegistration;
-  }
-
   #askHumanTool(ticketId: string): ToolRegistration {
     return defineTool({
       name: 'ask_human',
@@ -815,24 +823,6 @@ export class WorkerManager {
         if (updated) this.#deliverOutcome(updated, 'attention', 'question', question);
         return {
           output: [{ type: 'text', text: 'Question sent to user.' }],
-          control: { terminate: true },
-        };
-      },
-    }) as ToolRegistration;
-  }
-
-  #reportFailedTool(ticketId: string): ToolRegistration {
-    return defineTool({
-      name: 'report_failed',
-      description: 'Mark this Ticket failed when work cannot proceed, explaining clearly to the user why and what they can do.',
-      parameters: obj({
-        reason: str({ minLength: 1, maxLength: 4000, description: 'Clear user-facing explanation of the blocker/failure.' }),
-      }),
-      execute: async ({ reason }) => {
-        const updated = this.#engine.updateTicket(ticketId, { status: 'failed', error: reason, humanQuestion: null });
-        if (updated) this.#deliverOutcome(updated, 'problem', 'failed', reason);
-        return {
-          output: [{ type: 'text', text: 'Ticket marked failed.' }],
           control: { terminate: true },
         };
       },
