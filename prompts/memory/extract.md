@@ -14,6 +14,6 @@ Return exactly one JSON object with these string fields, and no other fields or 
 
 - `record`: the Markdown task history account, at most about 1500 words.
 - `line`: one sentence of at most 200 characters naming the concrete subject and outcome, for keyword search.
-- `person`: ONLY durable objective facts that the person explicitly stated about themselves, their machines, or their projects (e.g., what a machine or project is for), OR a verified machine-environment gotcha and its fix prefixed with `tip:` (e.g., a proxy, path, or mirror required on that machine). NEVER extract task-specific formatting or style instructions (such as "report verbatim", "be brief", "answer in Chinese", "show a plan", or "use a subagent") as general user preferences — those belong in `record` alone, never in `person`. Most tasks hold nothing for `person`: return an empty string `""`.
+- `person`: ONLY durable objective facts that the person explicitly stated about themselves or their machines (e.g., what a machine is for), OR a verified machine-environment gotcha and its fix prefixed with `tip:` (e.g., a proxy, path, or mirror required on that machine). NEVER extract task-specific formatting or style instructions (such as "report verbatim", "be brief", "answer in Chinese", "show a plan", or "use a subagent") as general user preferences — those belong in `record` alone, never in `person`. Most tasks hold nothing for `person`: return an empty string `""`.
 
 Return empty strings when nothing merits retention.

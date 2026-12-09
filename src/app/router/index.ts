@@ -323,10 +323,10 @@ export class SuperPiRouter {
   }
 
   /**
-   * Compact ephemeral standing snapshot (machine status + projects + all active tickets + last 14 days ended, capped at 100 lines).
+   * Compact ephemeral standing snapshot for main chat (machine status + non-project active tickets + last 14 days ended, capped at 100 lines).
    */
   #renderStanding(): string {
-    const allTickets = this.#engine.listTickets(300);
+    const allTickets = this.#engine.listTickets(300).filter((t) => t.projectId === null);
     const cutoff = new Date(Date.now() - LISTED_DAYS * 86_400_000).toISOString();
     const activeSet = new Set(['queued', 'working', 'waiting_human']);
     const active = allTickets.filter((t) => activeSet.has(t.status));
@@ -335,13 +335,11 @@ export class SuperPiRouter {
     const listed = [...active, ...endedRecent.slice(0, room)].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     const omitted = allTickets.length - listed.length;
 
-    const projects = this.#engine.listProjects();
     const machine = this.#host.lastStatus();
     const taskLines = listed.length
       ? listed.map(
           (t) =>
             `- ${t.id} | ${t.status} | ${t.updatedAt.slice(0, 10)} | ${t.title.replace(/\s+/g, ' ')}` +
-            (t.projectId ? ` [project:${t.projectId}]` : '') +
             (t.humanQuestion ? ` [WAITING: ${t.humanQuestion.slice(0, 80)}]` : ''),
         )
       : ['(no tasks yet)'];
@@ -352,9 +350,6 @@ export class SuperPiRouter {
     return [
       '<standing>',
       `<machine>\n${this.#host.machineName} (${machine.online ? 'online' : 'offline'}, mode=${this.#host.mode}, cwd=${this.#host.defaultWorkDir})\n</machine>`,
-      '<projects>',
-      ...(projects.length ? projects.map((p) => `- ${p.id} | ${p.name} | ${p.folder}`) : ['(none)']),
-      '</projects>',
       '<tasks>',
       ...taskLines,
       '</tasks>',
@@ -383,7 +378,6 @@ export class SuperPiRouter {
           }),
         ),
         ticket_id: opt(str({ minLength: 1, maxLength: 64, description: 'attach / stop / retry: target ticket ID.' })),
-        project_id: opt(str({ description: 'accept: optional Project ID or name.' })),
         references: opt(
           arr(str({ minLength: 1, maxLength: 64 }), {
             description: 'accept: earlier ticket IDs whose findings/files this new task builds on.',
@@ -396,7 +390,7 @@ export class SuperPiRouter {
           }),
         ),
       }),
-      execute: async ({ kind, text, title, acknowledgement, ticket_id, project_id, references, note }) => {
+      execute: async ({ kind, text, title, acknowledgement, ticket_id, references, note }) => {
         const routeKind = kind.trim();
         if (routeKind === 'answer') {
           const reply = text?.trim();
@@ -432,8 +426,7 @@ export class SuperPiRouter {
               return { output: [{ type: 'text', text: `Refused: referenced ticket "${refId}" does not exist.` }], isError: true };
             }
           }
-          const effectiveProjectId = project_id?.trim() || this.#activeProjectId || undefined;
-          const project = effectiveProjectId ? this.#engine.getProject(effectiveProjectId) : undefined;
+          const project = this.#activeProjectId ? this.#engine.getProject(this.#activeProjectId) : undefined;
           const folder = project ? project.folder : this.#host.defaultWorkDir;
           const ticket = this.#engine.createTicket({
             title: cleanTitle,
@@ -583,24 +576,12 @@ export class SuperPiRouter {
       replay: 'safe',
       execute: async ({ ticket_id }) => {
         const ticket = this.#engine.getTicket(ticket_id);
-        if (!ticket) return { output: [{ type: 'text', text: `Ticket ${ticket_id} not found.` }], isError: true };
+        if (!ticket || (this.#activeProjectId === null && ticket.projectId !== null)) {
+          return { output: [{ type: 'text', text: `Ticket ${ticket_id} not found.` }], isError: true };
+        }
         const mem = this.#memory.store.getRecord(ticket.id);
-        return { output: [{ type: 'text', text: JSON.stringify({ ticket, memoryRecord: mem?.record ?? null }, null, 2) }] };
-      },
-    }) as ToolRegistration;
-
-    const createProject = defineTool({
-      name: 'create_project',
-      description: 'Create a long-running Project with a dedicated workspace folder on the execution node.',
-      parameters: obj({
-        name: str({ minLength: 1, maxLength: 60 }),
-        description: opt(str({ maxLength: 4000 })),
-      }),
-      execute: async ({ name, description }) => {
-        const safe = name.trim().replace(/[^a-zA-Z0-9._\-\u4e00-\u9fff]+/g, '-');
-        const folder = `${this.#host.defaultWorkDir.replace(/\/$/, '')}/projects/${safe}`;
-        const project = this.#engine.createProject({ name, description, folder });
-        return { output: [{ type: 'text', text: JSON.stringify(project) }] };
+        const { projectId: _omitProject, ...cleanTicket } = ticket;
+        return { output: [{ type: 'text', text: JSON.stringify({ ticket: cleanTicket, memoryRecord: mem?.record ?? null }, null, 2) }] };
       },
     }) as ToolRegistration;
 
@@ -616,11 +597,11 @@ export class SuperPiRouter {
 
     const memorySearch = defineTool({
       name: 'memory_search',
-      description: 'Search past task memory records across all projects (especially older tasks not listed in <tasks>).',
+      description: 'Search past main-chat task memory records (especially older tasks not listed in <tasks>).',
       parameters: obj({ query: str({ minLength: 1, maxLength: 200 }), limit: opt(int({ minimum: 1, maximum: 20 })) }),
       replay: 'safe',
       execute: async ({ query, limit }) => {
-        const hits = this.#memory.store.search(query, limit ?? 8);
+        const hits = this.#memory.store.search(query, limit ?? 8, this.#activeProjectId);
         if (!hits.length) return { output: [{ type: 'text', text: 'No matching memories found.' }] };
         return {
           output: [
@@ -633,7 +614,7 @@ export class SuperPiRouter {
       },
     }) as ToolRegistration;
 
-    return [orchestratorRoute, readTicket, createProject, memoryNote, memorySearch];
+    return [orchestratorRoute, readTicket, memoryNote, memorySearch];
   }
 
   async close(): Promise<void> {
