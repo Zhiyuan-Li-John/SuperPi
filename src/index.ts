@@ -462,7 +462,7 @@ export async function startSuperPi(config: AppConfig = loadConfig()) {
   const url = `http://${config.host}:${config.port}`;
   console.log(`SuperPi listening on ${url}`);
   console.log(`  Models: ${formatMinds(minds)}`);
-  console.log(`  Limits: bashTimeout=${config.limits.bashTimeoutSeconds}s, maxTurns=${config.limits.maxTurns}, maxSubagents=${config.limits.maxSubagents}`);
+  console.log(`  Limits: bashTimeout=${config.limits.bashTimeoutSeconds}s, maxTurns=${config.limits.maxTurns}`);
   console.log(`  Exec node: ${host.machineName} (${host.mode}, cwd=${host.defaultWorkDir})`);
   if (!config.allowNoAuthLoopback) {
     console.log(`  Owner token file: ${join(config.dataDir, 'owner-token.txt')}`);

@@ -21,7 +21,6 @@ export type AppConfig = {
   limits: {
     bashTimeoutSeconds: number;
     maxTurns: number;
-    maxSubagents: number;
   };
   exec: {
     mode: 'ssh' | 'local';
@@ -94,7 +93,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     limits: {
       bashTimeoutSeconds: parsePositiveInt(env.BASH_TIMEOUT_SECONDS, 120, 'BASH_TIMEOUT_SECONDS'),
       maxTurns: parsePositiveInt(env.WORKER_MAX_TURNS, 200, 'WORKER_MAX_TURNS'),
-      maxSubagents: parsePositiveInt(env.WORKER_MAX_SUBAGENTS, 4, 'WORKER_MAX_SUBAGENTS'),
     },
     exec: {
       mode: execMode,

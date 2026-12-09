@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { BACKGROUND_CONTEXT as CONTEXT } from '@earendil-works/chord/context';
 import type { Models } from '@earendil-works/pi-ai/models';
 import {
+  AgentDoc,
   type Conversation,
   createRegistry,
   defineExtension,
@@ -33,13 +34,7 @@ import { createOcrTool } from '../tools/deepseek-ocr.ts';
 import { createWebFetchTool } from '../tools/deepseek-fetch.ts';
 import { createWebSearchTool } from '../tools/deepseek-search.ts';
 import { waitUntilHarnessRests } from './activity.ts';
-import {
-  createSubagentsExtension,
-  dismissSubagents,
-  locateFolder,
-  memberName,
-  rethinkSubagents,
-} from './subagents.ts';
+import { createSubagentExtension } from './subagents.ts';
 
 type OpenWorker = {
   harness: Harness;
@@ -100,10 +95,6 @@ function extractUserInputText(raw: string): string {
       };
       if (parsed.kind === 'ticket' && typeof parsed.user_message === 'string') return parsed.user_message.trim();
       if (parsed.kind === 'follow_up' && typeof parsed.text === 'string') return parsed.text.trim();
-      if (parsed.kind === 'subagent_message' && typeof parsed.from === 'string') {
-        const prefix = parsed.intent === 'failed' ? `[子代理 ${parsed.from} 失败]` : `[子代理 ${parsed.from} 回报]`;
-        return `${prefix}\n${(parsed.text ?? '').trim()}`;
-      }
     } catch {
       // Fall through to legacy plain-text extraction
     }
@@ -250,13 +241,6 @@ export class WorkerManager {
     this.#callbacks.onTicketNotice(ticket, noticeKind, text);
   }
 
-  async #dismissTicketSubagents(ticketId: string): Promise<void> {
-    const open = await this.#open.get(ticketId)?.catch(() => undefined);
-    if (open) {
-      await dismissSubagents(open.harness, CONTEXT).catch(() => {});
-    }
-  }
-
   async #runLaunch(ticketId: string, opts: LaunchOptions): Promise<void> {
     if (this.#closed) return;
     const ticket = this.#engine.getTicket(ticketId);
@@ -338,7 +322,7 @@ export class WorkerManager {
       );
       await submission.wait(CONTEXT);
 
-      // Keep harness alive until all spawned subagents & reporter tasks settle too!
+      // Wait until the full task graph (root Worker + any foreground subagent tool calls) settles.
       const failure = await waitUntilHarnessRests(harness, root, (waiting) => {
         this.#engine.emit({ type: 'activity', activity: { session: ticketId, working: true, waiting } });
       });
@@ -405,7 +389,6 @@ export class WorkerManager {
     this.#engine.updateTicket(ticketId, { status: 'stopped', humanQuestion: null });
     const open = await this.#open.get(ticketId)?.catch(() => undefined);
     if (open) {
-      await dismissSubagents(open.harness, CONTEXT).catch(() => {});
       await open.root.abort(CONTEXT, { background: true }).catch(() => {});
     }
     await this.#closeHarness(ticketId);
@@ -579,18 +562,14 @@ export class WorkerManager {
         this.#reportFailedTool(ticket.id),
       ];
 
-      const crew = createSubagentsExtension({
+      const subagentExt = createSubagentExtension({
         mind: this.#subagentMind,
         machineName: this.#host.machineName,
         homeFolder: workDir,
         tools: sharedTools,
-        limit: this.#config.limits.maxSubagents,
         turns: this.#config.limits.maxTurns,
-        changed: () => {
-          this.#engine.emit({ type: 'activity', activity: { session: ticket.id, working: true } });
-        },
       });
-      registry.install(crew.extension);
+      registry.install(subagentExt.extension);
 
       if (this.#cloudTools.length || this.#browserBridge) {
         registry.install(
@@ -643,16 +622,17 @@ export class WorkerManager {
                     throw new Error(`SafetyPolicy blocked command: ${blocked}`);
                   }
                 }
-                const detail = [args?.command, args?.path, args?.query, args?.url, args?.tool, args?.name].find(
+                const detail = [args?.command, args?.path, args?.query, args?.url, args?.tool, args?.task].find(
                   (v): v is string => typeof v === 'string',
                 );
-                const subName = await memberName(api, api.conversationId, CONTEXT);
+                const subAgent =
+                  api.conversationId !== ROOT_CONVERSATION_ID ? `subagent-${api.conversationId}` : undefined;
                 this.#engine.emit({
                   type: 'activity',
                   activity: {
                     session: ticket.id,
                     working: true,
-                    ...(subName ? { agent: subName } : {}),
+                    ...(subAgent ? { agent: subAgent } : {}),
                     tool: name,
                     detail: detail?.replace(/\s+/g, ' ').slice(0, 120),
                   },
@@ -670,14 +650,15 @@ export class WorkerManager {
           models: this.#models,
           registry,
           env: async (target) => {
-            const folder = await locateFolder(target.read, target.conversationId, workDir, CONTEXT);
+            const agentState = await target.read.snapshot(AgentDoc, target.conversationId, CONTEXT);
+            const folder = (agentState as { cwd?: string } | undefined)?.cwd || workDir;
             return this.#host.envAt(folder);
           },
         },
         CONTEXT,
       );
 
-      const allWorkerTools = [...sharedTools, ...hostWorkerTools, crew.tool];
+      const allWorkerTools = [...sharedTools, ...hostWorkerTools, subagentExt.tool];
       const agent = {
         model: { provider: this.#workerMind.provider, modelId: this.#workerMind.modelId },
         thinkingLevel: this.#workerMind.thinking,
@@ -689,7 +670,6 @@ export class WorkerManager {
       ownConversationId = root.id;
       // Worker instructions live in section('worker') for KV cache prefix ordering; clear any legacy instructions.
       await root.configure({ ...agent, instructions: null }, CONTEXT);
-      await rethinkSubagents(harness, this.#subagentMind, CONTEXT);
       harness.resume();
       return { harness, root };
     })();
@@ -813,7 +793,6 @@ export class WorkerManager {
         summary: str({ minLength: 1, maxLength: 20_000, description: 'Complete, self-contained final result.' }),
       }),
       execute: async ({ summary }) => {
-        await this.#dismissTicketSubagents(ticketId);
         const updated = this.#engine.updateTicket(ticketId, { status: 'completed', summary, humanQuestion: null });
         if (updated) this.#deliverOutcome(updated, 'result', 'result', summary);
         return {
@@ -850,7 +829,6 @@ export class WorkerManager {
         reason: str({ minLength: 1, maxLength: 4000, description: 'Clear user-facing explanation of the blocker/failure.' }),
       }),
       execute: async ({ reason }) => {
-        await this.#dismissTicketSubagents(ticketId);
         const updated = this.#engine.updateTicket(ticketId, { status: 'failed', error: reason, humanQuestion: null });
         if (updated) this.#deliverOutcome(updated, 'problem', 'failed', reason);
         return {

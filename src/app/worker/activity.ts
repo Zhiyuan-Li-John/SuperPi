@@ -21,7 +21,7 @@ export function activityOf(graph: TaskGraph, live: Pick<LiveState, 'runFailure'>
 }
 
 /**
- * Resolves once the entire harness (root Worker + all Subagents + Reporter tasks) settles,
+ * Resolves once the entire harness (root Worker + any foreground subagent tool calls) settles,
  * returning any RunFailure (such as `turn_limit`) from the root Worker conversation.
  */
 export async function waitUntilHarnessRests(
