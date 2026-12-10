@@ -357,7 +357,7 @@ if [ -x "${REMOTE_GRADER_CACHE}/bin/uv" ]; then
   # every test assertion and test_outputs.py stays 100% untouched.
   docker exec "${opts.containerName}" sh -c '
     if [ -x /root/.local/bin/uv ] && [ -f /tests/test.sh ]; then
-      sed -i -E "s|^curl[[:space:]].*astral\\.sh/uv/.*\\|[[:space:]]*sh.*$|echo \"[superpi-eval] using pre-warmed uv 0.9.5\"|" /tests/test.sh
+      sed -i -E "s#^[[:space:]]*curl[[:space:]].*astral\\.sh/uv/.*sh[[:space:]]*\$#echo \"[superpi-eval] using pre-warmed uv 0.9.5\"#" /tests/test.sh
     fi
   ' >/dev/null 2>&1 || true
 fi
