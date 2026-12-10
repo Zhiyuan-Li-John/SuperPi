@@ -435,6 +435,10 @@ async function runSingleTask(options: {
         ],
         hooks: [
           hook(GenerationTask, {
+            beforeRequest: (_request, api) => {
+              meters.recordStart(api.conversationId);
+              return undefined;
+            },
             afterResponse: (message, api) => {
               const meter = meters.recordGeneration(api.conversationId, message);
               if (api.conversationId === ownConversationId) turns = meter.turn;

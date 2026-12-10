@@ -374,7 +374,7 @@ export class SuperPiRouter {
           str({
             minLength: 1,
             maxLength: 500,
-            description: 'accept / stop / retry: brief 1-sentence acknowledgement sent to the person immediately.',
+            description: 'accept / attach / stop / retry: brief 1-sentence acknowledgement sent to the person immediately.',
           }),
         ),
         ticket_id: opt(str({ minLength: 1, maxLength: 64, description: 'attach / stop / retry: target ticket ID.' })),
@@ -471,6 +471,18 @@ export class SuperPiRouter {
           if (!ticket) {
             return { output: [{ type: 'text', text: `Refused: ticket "${targetId ?? ''}" not found.` }], isError: true };
           }
+          const cleanAck = acknowledgement?.trim();
+          if (!cleanAck) {
+            return {
+              output: [
+                {
+                  type: 'text',
+                  text: 'Refused: kind="attach" requires a brief 1-sentence acknowledgement naming the task it attached to.',
+                },
+              ],
+              isError: true,
+            };
+          }
           this.#engine.addMessage({
             scope: ticket.id,
             role: 'user',
@@ -479,16 +491,14 @@ export class SuperPiRouter {
             replyTo: this.#activeUserMessageId,
             text: this.#activeUserText,
           });
-          if (acknowledgement?.trim()) {
-            this.#engine.addMessage({
-              scope: this.#activeScope,
-              role: 'assistant',
-              kind: 'ack',
-              ticketId: ticket.id,
-              replyTo: this.#activeUserMessageId,
-              text: acknowledgement.trim(),
-            });
-          }
+          this.#engine.addMessage({
+            scope: this.#activeScope,
+            role: 'assistant',
+            kind: 'ack',
+            ticketId: ticket.id,
+            replyTo: this.#activeUserMessageId,
+            text: cleanAck,
+          });
           void this.#workers.launch(ticket.id, {
             followUp: this.#activeUserText,
             ...(note?.trim() ? { note: note.trim() } : {}),

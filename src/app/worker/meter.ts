@@ -13,7 +13,7 @@ export type ConversationMeter = {
   contextWindow?: number;
 };
 
-const METER_SUFFIX_RE = /\n\n\[meter:[^\]]+\]\s*$/;
+const METER_LINE_RE = /\n*\[meter: (?:subagent )?turn \d+\/\d+ \| ctx [^\]\n]+ \| cost \$\d+\.\d{4}\]/g;
 
 export function formatCompactTokens(tokens: number): string {
   if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
@@ -21,10 +21,18 @@ export function formatCompactTokens(tokens: number): string {
   return String(tokens);
 }
 
-/** Strips any trailing `[meter: ...]` suffix when rendering transcripts for human UI display. */
-export function stripMeterSuffix(text: string): string {
-  return text.replace(METER_SUFFIX_RE, '').trimEnd();
+/**
+ * Removes the last `[meter: ...]` line anywhere in a tool result (not strictly at end-of-string,
+ * because Pi Durable may append exit-code or truncation footers after `afterTool`).
+ */
+export function unmetered(text: string): string {
+  const match = [...text.matchAll(METER_LINE_RE)].at(-1);
+  if (!match || match.index === undefined) return text;
+  return (text.slice(0, match.index) + text.slice(match.index + match[0].length)).trimEnd();
 }
+
+/** Backwards-compatible alias for `unmetered()`. */
+export const stripMeterSuffix = unmetered;
 
 /**
  * Append-only per-conversation Meter tracker (shared by production Worker and eval Runner).
@@ -107,6 +115,14 @@ export class MeterTracker {
     return this.#meters.get(conversationId);
   }
 
+  /**
+   * Call from `GenerationTask.beforeRequest` so Turn 1 elapsed time includes the initial LLM
+   * latency. Does NOT mutate any request or message (preserves 100% prompt cache prefix).
+   */
+  recordStart(conversationId: number): void {
+    this.ensure(conversationId);
+  }
+
   /** Call from `GenerationTask.afterResponse` to update turn count, exact input tokens, and cost. */
   recordGeneration(conversationId: number, message: AssistantMessage): ConversationMeter {
     const meter = this.ensure(conversationId);
@@ -147,7 +163,7 @@ export class MeterTracker {
     );
     if (lastTextIdx >= 0) {
       const prev = output[lastTextIdx] as { type: 'text'; text?: string };
-      const existing = (prev.text ?? '').replace(METER_SUFFIX_RE, '');
+      const existing = unmetered(prev.text ?? '').trimEnd();
       output[lastTextIdx] = {
         ...prev,
         text: existing ? `${existing}\n\n${line}` : line,

@@ -124,4 +124,57 @@ describe('DeepSeek cloud tools', () => {
     expect(seenBody).toContain('filename="receipt.png"');
     expect(ocrRes.output?.[0]?.type === 'text' ? ocrRes.output[0].text : '').toContain('Invoice #42');
   });
+
+  it('adds an explicit cut notice when web_search content exceeds PAGE_CHARS and spills >256KB output to temp file', async () => {
+    const longPage = 'A'.repeat(2500);
+    const hugeFetch = 'B'.repeat(270 * 1024);
+    const savedFiles = new Map<string, string>();
+    const fakeEnv = {
+      createTempDir: async () => ({ ok: true, value: '/tmp/superpi-test' }),
+      joinPath: async (parts: string[]) => ({ ok: true, value: parts.join('/') }),
+      writeFile: async (path: string, content: string) => {
+        savedFiles.set(path, content);
+        return { ok: true, value: undefined };
+      },
+    } as unknown as ExecutionEnv;
+
+    const client = createDeepSeekToolsClient({
+      apiKey: 'ds-test-key',
+      fetchImpl: (async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes('/tools/search')) {
+          return new Response(
+            JSON.stringify({
+              results: [{ title: 'Long Doc', url: 'https://example.com/long', content: longPage }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ title: 'Huge Page', content: hugeFetch }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch,
+    });
+
+    const searchTool = createWebSearchTool(client);
+    const searchRes = await searchTool.execute(
+      { query: 'long' },
+      { env: fakeEnv } as never,
+      { abortSignal: new AbortController().signal } as never,
+    );
+    const searchText = searchRes.output?.[0]?.type === 'text' ? searchRes.output[0].text : '';
+    expect(searchText).toContain('[cut: 2000 of 2500 characters shown; web_fetch this URL for the rest]');
+
+    const fetchTool = createWebFetchTool(client);
+    const fetchRes = await fetchTool.execute(
+      { url: 'https://example.com/huge' },
+      { env: fakeEnv } as never,
+      { abortSignal: new AbortController().signal } as never,
+    );
+    const fetchText = fetchRes.output?.[0]?.type === 'text' ? fetchRes.output[0].text : '';
+    expect(fetchText).toContain('[Cut here.');
+    expect(fetchText).toContain('/tmp/superpi-test/page.md');
+    expect(savedFiles.get('/tmp/superpi-test/page.md')).toContain(hugeFetch);
+  });
 });

@@ -10,7 +10,8 @@ const REPO_ROOT = join(__dirname, '..', '..');
 const LOCAL_PI_ENV_LINUX_X64 = join(REPO_ROOT, 'node_modules', '@earendil-works', 'pi-env', 'bin', 'pi-env-linux-x64', 'pi-env');
 const REMOTE_PI_ENV_PATH = '/opt/superpi-eval/pi-env';
 const REMOTE_GRADER_CACHE = '/opt/superpi-eval/grader-cache';
-const NO_PROXY_LIST = 'localhost,127.0.0.1,mirrors.aliyun.com,mirrors.tuna.tsinghua.edu.cn';
+const DOMESTIC_PYPI_INDEX = 'https://mirrors.aliyun.com/pypi/simple/';
+const NO_PROXY_LIST = 'localhost,127.0.0.1,mirrors.aliyun.com,pypi.tuna.tsinghua.edu.cn,mirrors.tuna.tsinghua.edu.cn';
 
 export type RemoteDockerConfig = {
   /** SSH target for Windows eval host, e.g. `eval-user@superpi-eval` */
@@ -205,17 +206,29 @@ export async function startBenchmarkContainer(
     allowInternet: boolean;
   },
 ): Promise<RunningContainer> {
-  const proxyEnv =
-    opts.allowInternet && cfg.proxyUrl
-      ? [
-          `-e HTTP_PROXY=${cfg.proxyUrl}`,
-          `-e HTTPS_PROXY=${cfg.proxyUrl}`,
-          `-e http_proxy=${cfg.proxyUrl}`,
-          `-e https_proxy=${cfg.proxyUrl}`,
-          `-e NO_PROXY=${NO_PROXY_LIST}`,
-          `-e no_proxy=${NO_PROXY_LIST}`,
-        ].join(' ')
-      : '';
+  const netEnvFlags: string[] = [];
+  if (opts.allowInternet) {
+    if (cfg.proxyUrl) {
+      netEnvFlags.push(
+        `-e HTTP_PROXY=${cfg.proxyUrl}`,
+        `-e HTTPS_PROXY=${cfg.proxyUrl}`,
+        `-e http_proxy=${cfg.proxyUrl}`,
+        `-e https_proxy=${cfg.proxyUrl}`,
+        `-e NO_PROXY=${NO_PROXY_LIST}`,
+        `-e no_proxy=${NO_PROXY_LIST}`,
+      );
+    }
+    netEnvFlags.push(
+      `-e PIP_INDEX_URL=${DOMESTIC_PYPI_INDEX}`,
+      `-e PIP_TRUSTED_HOST=mirrors.aliyun.com`,
+      `-e PIP_DEFAULT_TIMEOUT=120`,
+      `-e UV_INDEX_URL=${DOMESTIC_PYPI_INDEX}`,
+      `-e UV_HTTP_TIMEOUT=300`,
+      `-e GIT_HTTP_VERSION=HTTP/1.1`,
+      `-e GIT_HTTP_LOW_SPEED_LIMIT=0`,
+    );
+  }
+  const proxyEnv = netEnvFlags.join(' ');
 
   const startScript = `
 set -euo pipefail
@@ -236,16 +249,24 @@ docker run -d \\
   "${opts.image}" \\
   -c "mkdir -p '$WORKDIR' /logs/verifier && trap : TERM INT; while true; do sleep 3600; done" >/dev/null
 
-# Rewrite standard Debian/Ubuntu apt mirrors to domestic Aliyun mirror (direct via NO_PROXY at 10-50 MB/s)
-docker exec "${opts.containerName}" sh -c '
-  for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
-    [ -f "$f" ] || continue
-    sed -i -E "s|https?://(deb|security)\\.debian\\.org|http://mirrors.aliyun.com|g; s|https?://(archive|security)\\.ubuntu\\.com|http://mirrors.aliyun.com|g" "$f" 2>/dev/null || true
-  done
-  if [ -d /etc/apt/apt.conf.d ]; then
-    printf "Acquire::http::Proxy::mirrors.aliyun.com \\"DIRECT\\";\\nAcquire::https::Proxy::mirrors.aliyun.com \\"DIRECT\\";\\n" > /etc/apt/apt.conf.d/99-superpi-direct
-  fi
-' >/dev/null 2>&1 || true
+# Rewrite Debian/Ubuntu apt mirrors to domestic Aliyun mirror (direct via NO_PROXY at 10-50 MB/s).
+# Uses stdin heredoc + root user to avoid quote/backslash escaping bugs and non-root permission failures.
+docker exec -i -u root "${opts.containerName}" sh -s <<'APTEOF' >/dev/null 2>&1 || true
+for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+  [ -f "$f" ] || continue
+  sed -i -E \
+    -e 's|https?://(deb|security)\.debian\.org|http://mirrors.aliyun.com|g' \
+    -e 's|https?://([a-z0-9.-]+\.)?(archive|security)\.ubuntu\.com|http://mirrors.aliyun.com|g' \
+    -e 's|https?://ports\.ubuntu\.com|http://mirrors.aliyun.com|g' \
+    "$f" 2>/dev/null || true
+done
+if [ -d /etc/apt/apt.conf.d ]; then
+  cat > /etc/apt/apt.conf.d/99-superpi-direct <<'CONF'
+Acquire::http::Proxy::mirrors.aliyun.com "DIRECT";
+Acquire::https::Proxy::mirrors.aliyun.com "DIRECT";
+CONF
+fi
+APTEOF
 
 echo "WORKDIR=$WORKDIR"
 `;
@@ -349,20 +370,21 @@ export async function gradeBenchmarkContainer(
 set -u
 # Stage pre-warmed uv + Python 3.13 + pytest wheel cache directly from WSL2 disk (~0.3s)
 if [ -x "${REMOTE_GRADER_CACHE}/bin/uv" ]; then
-  docker exec "${opts.containerName}" mkdir -p /root/.local/bin /root/.local/share/uv/python /root/.cache/uv >/dev/null 2>&1 || true
+  docker exec -u root "${opts.containerName}" mkdir -p /root/.local/bin /root/.local/share/uv/python /root/.cache/uv >/dev/null 2>&1 || true
   docker cp "${REMOTE_GRADER_CACHE}/bin/." "${opts.containerName}:/root/.local/bin/" >/dev/null 2>&1 || true
   docker cp "${REMOTE_GRADER_CACHE}/python/." "${opts.containerName}:/root/.local/share/uv/python/" >/dev/null 2>&1 || true
   docker cp "${REMOTE_GRADER_CACHE}/uv-cache/." "${opts.containerName}:/root/.cache/uv/" >/dev/null 2>&1 || true
   # Skip only the redundant astral.sh uv downloader line when pre-warmed uv 0.9.5 is already staged;
   # every test assertion and test_outputs.py stays 100% untouched.
-  docker exec "${opts.containerName}" sh -c '
-    if [ -x /root/.local/bin/uv ] && [ -f /tests/test.sh ]; then
-      sed -i -E "s#^[[:space:]]*curl[[:space:]].*astral\\.sh/uv/.*sh[[:space:]]*\$#echo \"[superpi-eval] using pre-warmed uv 0.9.5\"#" /tests/test.sh
-    fi
-  ' >/dev/null 2>&1 || true
+  # Uses stdin heredoc + single-quoted sed so $# is never shell-expanded.
+  docker exec -i -u root "${opts.containerName}" sh -s <<'SEDEOF' >/dev/null 2>&1 || true
+if [ -x /root/.local/bin/uv ] && [ -f /tests/test.sh ]; then
+  sed -i -E 's#^[[:space:]]*curl[[:space:]].*astral\.sh/uv/.*sh[[:space:]]*$#echo "[superpi-eval] using pre-warmed uv 0.9.5"#' /tests/test.sh
+fi
+SEDEOF
 fi
 
-docker exec -w "${opts.workDir}" "${opts.containerName}" bash -lc '${proxyExports} export PATH="/root/.local/bin:$PATH" UV_CACHE_DIR="/root/.cache/uv" UV_PYTHON_INSTALL_DIR="/root/.local/share/uv/python" UV_NO_PROGRESS=1; bash /tests/test.sh' 2>&1
+docker exec -w "${opts.workDir}" "${opts.containerName}" bash -lc '${proxyExports} export PATH="/root/.local/bin:$PATH" UV_CACHE_DIR="/root/.cache/uv" UV_PYTHON_INSTALL_DIR="/root/.local/share/uv/python" UV_INDEX_URL="${DOMESTIC_PYPI_INDEX}" UV_HTTP_TIMEOUT=300 UV_NO_PROGRESS=1 PIP_INDEX_URL="${DOMESTIC_PYPI_INDEX}" PIP_TRUSTED_HOST="mirrors.aliyun.com" PIP_DEFAULT_TIMEOUT=120 GIT_HTTP_VERSION=HTTP/1.1 GIT_HTTP_LOW_SPEED_LIMIT=0 GIT_HTTP_POSTBUFFER=524288000; bash /tests/test.sh' 2>&1
 RC=$?
 REWARD="$(docker exec "${opts.containerName}" sh -c 'cat /logs/verifier/reward.txt 2>/dev/null || true' | tr -d '[:space:]')"
 echo ""

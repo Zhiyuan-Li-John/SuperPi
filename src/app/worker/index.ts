@@ -639,6 +639,10 @@ export class WorkerManager {
           sections,
           hooks: [
             hook(GenerationTask, {
+              beforeRequest: (_request, api) => {
+                meters.recordStart(api.conversationId);
+                return undefined;
+              },
               afterResponse: (message, api) => {
                 meters.recordGeneration(api.conversationId, message);
               },
