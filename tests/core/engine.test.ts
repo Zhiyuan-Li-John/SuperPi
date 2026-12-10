@@ -240,7 +240,12 @@ describe('3-provider LLM_* registry, bounded bash, and pure orchestrator notices
     expect(cfg.minds.worker).toEqual({ provider: 'openai', modelId: 'gpt-6.2-astra', thinking: 'high' });
     expect(cfg.minds.subagent).toEqual({ provider: 'deepseek', modelId: 'deepseek-flash', thinking: 'high' });
     expect(cfg.minds.memory).toEqual({ provider: 'local', modelId: 'qwen4-35b-a3b', thinking: 'off' });
-    expect(cfg.limits).toEqual({ bashTimeoutSeconds: 90, maxTurns: 150 });
+    expect(cfg.limits).toEqual({
+      bashTimeoutSeconds: 90,
+      maxTurns: 150,
+      subagentMaxTurns: 50,
+      subagentTimeoutSeconds: 300,
+    });
 
     const localModel = cfg.models.getModel('local', 'qwen4-35b-a3b');
     expect(localModel?.contextWindow).toBe(1_000_000);

@@ -36,30 +36,19 @@ import { createOcrTool } from '../tools/deepseek-ocr.ts';
 import { createWebFetchTool } from '../tools/deepseek-fetch.ts';
 import { createWebSearchTool } from '../tools/deepseek-search.ts';
 import { waitUntilHarnessRests } from './activity.ts';
+import { MeterTracker, stripMeterSuffix } from './meter.ts';
 import { createSubagentExtension } from './subagents.ts';
 
 type OpenWorker = {
   harness: Harness;
   root: Conversation;
+  meters: MeterTracker;
 };
 
 type TurnContext = {
   replyToMessageId: string | null;
   direct: boolean;
 };
-
-type RunMeter = {
-  startedAt: number;
-  turn: number;
-  lastInputTokens: number;
-  runCostUsd: number;
-};
-
-function formatCompactTokens(tokens: number): string {
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
-  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}k`;
-  return String(tokens);
-}
 
 export type LaunchOptions = {
   followUp?: string;
@@ -147,7 +136,6 @@ export class WorkerManager {
   readonly #running = new Set<string>();
   readonly #ticketQueues = new Map<string, Promise<void>>();
   readonly #turnContext = new Map<string, TurnContext>();
-  readonly #meters = new Map<string, RunMeter>();
   readonly #ensuredDirs = new Set<string>();
   #images: ImageProcessor | undefined;
   #closed = false;
@@ -294,14 +282,14 @@ export class WorkerManager {
 
     this.#engine.updateTicket(ticketId, { status: 'working', humanQuestion: null, error: null });
     this.#running.add(ticketId);
-    this.#meters.set(ticketId, { startedAt: Date.now(), turn: 0, lastInputTokens: 0, runCostUsd: 0 });
     this.#engine.emit({ type: 'activity', activity: { session: ticketId, working: true } });
 
     let openHarness: Harness | undefined;
     let usageBefore: { costUsd: number; inputTokens: number; outputTokens: number } | undefined;
     try {
-      const { harness, root } = await this.#openHarness(ticket, workDir);
+      const { harness, root, meters } = await this.#openHarness(ticket, workDir);
       openHarness = harness;
+      meters.resetRootRun(root.id);
       usageBefore = sumUsageState(await harness.usage(CONTEXT));
 
       const references = ticket.parentIds
@@ -403,7 +391,6 @@ export class WorkerManager {
         }
       }
       this.#turnContext.delete(ticketId);
-      this.#meters.delete(ticketId);
       this.#running.delete(ticketId);
       this.#engine.emit({ type: 'activity', activity: { session: ticketId, working: false } });
       await this.#closeHarness(ticketId);
@@ -545,7 +532,7 @@ export class WorkerManager {
         if (toolName === 'report_done' || toolName === 'ask_human' || toolName === 'report_failed' || toolName === 'ack_user') {
           continue;
         }
-        const text = extractAssistantText(firstModel?.content ?? entry.content);
+        const text = stripMeterSuffix(extractAssistantText(firstModel?.content ?? entry.content));
         const isError = firstModel?.isError ?? entry.isError;
         const callId = firstModel?.toolCallId ?? entry.toolCallId;
         out.push({
@@ -595,9 +582,19 @@ export class WorkerManager {
         machineName: this.#host.machineName,
         homeFolder: workDir,
         tools: sharedTools,
-        turns: this.#config.limits.maxTurns,
+        turns: this.#config.limits.subagentMaxTurns,
+        timeoutSec: this.#config.limits.subagentTimeoutSeconds,
       });
       registry.install(subagentExt.extension);
+
+      const meters = new MeterTracker({
+        models: this.#models,
+        workerMind: this.#workerMind,
+        subagentMind: this.#subagentMind,
+        workerMaxTurns: this.#config.limits.maxTurns,
+        subagentMaxTurns: this.#config.limits.subagentMaxTurns,
+        subagentTimeoutSec: this.#config.limits.subagentTimeoutSeconds,
+      });
 
       if (this.#cloudTools.length || this.#browserBridge) {
         registry.install(
@@ -642,44 +639,8 @@ export class WorkerManager {
           sections,
           hooks: [
             hook(GenerationTask, {
-              beforeRequest: (request, api) => {
-                if (api.conversationId !== ownConversationId) return undefined;
-                const meter = this.#meters.get(ticket.id);
-                if (!meter || !request.messages.length) return undefined;
-                meter.turn += 1;
-                const lastIdx = request.messages.length - 1;
-                const last = request.messages[lastIdx];
-                if (!last || (last.role !== 'user' && last.role !== 'toolResult')) return undefined;
-                const elapsedSec = Math.max(0, Math.round((Date.now() - meter.startedAt) / 1000));
-                const estCtx =
-                  meter.lastInputTokens > 0
-                    ? meter.lastInputTokens
-                    : Math.round(JSON.stringify(request.messages).length / 4);
-                const ctxWindow = this.#models.getModel(this.#workerMind.provider, this.#workerMind.modelId)?.contextWindow;
-                const ctxLabel = `${meter.lastInputTokens > 0 ? '' : '~'}${formatCompactTokens(estCtx)}${
-                  ctxWindow ? `/${formatCompactTokens(ctxWindow)}` : ''
-                }`;
-                const meterLine = `[meter: turn ${meter.turn}/${this.#config.limits.maxTurns} | ctx ${ctxLabel} | elapsed ${elapsedSec}s | cost $${meter.runCostUsd.toFixed(4)}]`;
-                const existing =
-                  typeof last.content === 'string'
-                    ? [{ type: 'text' as const, text: last.content }]
-                    : last.content;
-                return {
-                  messages: request.messages.map((msg, idx) =>
-                    idx === lastIdx
-                      ? ({ ...msg, content: [...existing, { type: 'text' as const, text: `\n\n${meterLine}` }] } as typeof msg)
-                      : msg,
-                  ),
-                };
-              },
               afterResponse: (message, api) => {
-                if (api.conversationId !== ownConversationId || !message.usage) return;
-                const meter = this.#meters.get(ticket.id);
-                if (!meter) return;
-                const input =
-                  (message.usage.input ?? 0) + (message.usage.cacheRead ?? 0) + (message.usage.cacheWrite ?? 0);
-                if (input > 0) meter.lastInputTokens = input;
-                meter.runCostUsd += message.usage.cost?.total ?? 0;
+                meters.recordGeneration(api.conversationId, message);
               },
             }),
             hook(ToolTask, {
@@ -708,6 +669,7 @@ export class WorkerManager {
                 });
                 return undefined;
               },
+              afterTool: (_call, result, api) => meters.appendToToolResult(api.conversationId, result),
             }),
           ],
         }),
@@ -737,10 +699,11 @@ export class WorkerManager {
       };
       const root = await harness.root(CONTEXT, { agent });
       ownConversationId = root.id;
+      meters.setRootConversation(root.id);
       // Worker instructions live in section('worker') for KV cache prefix ordering; clear any legacy instructions.
       await root.configure({ ...agent, instructions: null }, CONTEXT);
       harness.resume();
-      return { harness, root };
+      return { harness, root, meters };
     })();
 
     this.#open.set(ticket.id, promise);

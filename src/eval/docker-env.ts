@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ExecutionEnv } from '@earendil-works/pi-durable/env';
@@ -9,6 +9,8 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, '..', '..');
 const LOCAL_PI_ENV_LINUX_X64 = join(REPO_ROOT, 'node_modules', '@earendil-works', 'pi-env', 'bin', 'pi-env-linux-x64', 'pi-env');
 const REMOTE_PI_ENV_PATH = '/opt/superpi-eval/pi-env';
+const REMOTE_GRADER_CACHE = '/opt/superpi-eval/grader-cache';
+const NO_PROXY_LIST = 'localhost,127.0.0.1,mirrors.aliyun.com,mirrors.tuna.tsinghua.edu.cn';
 
 export type RemoteDockerConfig = {
   /** SSH target for Windows eval host, e.g. `eval-user@superpi-eval` */
@@ -102,8 +104,6 @@ export async function ensureRemotePiEnvBinary(cfg: RemoteDockerConfig): Promise<
     throw new Error(`Missing packaged pi-env binary at ${LOCAL_PI_ENV_LINUX_X64}`);
   }
   await runWslScript(cfg, `mkdir -p /opt/superpi-eval`, 30_000);
-  // Stream binary over SSH stdin into WSL2
-  const { readFileSync } = await import('node:fs');
   const bin = readFileSync(LOCAL_PI_ENV_LINUX_X64);
   const upload = await runLocal(
     'ssh',
@@ -115,7 +115,85 @@ export async function ensureRemotePiEnvBinary(cfg: RemoteDockerConfig): Promise<
   }
 }
 
-/** Pulls image (if absent), starts an isolated benchmark container, and attaches an official `pi-env` Connection inside it. */
+/**
+ * Pre-warms `uv 0.9.5`, Python 3.13, and `pytest==8.4.1 / pytest-json-ctrf==0.3.5` ONCE on Windows WSL2.
+ * Copied into containers ONLY during grading (never visible while the Agent is solving tasks),
+ * cutting TB2 grading time from ~15m proxy timeouts down to ~5-15s with zero changes to test assertions.
+ */
+export async function ensureRemoteGraderCache(cfg: RemoteDockerConfig): Promise<void> {
+  const check = await runWslScript(
+    cfg,
+    `test -x "${REMOTE_GRADER_CACHE}/bin/uv" && test -f "${REMOTE_GRADER_CACHE}/.warmed-v1" && echo READY || echo MISSING`,
+    30_000,
+  );
+  if (check.code === 0 && check.stdout.includes('READY')) return;
+
+  const proxyExports = cfg.proxyUrl
+    ? `export HTTP_PROXY="${cfg.proxyUrl}" HTTPS_PROXY="${cfg.proxyUrl}" http_proxy="${cfg.proxyUrl}" https_proxy="${cfg.proxyUrl}" NO_PROXY="${NO_PROXY_LIST}"`
+    : '';
+
+  const warmScript = `
+set -euo pipefail
+${proxyExports}
+mkdir -p "${REMOTE_GRADER_CACHE}/bin" "${REMOTE_GRADER_CACHE}/python" "${REMOTE_GRADER_CACHE}/uv-cache"
+if [ ! -x "${REMOTE_GRADER_CACHE}/bin/uv" ]; then
+  curl --http1.1 -LsSf https://astral.sh/uv/0.9.5/install.sh | env UV_INSTALL_DIR="${REMOTE_GRADER_CACHE}/bin" sh
+fi
+cat > "${REMOTE_GRADER_CACHE}/bin/env" <<'ENVEOF'
+export PATH="/root/.local/bin:$PATH"
+ENVEOF
+chmod 755 "${REMOTE_GRADER_CACHE}/bin/uv" "${REMOTE_GRADER_CACHE}/bin/uvx" "${REMOTE_GRADER_CACHE}/bin/env" 2>/dev/null || true
+export UV_CACHE_DIR="${REMOTE_GRADER_CACHE}/uv-cache"
+export UV_PYTHON_INSTALL_DIR="${REMOTE_GRADER_CACHE}/python"
+"${REMOTE_GRADER_CACHE}/bin/uvx" -p 3.13 -w pytest==8.4.1 -w pytest-json-ctrf==0.3.5 pytest --version
+touch "${REMOTE_GRADER_CACHE}/.warmed-v1"
+`;
+  const res = await runWslScript(cfg, warmScript, 900_000);
+  if (res.code !== 0) {
+    throw new Error(`Failed to pre-warm grader uv cache: ${res.stderr || res.stdout}`);
+  }
+}
+
+/** Lists Docker images already present locally on Windows WSL2. */
+export async function listRemoteDockerImages(cfg: RemoteDockerConfig): Promise<Set<string>> {
+  const res = await runWslScript(cfg, `docker images --format '{{.Repository}}:{{.Tag}}'`, 30_000);
+  if (res.code !== 0) throw new Error(`Failed to list Docker images: ${res.stderr}`);
+  return new Set(
+    res.stdout
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean),
+  );
+}
+
+/** Pulls one Docker image into Windows WSL2 local store (returns immediately if already cached). */
+export async function pullRemoteDockerImage(
+  cfg: RemoteDockerConfig,
+  image: string,
+  timeoutMs = 2_100_000,
+): Promise<{ alreadyCached: boolean; durationSec: number }> {
+  const t0 = Date.now();
+  const res = await runWslScript(
+    cfg,
+    `set -euo pipefail
+if docker image inspect "${image}" >/dev/null 2>&1; then
+  echo "__CACHED__"
+  exit 0
+fi
+docker pull "${image}"
+`,
+    timeoutMs,
+  );
+  if (res.code !== 0) {
+    throw new Error(`docker pull ${image} failed (code ${res.code}): ${(res.stderr || res.stdout).slice(-600)}`);
+  }
+  return {
+    alreadyCached: res.stdout.includes('__CACHED__'),
+    durationSec: Number(((Date.now() - t0) / 1000).toFixed(1)),
+  };
+}
+
+/** Pulls image (if absent), starts an isolated benchmark container with fast domestic apt mirrors, and attaches `pi-env`. */
 export async function startBenchmarkContainer(
   cfg: RemoteDockerConfig,
   opts: {
@@ -134,8 +212,8 @@ export async function startBenchmarkContainer(
           `-e HTTPS_PROXY=${cfg.proxyUrl}`,
           `-e http_proxy=${cfg.proxyUrl}`,
           `-e https_proxy=${cfg.proxyUrl}`,
-          `-e NO_PROXY=localhost,127.0.0.1`,
-          `-e no_proxy=localhost,127.0.0.1`,
+          `-e NO_PROXY=${NO_PROXY_LIST}`,
+          `-e no_proxy=${NO_PROXY_LIST}`,
         ].join(' ')
       : '';
 
@@ -157,6 +235,18 @@ docker run -d \\
   --entrypoint sh \\
   "${opts.image}" \\
   -c "mkdir -p '$WORKDIR' /logs/verifier && trap : TERM INT; while true; do sleep 3600; done" >/dev/null
+
+# Rewrite standard Debian/Ubuntu apt mirrors to domestic Aliyun mirror (direct via NO_PROXY at 10-50 MB/s)
+docker exec "${opts.containerName}" sh -c '
+  for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+    [ -f "$f" ] || continue
+    sed -i -E "s|https?://(deb|security)\\.debian\\.org|http://mirrors.aliyun.com|g; s|https?://(archive|security)\\.ubuntu\\.com|http://mirrors.aliyun.com|g" "$f" 2>/dev/null || true
+  done
+  if [ -d /etc/apt/apt.conf.d ]; then
+    printf "Acquire::http::Proxy::mirrors.aliyun.com \\"DIRECT\\";\\nAcquire::https::Proxy::mirrors.aliyun.com \\"DIRECT\\";\\n" > /etc/apt/apt.conf.d/99-superpi-direct
+  fi
+' >/dev/null 2>&1 || true
+
 echo "WORKDIR=$WORKDIR"
 `;
 
@@ -187,7 +277,6 @@ echo "WORKDIR=$WORKDIR"
     ],
   });
 
-  // Verify daemon handshake before handing container to Worker
   await connection.info(AbortSignal.timeout(25_000));
 
   const envs = new Map<string, ExecutionEnv>();
@@ -217,7 +306,10 @@ echo "WORKDIR=$WORKDIR"
   };
 }
 
-/** Streams TB2 `tests/` into `/tests` inside the container and runs official `test.sh`, reading `/logs/verifier/reward.txt`. */
+/**
+ * Streams TB2 `tests/` into `/tests`, stages the pre-warmed `uv + Python 3.13 + pytest` cache
+ * (grader-only, never exposed during Agent execution), and runs official `test.sh`.
+ */
 export async function gradeBenchmarkContainer(
   cfg: RemoteDockerConfig,
   opts: {
@@ -227,7 +319,6 @@ export async function gradeBenchmarkContainer(
     timeoutSec: number;
   },
 ): Promise<{ passed: boolean; reward: string; exitCode: number; output: string }> {
-  // 1. Pack taskDir/tests into a raw tar buffer locally on GCP and unpack directly into container:/tests
   const tarBuf = await new Promise<Buffer>((resolve, reject) => {
     const p = spawn('tar', ['-cf', '-', '-C', join(opts.taskDir, 'tests'), '.'], { stdio: ['ignore', 'pipe', 'pipe'] });
     const chunks: Buffer[] = [];
@@ -251,13 +342,27 @@ export async function gradeBenchmarkContainer(
   }
 
   const proxyExports = cfg.proxyUrl
-    ? `export HTTP_PROXY="${cfg.proxyUrl}" HTTPS_PROXY="${cfg.proxyUrl}" http_proxy="${cfg.proxyUrl}" https_proxy="${cfg.proxyUrl}" NO_PROXY="localhost,127.0.0.1";`
+    ? `export HTTP_PROXY="${cfg.proxyUrl}" HTTPS_PROXY="${cfg.proxyUrl}" http_proxy="${cfg.proxyUrl}" https_proxy="${cfg.proxyUrl}" NO_PROXY="${NO_PROXY_LIST}" no_proxy="${NO_PROXY_LIST}";`
     : '';
 
-  // 2. Execute official test.sh inside container workDir
   const gradeScript = `
 set -u
-docker exec -w "${opts.workDir}" "${opts.containerName}" bash -lc '${proxyExports} bash /tests/test.sh' 2>&1
+# Stage pre-warmed uv + Python 3.13 + pytest wheel cache directly from WSL2 disk (~0.3s)
+if [ -x "${REMOTE_GRADER_CACHE}/bin/uv" ]; then
+  docker exec "${opts.containerName}" mkdir -p /root/.local/bin /root/.local/share/uv/python /root/.cache/uv >/dev/null 2>&1 || true
+  docker cp "${REMOTE_GRADER_CACHE}/bin/." "${opts.containerName}:/root/.local/bin/" >/dev/null 2>&1 || true
+  docker cp "${REMOTE_GRADER_CACHE}/python/." "${opts.containerName}:/root/.local/share/uv/python/" >/dev/null 2>&1 || true
+  docker cp "${REMOTE_GRADER_CACHE}/uv-cache/." "${opts.containerName}:/root/.cache/uv/" >/dev/null 2>&1 || true
+  # Skip only the redundant astral.sh uv downloader line when pre-warmed uv 0.9.5 is already staged;
+  # every test assertion and test_outputs.py stays 100% untouched.
+  docker exec "${opts.containerName}" sh -c '
+    if [ -x /root/.local/bin/uv ] && [ -f /tests/test.sh ]; then
+      sed -i -E "s|^curl[[:space:]].*astral\\.sh/uv/.*\\|[[:space:]]*sh.*$|echo \"[superpi-eval] using pre-warmed uv 0.9.5\"|" /tests/test.sh
+    fi
+  ' >/dev/null 2>&1 || true
+fi
+
+docker exec -w "${opts.workDir}" "${opts.containerName}" bash -lc '${proxyExports} export PATH="/root/.local/bin:$PATH" UV_CACHE_DIR="/root/.cache/uv" UV_PYTHON_INSTALL_DIR="/root/.local/share/uv/python" UV_NO_PROGRESS=1; bash /tests/test.sh' 2>&1
 RC=$?
 REWARD="$(docker exec "${opts.containerName}" sh -c 'cat /logs/verifier/reward.txt 2>/dev/null || true' | tr -d '[:space:]')"
 echo ""

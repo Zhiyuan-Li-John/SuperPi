@@ -30,8 +30,14 @@ import { createWebFetchTool } from '../app/tools/deepseek-fetch.ts';
 import { createOcrTool } from '../app/tools/deepseek-ocr.ts';
 import { createWebSearchTool } from '../app/tools/deepseek-search.ts';
 import { waitUntilHarnessRests } from '../app/worker/activity.ts';
-import { createSubagentExtension } from '../app/worker/subagents.ts';
+import { MeterTracker } from '../app/worker/meter.ts';
 import {
+  createSubagentExtension,
+  DEFAULT_SUBAGENT_MAX_TURNS,
+  DEFAULT_SUBAGENT_TIMEOUT_SECONDS,
+} from '../app/worker/subagents.ts';
+import {
+  ensureRemoteGraderCache,
   ensureRemotePiEnvBinary,
   gradeBenchmarkContainer,
   type RemoteDockerConfig,
@@ -51,6 +57,8 @@ type CliArgs = {
   wslDistro: string;
   proxyUrl?: string;
   maxTurns: number;
+  subagentMaxTurns: number;
+  subagentTimeoutSec: number;
   bashTimeoutSeconds: number;
   maxTaskTimeoutSec: number;
 };
@@ -107,15 +115,11 @@ function parseCli(argv: string[]): CliArgs {
     wslDistro: get('--wsl-distro') || process.env.EVAL_WSL_DISTRO || 'Ubuntu-24.04',
     proxyUrl: get('--proxy') ?? process.env.EVAL_PROXY_URL ?? undefined,
     maxTurns: Math.max(10, Number(get('--max-turns') || '200')),
+    subagentMaxTurns: Math.max(5, Number(get('--subagent-max-turns') || String(DEFAULT_SUBAGENT_MAX_TURNS))),
+    subagentTimeoutSec: Math.max(30, Number(get('--subagent-timeout') || String(DEFAULT_SUBAGENT_TIMEOUT_SECONDS))),
     bashTimeoutSeconds: Math.max(15, Number(get('--bash-timeout') || '120')),
     maxTaskTimeoutSec: Math.max(120, Number(get('--max-task-timeout') || '1200')),
   };
-}
-
-function formatCompactTokens(tokens: number): string {
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
-  if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}k`;
-  return String(tokens);
 }
 
 function extractText(content: unknown): string {
@@ -189,6 +193,21 @@ function writeSummary(outDir: string, meta: Record<string, unknown>, results: Ta
   const totalCost = results.reduce((s, r) => s + r.costUsd, 0);
   const totalIn = results.reduce((s, r) => s + r.inputTokens, 0);
   const totalCache = results.reduce((s, r) => s + r.cacheReadTokens, 0);
+  let workerIn = 0;
+  let workerCache = 0;
+  let subIn = 0;
+  let subCache = 0;
+  for (const r of results) {
+    for (const [mkey, mu] of Object.entries(r.modelsUsage)) {
+      if (mkey.includes('astra') || mkey.startsWith('openai/')) {
+        workerIn += mu.input;
+        workerCache += mu.cacheRead;
+      } else {
+        subIn += mu.input;
+        subCache += mu.cacheRead;
+      }
+    }
+  }
   const avgTurns = results.length ? results.reduce((s, r) => s + r.turns, 0) / results.length : 0;
   const avgSec = results.length ? results.reduce((s, r) => s + r.durationSec, 0) / results.length : 0;
   const subagentUsed = results.filter((r) => r.subagentCalls > 0).length;
@@ -223,6 +242,8 @@ function writeSummary(outDir: string, meta: Record<string, unknown>, results: Ta
       avgTurns: Number(avgTurns.toFixed(1)),
       avgDurationSec: Number(avgSec.toFixed(1)),
       cacheHitRatio: totalIn ? Number(((totalCache / totalIn) * 100).toFixed(1)) : 0,
+      workerCacheHitRatio: workerIn ? Number(((workerCache / workerIn) * 100).toFixed(1)) : 0,
+      subagentCacheHitRatio: subIn ? Number(((subCache / subIn) * 100).toFixed(1)) : 0,
       tasksUsingSubagent: subagentUsed,
       tasksWithCompaction: compacted,
       tasksWithTruncation: truncated,
@@ -244,7 +265,7 @@ function writeSummary(outDir: string, meta: Record<string, unknown>, results: Ta
     `- Commit: \`${meta.commit}\` | Models: \`${meta.modelsLabel}\``,
     `- Pass Rate: **${passed}/${results.length} (${summary.counts.passRate}%)** (excl. ${infraErrors} infra errors: ${passed}/${graded} = ${summary.counts.passRateExclInfra}%)`,
     `- Total Cost: **$${summary.efficiency.totalCostUsd.toFixed(4)}** (avg $${summary.efficiency.avgCostUsd.toFixed(4)}/task) | Avg Turns: ${summary.efficiency.avgTurns} | Avg Time: ${summary.efficiency.avgDurationSec}s`,
-    `- Prompt Cache Hit Ratio: ${summary.efficiency.cacheHitRatio}% | Subagent Used: ${subagentUsed}/${results.length} | Compaction Triggered: ${compacted} | Output Truncated: ${truncated}`,
+    `- Prompt Cache Hit Ratio: total ${summary.efficiency.cacheHitRatio}% (**Worker: ${summary.efficiency.workerCacheHitRatio}%**, Subagent: ${summary.efficiency.subagentCacheHitRatio}%) | Subagent Used: ${subagentUsed}/${results.length} | Compaction Triggered: ${compacted} | Output Truncated: ${truncated}`,
     '',
     '## By Difficulty',
     '| Difficulty | Passed | Total | Pass Rate | Cost (USD) |',
@@ -292,6 +313,8 @@ async function runSingleTask(options: {
   deepseekApiKey: string;
   images: ImageProcessor;
   maxTurns: number;
+  subagentMaxTurns: number;
+  subagentTimeoutSec: number;
   bashTimeoutSeconds: number;
   maxTaskTimeoutSec: number;
   runTag: string;
@@ -359,9 +382,19 @@ async function runSingleTask(options: {
       machineName: `eval-docker:${task.id}`,
       homeFolder: container.workDir,
       tools: sharedTools,
-      turns: options.maxTurns,
+      turns: options.subagentMaxTurns,
+      timeoutSec: options.subagentTimeoutSec,
     });
     registry.install(subagentExt.extension);
+
+    const meters = new MeterTracker({
+      models,
+      workerMind,
+      subagentMind,
+      workerMaxTurns: options.maxTurns,
+      subagentMaxTurns: options.subagentMaxTurns,
+      subagentTimeoutSec: options.subagentTimeoutSec,
+    });
 
     const askHumanStub = defineTool({
       name: 'ask_human',
@@ -384,7 +417,6 @@ async function runSingleTask(options: {
     const ownOnly = (render: () => string | undefined) => (input: { conversationId: number }) =>
       input.conversationId === ownConversationId ? render() : undefined;
 
-    const meter = { startedAt: Date.now(), turn: 0, lastInputTokens: 0, runCostUsd: 0 };
     const toolStarts = new Map<string, number>();
 
     registry.install(
@@ -403,47 +435,15 @@ async function runSingleTask(options: {
         ],
         hooks: [
           hook(GenerationTask, {
-            beforeRequest: (request, api) => {
-              if (api.conversationId !== ownConversationId) return undefined;
-              meter.turn += 1;
-              turns = meter.turn;
-              const lastIdx = request.messages.length - 1;
-              const last = request.messages[lastIdx];
-              if (!last || (last.role !== 'user' && last.role !== 'toolResult')) return undefined;
-              const elapsedSec = Math.max(0, Math.round((Date.now() - meter.startedAt) / 1000));
-              const estCtx =
-                meter.lastInputTokens > 0
-                  ? meter.lastInputTokens
-                  : Math.round(JSON.stringify(request.messages).length / 4);
-              const ctxWindow = models.getModel(workerMind.provider, workerMind.modelId)?.contextWindow;
-              const ctxLabel = `${meter.lastInputTokens > 0 ? '' : '~'}${formatCompactTokens(estCtx)}${
-                ctxWindow ? `/${formatCompactTokens(ctxWindow)}` : ''
-              }`;
-              const meterLine = `[meter: turn ${meter.turn}/${options.maxTurns} | ctx ${ctxLabel} | elapsed ${elapsedSec}s | cost $${meter.runCostUsd.toFixed(4)}]`;
-              const existing =
-                typeof last.content === 'string'
-                  ? [{ type: 'text' as const, text: last.content }]
-                  : last.content;
-              return {
-                messages: request.messages.map((msg, idx) =>
-                  idx === lastIdx
-                    ? ({ ...msg, content: [...existing, { type: 'text' as const, text: `\n\n${meterLine}` }] } as typeof msg)
-                    : msg,
-                ),
-              };
-            },
             afterResponse: (message, api) => {
+              const meter = meters.recordGeneration(api.conversationId, message);
+              if (api.conversationId === ownConversationId) turns = meter.turn;
               const agentTag = api.conversationId === ownConversationId ? 'worker' : `subagent-${api.conversationId}`;
               const u = message.usage;
-              if (api.conversationId === ownConversationId && u) {
-                const inp = (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
-                if (inp > 0) meter.lastInputTokens = inp;
-                meter.runCostUsd += u.cost?.total ?? 0;
-              }
               logTrace({
                 event: 'generation',
                 agent: agentTag,
-                turn: api.conversationId === ownConversationId ? meter.turn : undefined,
+                turn: meter.turn,
                 model: `${message.provider}/${message.model}`,
                 stopReason: message.stopReason,
                 input: u ? (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0) : 0,
@@ -456,11 +456,12 @@ async function runSingleTask(options: {
           hook(CompactionTask, {
             beforeCompact: (_input, api) => {
               compactionCount += 1;
+              const m = meters.get(api.conversationId);
               logTrace({
                 event: 'compaction',
                 agent: api.conversationId === ownConversationId ? 'worker' : `subagent-${api.conversationId}`,
-                turn: meter.turn,
-                lastInputTokens: meter.lastInputTokens,
+                turn: m?.turn,
+                lastInputTokens: m?.lastInputTokens,
               });
               return undefined;
             },
@@ -479,7 +480,7 @@ async function runSingleTask(options: {
               logTrace({
                 event: 'tool_start',
                 agent: api.conversationId === ownConversationId ? 'worker' : `subagent-${api.conversationId}`,
-                turn: meter.turn,
+                turn: meters.get(api.conversationId)?.turn ?? 0,
                 tool: name,
                 args: JSON.stringify(args ?? {}).slice(0, 400),
               });
@@ -500,14 +501,14 @@ async function runSingleTask(options: {
               logTrace({
                 event: 'tool_end',
                 agent: api.conversationId === ownConversationId ? 'worker' : `subagent-${api.conversationId}`,
-                turn: meter.turn,
+                turn: meters.get(api.conversationId)?.turn ?? 0,
                 tool: name,
                 durationMs: started ? Date.now() - started : undefined,
                 outputChars: outText.length,
                 truncated,
                 isError: isErr,
               });
-              return undefined;
+              return meters.appendToToolResult(api.conversationId, result);
             },
           }),
         ],
@@ -538,6 +539,7 @@ async function runSingleTask(options: {
     };
     const root = await harness.root(CONTEXT, { agent: agentCfg });
     ownConversationId = root.id;
+    meters.resetRootRun(root.id);
     await root.configure({ ...agentCfg, instructions: null }, CONTEXT);
     harness.resume();
 
@@ -683,8 +685,9 @@ async function main(): Promise<void> {
     proxyUrl: args.proxyUrl,
   };
 
-  console.log(`[eval] Staging pi-env linux-x64 daemon on ${args.evalHost} (${args.wslDistro})...`);
+  console.log(`[eval] Staging pi-env linux-x64 daemon & pre-warmed grader cache on ${args.evalHost} (${args.wslDistro})...`);
   await ensureRemotePiEnvBinary(dockerCfg);
+  await ensureRemoteGraderCache(dockerCfg);
 
   const images = await createNodePiImages();
   const commit = gitCommitShort();
@@ -701,6 +704,8 @@ async function main(): Promise<void> {
     concurrency: args.concurrency,
     maxCostUsd: args.maxCostUsd,
     maxTurns: args.maxTurns,
+    subagentMaxTurns: args.subagentMaxTurns,
+    subagentTimeoutSec: args.subagentTimeoutSec,
     bashTimeoutSeconds: args.bashTimeoutSeconds,
     totalTasks: selectedTasks.length,
     taskIds: selectedTasks.map((t) => t.id),
@@ -780,6 +785,8 @@ async function main(): Promise<void> {
         deepseekApiKey,
         images,
         maxTurns: args.maxTurns,
+        subagentMaxTurns: args.subagentMaxTurns,
+        subagentTimeoutSec: args.subagentTimeoutSec,
         bashTimeoutSeconds: args.bashTimeoutSeconds,
         maxTaskTimeoutSec: args.maxTaskTimeoutSec,
         runTag,
