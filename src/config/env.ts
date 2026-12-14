@@ -37,6 +37,11 @@ export type AppConfig = {
     browserProfileDir: string;
     enableBrowserMcp: boolean;
   };
+  devices: {
+    wsUrl: string;
+    peerUrl: string;
+    programsDir: string;
+  };
 };
 
 function parsePositiveInt(raw: string | undefined, fallback: number, name: string): number {
@@ -113,6 +118,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
           ? resolve(expandHome(env.PI_ENV_BROWSER_DIR || defaultBrowserDir))
           : (env.PI_ENV_BROWSER_DIR || defaultBrowserDir),
       enableBrowserMcp: env.ENABLE_BROWSER_MCP !== 'false',
+    },
+    devices: {
+      wsUrl: (env.DEVICE_WS_URL ?? `ws://${host}:${port}/device/connect`).trim(),
+      peerUrl: (env.DEVICE_PEER_URL ?? `ws://${host === '0.0.0.0' ? '127.0.0.1' : host}:${port}/device/peer`).trim(),
+      programsDir: resolve(expandHome(env.DEVICE_PROGRAMS_DIR || join(dataDir, 'device-bins'))),
     },
   };
 }

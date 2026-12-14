@@ -1,6 +1,45 @@
 import type { AssistantMessage } from '@earendil-works/pi-ai';
 import type { Models } from '@earendil-works/pi-ai/models';
+import type { TaskId } from '@earendil-works/pi-durable';
 import type { Mind } from '../llm/registry.ts';
+
+/**
+ * Tracks time spent waiting for external-device human write-approval signals so approval wait
+ * time is excluded from both `Meter` elapsed time and Subagent timeout budgets.
+ */
+export class Waits {
+  readonly #since = new Map<string, { conversationId: number; at: number }>();
+  readonly #spent = new Map<number, number>();
+
+  begin(task: TaskId, conversationId: number): void {
+    const key = String(task);
+    if (!this.#since.has(key)) this.#since.set(key, { conversationId, at: Date.now() });
+  }
+
+  end(task: TaskId): void {
+    const key = String(task);
+    const waited = this.#since.get(key);
+    if (!waited) return;
+    this.#since.delete(key);
+    this.#spent.set(waited.conversationId, (this.#spent.get(waited.conversationId) ?? 0) + Date.now() - waited.at);
+  }
+
+  waiting(conversationId: number): boolean {
+    for (const w of this.#since.values()) {
+      if (w.conversationId === conversationId) return true;
+    }
+    return false;
+  }
+
+  of(conversationId: number): number {
+    const now = Date.now();
+    let total = this.#spent.get(conversationId) ?? 0;
+    for (const w of this.#since.values()) {
+      if (w.conversationId === conversationId) total += now - w.at;
+    }
+    return total;
+  }
+}
 
 export type ConversationMeter = {
   kind: 'worker' | 'subagent';
@@ -51,6 +90,7 @@ export class MeterTracker {
   readonly #workerMaxTurns: number;
   readonly #subagentMaxTurns: number;
   readonly #subagentTimeoutSec: number;
+  readonly #waits: Waits | undefined;
   #rootConversationId: number | undefined;
 
   constructor(options: {
@@ -60,6 +100,7 @@ export class MeterTracker {
     workerMaxTurns: number;
     subagentMaxTurns: number;
     subagentTimeoutSec: number;
+    waits?: Waits;
   }) {
     this.#models = options.models;
     this.#workerMind = options.workerMind;
@@ -67,6 +108,7 @@ export class MeterTracker {
     this.#workerMaxTurns = options.workerMaxTurns;
     this.#subagentMaxTurns = options.subagentMaxTurns;
     this.#subagentTimeoutSec = options.subagentTimeoutSec;
+    this.#waits = options.waits;
   }
 
   setRootConversation(conversationId: number): void {
@@ -139,7 +181,8 @@ export class MeterTracker {
   /** Formats the immutable 1-line meter suffix for `conversationId`. */
   formatLine(conversationId: number): string {
     const meter = this.ensure(conversationId);
-    const elapsedSec = Math.max(0, Math.round((Date.now() - meter.startedAt) / 1000));
+    const waitedMs = this.#waits?.of(conversationId) ?? 0;
+    const elapsedSec = Math.max(0, Math.round((Date.now() - meter.startedAt - waitedMs) / 1000));
     const ctxLabel =
       meter.lastInputTokens > 0
         ? `${formatCompactTokens(meter.lastInputTokens)}${meter.contextWindow ? `/${formatCompactTokens(meter.contextWindow)}` : ''}`

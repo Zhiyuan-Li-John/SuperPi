@@ -14,47 +14,64 @@ import {
   hook,
   ROOT_CONVERSATION_ID,
   section,
+  type TaskId,
   type ToolRegistration,
   ToolTask,
   type UsageState,
+  type UserInput,
 } from '@earendil-works/pi-durable';
+import { fitImage } from '@earendil-works/pi-durable/images/fit';
 import { createNodePiImages } from '@earendil-works/pi-durable/images/pi-images/node';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
-import { createEditTool, createReadTool, createWriteTool, type ImageProcessor } from '@earendil-works/pi-durable/tools';
+import { createEditTool, createReadTool, createWriteTool, imageLimits, type ImageProcessor } from '@earendil-works/pi-durable/tools';
 import { int, obj, opt, str } from '@earendil-works/pi-schema';
 import type { AppConfig, Mind } from '../../config/env.ts';
-import type { Ticket } from '../../core/domain.ts';
+import type { FileAttachment, Ticket } from '../../core/domain.ts';
 import type { SuperPiEngine } from '../../core/engine.ts';
 import type { MemoryManager } from '../../core/memory/recall.ts';
 import type { SafetyPolicy } from '../../core/policy.ts';
-import type { ExecutionHost } from '../../env/protocol.ts';
+import { type MachineRegistry, notesOf } from '../../env/machines.ts';
+import {
+  PERMIT_DECISION_KEY,
+  PERMIT_DENIED,
+  PERMIT_UNANSWERED,
+  PERMIT_WAIT_MS,
+  PermitDecision,
+  type Permits,
+  WRITER_TOOLS,
+} from '../../env/permits.ts';
+import { MAX_FILE_BYTES, type Upload, type Uploads } from '../../env/uploads.ts';
 import { createDeepSeekToolsClient } from '../llm/deepseek.ts';
-import { WORKER_PROMPT } from '../prompts.ts';
+import { DEVICE_CHECK_PROMPT, WORKER_PROMPT } from '../prompts.ts';
 import { createBoundedBashTool } from '../tools/bash.ts';
 import { PlaywrightMcpBridge } from '../tools/browser.ts';
 import { createOcrTool } from '../tools/deepseek-ocr.ts';
 import { createWebFetchTool } from '../tools/deepseek-fetch.ts';
 import { createWebSearchTool } from '../tools/deepseek-search.ts';
 import { waitUntilHarnessRests } from './activity.ts';
-import { MeterTracker, stripMeterSuffix } from './meter.ts';
+import { MeterTracker, unmetered, Waits } from './meter.ts';
 import { createSubagentExtension } from './subagents.ts';
 
 type OpenWorker = {
   harness: Harness;
   root: Conversation;
   meters: MeterTracker;
+  waits: Waits;
 };
 
 type TurnContext = {
   replyToMessageId: string | null;
   direct: boolean;
+  checkMachine?: string;
 };
 
 export type LaunchOptions = {
   followUp?: string;
   note?: string;
+  files?: Upload[];
   replyToMessageId?: string | null;
   direct?: boolean;
+  checkMachine?: string;
 };
 
 export type TranscriptRow =
@@ -66,7 +83,12 @@ export type TranscriptRow =
   | { id: string; kind: 'reply'; text: string; question?: string; state?: string; at: number };
 
 export type WorkerCallbacks = {
-  onTicketNotice: (ticket: Ticket, kind: 'result' | 'question' | 'failed', text: string) => void;
+  onTicketNotice: (
+    ticket: Ticket,
+    kind: 'result' | 'question' | 'failed',
+    text: string,
+    files?: readonly FileAttachment[],
+  ) => void;
 };
 
 export const WORKER_SYSTEM_PROMPT = WORKER_PROMPT;
@@ -126,7 +148,9 @@ export class WorkerManager {
   readonly #models: Models;
   readonly #workerMind: Mind;
   readonly #subagentMind: Mind;
-  readonly #host: ExecutionHost;
+  readonly #machines: MachineRegistry;
+  readonly #uploads: Uploads;
+  readonly #permits: Permits | undefined;
   readonly #memory: MemoryManager;
   readonly #policy: SafetyPolicy;
   readonly #callbacks: WorkerCallbacks;
@@ -146,7 +170,9 @@ export class WorkerManager {
     models: Models;
     workerMind: Mind;
     subagentMind: Mind;
-    host: ExecutionHost;
+    machines: MachineRegistry;
+    uploads: Uploads;
+    permits?: Permits;
     memory: MemoryManager;
     policy: SafetyPolicy;
     callbacks: WorkerCallbacks;
@@ -156,7 +182,9 @@ export class WorkerManager {
     this.#models = options.models;
     this.#workerMind = options.workerMind;
     this.#subagentMind = options.subagentMind;
-    this.#host = options.host;
+    this.#machines = options.machines;
+    this.#uploads = options.uploads;
+    this.#permits = options.permits;
     this.#memory = options.memory;
     this.#policy = options.policy;
     this.#callbacks = options.callbacks;
@@ -167,12 +195,43 @@ export class WorkerManager {
       dsTools.push(createWebSearchTool(ds), createWebFetchTool(ds), createOcrTool(ds));
     }
     this.#cloudTools = dsTools;
-    this.#browserBridge = options.config.exec.enableBrowserMcp ? new PlaywrightMcpBridge(options.host) : undefined;
+    this.#browserBridge = options.config.exec.enableBrowserMcp
+      ? new PlaywrightMcpBridge(options.machines.primaryHost)
+      : undefined;
     mkdirSync(join(this.#config.dataDir, 'tickets'), { recursive: true, mode: 0o700 });
   }
 
   async init(): Promise<void> {
     this.#images = await createNodePiImages();
+    const model = this.#models.getModel(this.#workerMind.provider, this.#workerMind.modelId);
+    if (this.#images && model?.input?.includes('image')) {
+      const limits = imageLimits(model);
+      const proc = this.#images;
+      this.#uploads.setImageFitter((bytes, mime) => fitImage(bytes, mime, limits, proc));
+    }
+  }
+
+  /** Delivers a human write-approval signal to a suspended external-device tool call. */
+  async signalPermit(ticketId: string, taskId: TaskId, allow: boolean): Promise<boolean> {
+    const open = await this.#open.get(ticketId)?.catch(() => undefined);
+    if (!open) return false;
+    const res = await open.harness.signal(taskId, PermitDecision, PERMIT_DECISION_KEY, { allow }, CONTEXT);
+    return res === 'delivered' || res === 'duplicate';
+  }
+
+  /** Starts a background read-only environment look on `machineName` and saves its report. */
+  async launchMachineCheck(machineName: string): Promise<Ticket> {
+    const place = this.#machines.places().find((p) => p.machine === machineName);
+    if (!place) throw new Error(`Machine "${machineName}" not found.`);
+    const ticket = this.#engine.createTicket({
+      title: `环境体检：${machineName}`,
+      prompt: `Look at machine ${machineName} and summarize its environment, tools, and configured folders.`,
+      projectId: null,
+      machine: place.machine,
+      folder: place.folder,
+    });
+    void this.launch(ticket.id, { direct: true, checkMachine: machineName });
+    return ticket;
   }
 
   #statePath(ticketId: string): string {
@@ -221,8 +280,24 @@ export class WorkerManager {
     text: string,
   ): void {
     const ctx = this.#turnContext.get(ticket.id);
+    if (ctx?.checkMachine) {
+      if (noticeKind === 'result' && text.trim()) {
+        this.#machines.find(ctx.checkMachine, text);
+        this.#engine.emit({ type: 'machines_updated' });
+      }
+      this.#engine.addMessage({
+        scope: ticket.id,
+        role: msgKind === 'problem' ? 'system' : 'assistant',
+        kind: msgKind,
+        ticketId: ticket.id,
+        text,
+      });
+      return;
+    }
+
     const replyTo = ctx?.replyToMessageId ?? ticket.originMessageId;
     const isDirect = ctx?.direct ?? (!ticket.originMessageId && !ticket.projectId);
+    const deliveredFiles = this.#uploads.bindDelivered(ticket.id, `${ticket.id}:${Date.now()}`);
 
     this.#engine.addMessage({
       scope: ticket.id,
@@ -230,6 +305,7 @@ export class WorkerManager {
       kind: msgKind,
       ticketId: ticket.id,
       text,
+      ...(deliveredFiles.length ? { files: deliveredFiles } : {}),
     });
     if (!isDirect && (replyTo || ticket.originMessageId || ticket.projectId)) {
       const targetScope = ticket.projectId ? `project:${ticket.projectId}` : 'main';
@@ -240,9 +316,10 @@ export class WorkerManager {
         ticketId: ticket.id,
         replyTo,
         text,
+        ...(deliveredFiles.length ? { files: deliveredFiles } : {}),
       });
     }
-    this.#callbacks.onTicketNotice(ticket, noticeKind, text);
+    this.#callbacks.onTicketNotice(ticket, noticeKind, text, deliveredFiles);
   }
 
   async #runLaunch(ticketId: string, opts: LaunchOptions): Promise<void> {
@@ -252,7 +329,11 @@ export class WorkerManager {
 
     const isDirect = opts.direct ?? (!ticket.originMessageId && !ticket.projectId);
     const replyToMessageId = opts.replyToMessageId !== undefined ? opts.replyToMessageId : ticket.originMessageId;
-    this.#turnContext.set(ticketId, { replyToMessageId, direct: isDirect });
+    this.#turnContext.set(ticketId, {
+      replyToMessageId,
+      direct: isDirect,
+      ...(opts.checkMachine ? { checkMachine: opts.checkMachine } : {}),
+    });
 
     const budget = this.#policy.checkBudget(this.#engine.getDailyUsage());
     if (!budget.allowed) {
@@ -262,22 +343,46 @@ export class WorkerManager {
       return;
     }
 
-    const machine = await this.#host.probe();
-    if (!machine.online && this.#host.mode === 'ssh') {
-      this.#engine.updateTicket(ticketId, {
-        status: 'queued',
-        error: `Waiting for execution node "${this.#host.machineName}" to come online.`,
-      });
-      this.#turnContext.delete(ticketId);
-      return;
-    }
-
-    const workDir = ticket.folder.startsWith('~/')
-      ? `${machine.workDir.replace(/\/SuperPi-work$/, '')}/${ticket.folder.slice(2)}`
-      : ticket.folder || machine.workDir;
-    if (!this.#ensuredDirs.has(workDir)) {
-      await this.#host.ensureDir(workDir);
-      this.#ensuredDirs.add(workDir);
+    const isPrimary = this.#machines.isPrimary(ticket.machine);
+    let workDir = ticket.folder;
+    if (isPrimary) {
+      const machine = await this.#machines.primaryHost.probe();
+      if (!machine.online && this.#machines.primaryHost.mode === 'ssh') {
+        this.#engine.updateTicket(ticketId, {
+          status: 'queued',
+          error: `Waiting for execution node "${ticket.machine}" to come online.`,
+        });
+        this.#turnContext.delete(ticketId);
+        return;
+      }
+      workDir = ticket.folder.startsWith('~/')
+        ? `${machine.workDir.replace(/\/SuperPi-work$/, '')}/${ticket.folder.slice(2)}`
+        : ticket.folder || this.#machines.primaryWorkDir;
+      if (!this.#ensuredDirs.has(`${ticket.machine}:${workDir}`)) {
+        await this.#machines.primaryHost.ensureDir(workDir);
+        this.#ensuredDirs.add(`${ticket.machine}:${workDir}`);
+      }
+    } else {
+      const place = this.#machines.places().find((p) => p.machine === ticket.machine);
+      if (!place) {
+        const failed = this.#engine.updateTicket(ticketId, {
+          status: 'failed',
+          error: `设备 "${ticket.machine}" 不存在或已被删除。`,
+        });
+        if (failed) this.#deliverOutcome(failed, 'problem', 'failed', failed.error!);
+        this.#turnContext.delete(ticketId);
+        return;
+      }
+      if (!this.#machines.connected(ticket.machine)) {
+        const failed = this.#engine.updateTicket(ticketId, {
+          status: 'failed',
+          error: `设备 "${ticket.machine}" 当前离线，请先开机并确认连接程序在线后重试。`,
+        });
+        if (failed) this.#deliverOutcome(failed, 'problem', 'failed', failed.error!);
+        this.#turnContext.delete(ticketId);
+        return;
+      }
+      workDir = ticket.folder || place.folder;
     }
 
     this.#engine.updateTicket(ticketId, { status: 'working', humanQuestion: null, error: null });
@@ -287,7 +392,7 @@ export class WorkerManager {
     let openHarness: Harness | undefined;
     let usageBefore: { costUsd: number; inputTokens: number; outputTokens: number } | undefined;
     try {
-      const { harness, root, meters } = await this.#openHarness(ticket, workDir);
+      const { harness, root, meters } = await this.#openHarness(ticket, workDir, opts.checkMachine);
       openHarness = harness;
       meters.resetRootRun(root.id);
       usageBefore = sumUsageState(await harness.usage(CONTEXT));
@@ -297,7 +402,7 @@ export class WorkerManager {
         .filter((t): t is Ticket => Boolean(t))
         .map((ref) => this.#memory.formatReference(ref));
 
-      const input = opts.followUp
+      const inputText = opts.followUp
         ? JSON.stringify({
             kind: 'follow_up',
             from: isDirect ? 'ticket' : 'chat',
@@ -308,7 +413,7 @@ export class WorkerManager {
             kind: 'ticket',
             ticket_id: ticket.id,
             title: ticket.title,
-            machine: machine.name,
+            machine: ticket.machine,
             cwd: workDir,
             ...(ticket.projectId ? { project_id: ticket.projectId } : {}),
             ...(opts.note ? { note: opts.note } : {}),
@@ -316,10 +421,17 @@ export class WorkerManager {
             user_message: ticket.prompt,
           });
 
+      const fileBlocks = opts.files?.length
+        ? await this.#uploads.buildWorkerContent(opts.files, ticket.machine, CONTEXT)
+        : [];
+      const content: UserInput = fileBlocks.length
+        ? [{ type: 'text', text: inputText }, ...fileBlocks]
+        : inputText;
+
       const submission = await root.submit(
         {
           type: 'input',
-          content: input,
+          content,
           requestId: `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
           whenBusy: 'followUp',
         },
@@ -367,7 +479,7 @@ export class WorkerManager {
       }
 
       const finalTicket = this.#engine.getTicket(ticketId);
-      if (finalTicket && (finalTicket.status === 'completed' || finalTicket.status === 'failed')) {
+      if (!opts.checkMachine && finalTicket && (finalTicket.status === 'completed' || finalTicket.status === 'failed')) {
         const excerpt = await this.readTranscriptText(harness);
         void this.#memory.memorizeTicket(finalTicket, excerpt).catch(() => {});
       }
@@ -390,6 +502,7 @@ export class WorkerManager {
           this.#engine.recordUsage({ costUsd: deltaCost, inputTokens: deltaIn, outputTokens: deltaOut });
         }
       }
+      this.#permits?.clear(ticketId);
       this.#turnContext.delete(ticketId);
       this.#running.delete(ticketId);
       this.#engine.emit({ type: 'activity', activity: { session: ticketId, working: false } });
@@ -399,6 +512,7 @@ export class WorkerManager {
 
   async stop(ticketId: string): Promise<void> {
     this.#engine.updateTicket(ticketId, { status: 'stopped', humanQuestion: null });
+    this.#permits?.clear(ticketId);
     const open = await this.#open.get(ticketId)?.catch(() => undefined);
     if (open) {
       await open.root.abort(CONTEXT, { background: true }).catch(() => {});
@@ -406,9 +520,10 @@ export class WorkerManager {
     await this.#closeHarness(ticketId);
   }
 
-  /** Stops the worker & its subagents, closes its SQLite harness, and deletes its persisted SQLite files from disk. */
+  /** Stops the worker & its subagents, closes its SQLite harness, and deletes its persisted SQLite files and delivered snapshots. */
   async deleteTicket(ticketId: string): Promise<void> {
     await this.stop(ticketId);
+    this.#uploads.dropTicket(ticketId);
     const base = this.#statePath(ticketId);
     for (const suffix of ['', '-wal', '-shm']) {
       rmSync(`${base}${suffix}`, { force: true });
@@ -532,7 +647,7 @@ export class WorkerManager {
         if (toolName === 'report_done' || toolName === 'ask_human' || toolName === 'report_failed' || toolName === 'ack_user') {
           continue;
         }
-        const text = stripMeterSuffix(extractAssistantText(firstModel?.content ?? entry.content));
+        const text = unmetered(extractAssistantText(firstModel?.content ?? entry.content));
         const isError = firstModel?.isError ?? entry.isError;
         const callId = firstModel?.toolCallId ?? entry.toolCallId;
         out.push({
@@ -549,12 +664,15 @@ export class WorkerManager {
     return out;
   }
 
-  async #openHarness(ticket: Ticket, workDir: string): Promise<OpenWorker> {
+  async #openHarness(ticket: Ticket, workDir: string, checkMachine?: string): Promise<OpenWorker> {
     const existing = this.#open.get(ticket.id);
     if (existing) return existing;
 
     const promise = (async (): Promise<OpenWorker> => {
       const registry = createRegistry();
+      const waits = new Waits();
+      const ticketPermit = this.#permits?.of(ticket.id);
+      const isPrimary = this.#machines.isPrimary(ticket.machine);
 
       // Bounded coding tools (read, write, edit + 120s default-timeout bash)
       const codingTools: ToolRegistration[] = [
@@ -565,22 +683,29 @@ export class WorkerManager {
       ] as ToolRegistration[];
       registry.install(defineExtension({ name: 'coding-tools', tools: codingTools }));
 
+      const browserTools = isPrimary && this.#browserBridge ? this.#browserBridge.tools() : [];
       const sharedTools: ToolRegistration[] = [
         ...codingTools,
         ...this.#cloudTools,
-        ...(this.#browserBridge ? this.#browserBridge.tools() : []),
+        ...browserTools,
       ];
 
-      const hostWorkerTools: ToolRegistration[] = [
-        this.#memorySearchTool(ticket.projectId),
-        this.#readTicketTool(),
-        this.#askHumanTool(ticket.id),
-      ];
+      const hostWorkerTools: ToolRegistration[] = checkMachine
+        ? []
+        : [
+            this.#memorySearchTool(ticket.projectId),
+            this.#readTicketTool(),
+            this.#machinesTool(ticket.machine),
+            this.#deliverTool(ticket.id, ticket.machine),
+            this.#askHumanTool(ticket.id),
+          ];
 
       const subagentExt = createSubagentExtension({
         mind: this.#subagentMind,
-        machineName: this.#host.machineName,
+        machineName: ticket.machine,
         homeFolder: workDir,
+        machines: this.#machines,
+        waits,
         tools: sharedTools,
         turns: this.#config.limits.subagentMaxTurns,
         timeoutSec: this.#config.limits.subagentTimeoutSeconds,
@@ -594,13 +719,14 @@ export class WorkerManager {
         workerMaxTurns: this.#config.limits.maxTurns,
         subagentMaxTurns: this.#config.limits.subagentMaxTurns,
         subagentTimeoutSec: this.#config.limits.subagentTimeoutSeconds,
+        waits,
       });
 
-      if (this.#cloudTools.length || this.#browserBridge) {
+      if (this.#cloudTools.length || browserTools.length) {
         registry.install(
           defineExtension({
             name: 'toolbox',
-            tools: [...this.#cloudTools, ...(this.#browserBridge ? this.#browserBridge.tools() : [])],
+            tools: [...this.#cloudTools, ...browserTools],
           }),
         );
       }
@@ -611,26 +737,60 @@ export class WorkerManager {
       const ownOnly = (render: () => string | undefined) => (input: { conversationId: number }) =>
         input.conversationId === ownConversationId ? render() : undefined;
 
-      const sections = [
-        section('worker', ownOnly(() => WORKER_PROMPT)),
-        section('memory', ownOnly(() => this.#memory.renderUsageSection())),
-        section('profile', ownOnly(() => this.#memory.renderProfileSection())),
-        ...(ticket.projectId
-          ? [
-              section(
-                'project',
-                ownOnly(() => {
-                  const p = this.#engine.getProject(ticket.projectId!);
-                  return p ? `## Project: ${p.name}\nFolder: ${p.folder}\n${p.description}\n${p.summary}` : undefined;
-                }),
-              ),
-            ]
-          : []),
-        section(
-          'machine',
-          ownOnly(() => `## Execution Machine: ${this.#host.machineName}\nMode: ${this.#host.mode}\nWorkspace: ${workDir}`),
-        ),
-      ];
+      const renderCheckSection = () => {
+        if (!checkMachine) return undefined;
+        const settled = this.#machines.settled(checkMachine);
+        const place = this.#machines.places().find((p) => p.machine === checkMachine);
+        return [
+          DEVICE_CHECK_PROMPT,
+          '',
+          `## The folders of ${checkMachine} to look at`,
+          '',
+          ...(place?.folder ? [`- ${place.folder}: where work starts on this machine, your working directory`] : []),
+          ...(settled?.folders ?? []).map(({ path, note }) => `- ${path}${note ? `: ${note}` : ''}`),
+          '',
+          '## What the person asks of whoever works there',
+          '',
+          settled?.requirements || '(nothing)',
+        ].join('\n');
+      };
+
+      const sections = checkMachine
+        ? [section('check', ownOnly(renderCheckSection))]
+        : [
+            section('worker', ownOnly(() => WORKER_PROMPT)),
+            section('memory', ownOnly(() => this.#memory.renderUsageSection())),
+            section('profile', ownOnly(() => this.#memory.renderProfileSection())),
+            ...(ticket.projectId
+              ? [
+                  section(
+                    'project',
+                    ownOnly(() => {
+                      const p = this.#engine.getProject(ticket.projectId!);
+                      return p ? `## Project: ${p.name}\nFolder: ${p.folder}\n${p.description}\n${p.summary}` : undefined;
+                    }),
+                  ),
+                ]
+              : []),
+            section(
+              'machine',
+              ownOnly(() => {
+                const place = this.#machines.places().find((p) => p.machine === ticket.machine);
+                const notes = place ? notesOf(place) : undefined;
+                return [
+                  `## Execution Machine: ${ticket.machine}`,
+                  `Primary: ${isPrimary ? 'yes (full access)' : 'no (external device)'}`,
+                  `Workspace: ${workDir}`,
+                  ...(notes ? ['', notes] : []),
+                ].join('\n');
+              }),
+            ),
+          ];
+
+      const finishWait = (taskId: TaskId) => {
+        waits.end(taskId);
+        ticketPermit?.over(taskId);
+      };
 
       registry.install(
         defineExtension({
@@ -648,7 +808,7 @@ export class WorkerManager {
               },
             }),
             hook(ToolTask, {
-              beforeTool: async (call, api) => {
+              beforeTool: async (call, api, context) => {
                 const { name, arguments: args } = call as { name?: string; arguments?: Record<string, unknown> };
                 if (name === 'bash' && typeof args?.command === 'string') {
                   const blocked = this.#policy.isDangerousCommand(args.command);
@@ -671,9 +831,42 @@ export class WorkerManager {
                     detail: detail?.replace(/\s+/g, ' ').slice(0, 120),
                   },
                 });
-                return undefined;
+
+                // Interactive write-approval guardrail for EXTERNAL devices only (primary Mac mini skips immediately).
+                if (!ticketPermit || !name || !WRITER_TOOLS.has(name)) return undefined;
+                const decided = await api.readSignal(PermitDecision, PERMIT_DECISION_KEY, context);
+                if (decided) {
+                  finishWait(api.taskId);
+                  return decided.kind === 'value' && decided.value.allow
+                    ? undefined
+                    : { block: decided.kind === 'value' ? PERMIT_DENIED : PERMIT_UNANSWERED };
+                }
+                const cwd = (await api.snapshot(AgentDoc, api.conversationId, context))?.cwd;
+                const place = await subagentExt.locate({ read: api, conversationId: api.conversationId, cwd }, context);
+                if (
+                  !(await ticketPermit.waits({
+                    task: api.taskId,
+                    ...(subAgent ? { agent: subAgent } : {}),
+                    place,
+                    tool: name,
+                    args: args ?? {},
+                  }))
+                ) {
+                  waits.end(api.taskId);
+                  return undefined;
+                }
+                waits.begin(api.taskId, api.conversationId);
+                return {
+                  sleep: {
+                    signals: [PermitDecision.key(PERMIT_DECISION_KEY)],
+                    until: await api.memo('permit.until', api.now() + PERMIT_WAIT_MS, context),
+                  },
+                };
               },
-              afterTool: (_call, result, api) => meters.appendToToolResult(api.conversationId, result),
+              afterTool: (_call, result, api) => {
+                finishWait(api.taskId);
+                return meters.appendToToolResult(api.conversationId, result);
+              },
             }),
           ],
         }),
@@ -686,28 +879,30 @@ export class WorkerManager {
           registry,
           env: async (target) => {
             const agentState = await target.read.snapshot(AgentDoc, target.conversationId, CONTEXT);
-            const folder = (agentState as { cwd?: string } | undefined)?.cwd || workDir;
-            return this.#host.envAt(folder);
+            const cwd = (agentState as { cwd?: string } | undefined)?.cwd;
+            const place = await subagentExt.locate({ read: target.read, conversationId: target.conversationId, cwd }, CONTEXT);
+            return this.#machines.at(place);
           },
         },
         CONTEXT,
       );
 
-      const allWorkerTools = [...sharedTools, ...hostWorkerTools, subagentExt.tool];
+      const allWorkerTools = checkMachine
+        ? [...codingTools]
+        : [...sharedTools, ...hostWorkerTools, subagentExt.tool];
       const agent = {
         model: { provider: this.#workerMind.provider, modelId: this.#workerMind.modelId },
         thinkingLevel: this.#workerMind.thinking,
         cwd: workDir,
-        maxTurns: this.#config.limits.maxTurns,
+        maxTurns: checkMachine ? 30 : this.#config.limits.maxTurns,
         tools: allWorkerTools,
       };
       const root = await harness.root(CONTEXT, { agent });
       ownConversationId = root.id;
       meters.setRootConversation(root.id);
-      // Worker instructions live in section('worker') for KV cache prefix ordering; clear any legacy instructions.
       await root.configure({ ...agent, instructions: null }, CONTEXT);
       harness.resume();
-      return { harness, root, meters };
+      return { harness, root, meters, waits };
     })();
 
     this.#open.set(ticket.id, promise);
@@ -755,6 +950,10 @@ export class WorkerManager {
         const ref = this.#engine.getTicket(ticket_id);
         const mem = this.#memory.store.getRecord(ticket_id);
         if (!ref && !mem) return { output: [{ type: 'text', text: `Ticket ${ticket_id} not found.` }], isError: true };
+        const files = this.#uploads
+          .deliveredForTicket(ticket_id)
+          .slice(-50)
+          .map(({ name, size, machine, path }) => ({ name, bytes: size, machine, path }));
         return {
           output: [
             {
@@ -764,8 +963,10 @@ export class WorkerManager {
                   ticket_id,
                   title: ref?.title ?? mem?.title,
                   status: ref?.status ?? mem?.status,
+                  machine: ref?.machine ?? null,
                   folder: ref?.folder ?? null,
                   result: ref?.summary ?? null,
+                  ...(files.length ? { files } : {}),
                   record: mem?.record ?? null,
                 },
                 null,
@@ -774,6 +975,62 @@ export class WorkerManager {
             },
           ],
         };
+      },
+    }) as ToolRegistration;
+  }
+
+  #machinesTool(currentMachine: string): ToolRegistration {
+    return defineTool({
+      name: 'machines',
+      description:
+        'List all machines the person has (primary and external devices), their online status, system, working directory, noted folders, and one-line summary. Pass `name` for full details (requirements and environment look report) of one machine.',
+      parameters: obj({ name: opt(str({ minLength: 1, maxLength: 64 })) }),
+      replay: 'safe',
+      execute: async ({ name }) => {
+        try {
+          const clean = name?.trim() || undefined;
+          const result = { here: currentMachine, ...this.#machines.told(clean) };
+          return { output: [{ type: 'text', text: JSON.stringify(result, null, 2) }] };
+        } catch (err) {
+          return { output: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }], isError: true };
+        }
+      },
+    }) as ToolRegistration;
+  }
+
+  #deliverTool(ticketId: string, defaultMachine: string): ToolRegistration {
+    return defineTool({
+      name: 'deliver',
+      description: `Hand a file to the person: reads the file from this Ticket's machine (or \`machine\` if specified), saves a snapshot on the cloud, and attaches it under your next message so they can preview/download it even when the machine is offline. Max ${MAX_FILE_BYTES / 1024 / 1024} MB; files only (not folders).`,
+      parameters: obj({
+        path: str({ minLength: 1, maxLength: 4096, description: 'Absolute or working-directory-relative file path.' }),
+        machine: opt(str({ minLength: 1, maxLength: 64, description: 'Optional machine name when delivering a file created on another device.' })),
+      }),
+      replay: 'safe',
+      execute: async ({ path, machine }, _api, context) => {
+        const targetMachine = machine?.trim() || defaultMachine;
+        try {
+          const uploaded = await this.#uploads.deliverFromMachine(ticketId, targetMachine, path.trim(), context);
+          return {
+            output: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  delivered: true,
+                  id: uploaded.id,
+                  name: uploaded.name,
+                  bytes: uploaded.size,
+                  machine: targetMachine,
+                }),
+              },
+            ],
+          };
+        } catch (err) {
+          return {
+            output: [{ type: 'text', text: err instanceof Error ? err.message : String(err) }],
+            isError: true,
+          };
+        }
       },
     }) as ToolRegistration;
   }

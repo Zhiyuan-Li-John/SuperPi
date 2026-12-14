@@ -100,19 +100,25 @@
 
           <button id="jump" class="jump" hidden aria-label="回到底部">↓</button>
 
+          <!-- External-device write approval cards -->
+          <div id="permits-bar" class="permits-bar" hidden></div>
+
           <!-- Unified floating rounded pill composer -->
           <form id="composer" class="composer">
-            <div class="more">
-              <button id="more" class="more-button" type="button" aria-label="更多" aria-haspopup="true" aria-expanded="false">
-                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+            <div id="attached" class="attached" hidden></div>
+            <div class="composer-row">
+              <div class="more">
+                <button id="more" class="more-button" type="button" aria-label="更多" aria-haspopup="true" aria-expanded="false">
+                  <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+                </button>
+                <div id="more-menu" class="menu" hidden></div>
+                <input id="file-pick" type="file" multiple hidden>
+              </div>
+              <textarea id="input" rows="1" placeholder="给 SuperPi 发消息" autocomplete="off"></textarea>
+              <button id="send" type="submit" aria-label="发送" disabled>
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
               </button>
-              <div id="more-menu" class="menu" hidden></div>
-              <input id="file-pick" type="file" hidden>
             </div>
-            <textarea id="input" rows="1" placeholder="给 SuperPi 发消息" autocomplete="off"></textarea>
-            <button id="send" type="submit" aria-label="发送" disabled>
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
-            </button>
           </form>
         </div>
       </div>

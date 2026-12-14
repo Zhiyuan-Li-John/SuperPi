@@ -181,6 +181,9 @@ const state = {
   projects: new Map(),
   memory: { profile: null, notes: [], records: [] },
   machine: null,
+  machines: { primary: 'superpi-mini', systems: [], wsUrl: '', autoAll: false, items: [] },
+  permits: { auto: false, devices: {}, asks: [] },
+  attached: [],
   usage: { day: '', costUsd: 0, inputTokens: 0, outputTokens: 0 },
   budgetUsd: 5,
   models: {},
@@ -189,6 +192,135 @@ const state = {
   requiresAuth: true,
   loaded: false,
 };
+
+const deviceOffers = new Map();
+const formatBytes = (n) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`);
+const isImageFile = (name) => /\.(png|jpe?g|gif|webp)$/i.test(name || '');
+
+function renderFilesBlock(files) {
+  if (!files?.length) return null;
+  const wrap = el('div', 'msg-files');
+  for (const f of files) {
+    const href = `/api/uploads/${encodeURIComponent(f.id)}`;
+    if (isImageFile(f.name)) {
+      const a = el('a', 'file-thumb-wrap');
+      a.href = `${href}?inline=1`;
+      a.target = '_blank';
+      a.rel = 'noopener';
+      a.innerHTML = `<img class="file-thumb" src="${href}?inline=1" alt="${escape(f.name)}" loading="lazy"><span class="fsize">${escape(f.name)} · ${formatBytes(f.size)}</span>`;
+      wrap.append(a);
+    } else {
+      const a = el('a', 'file-pill');
+      a.href = href;
+      a.download = f.name;
+      a.innerHTML = `<span class="fname">${escape(f.name)}</span><span class="fsize">${formatBytes(f.size)}</span>`;
+      wrap.append(a);
+    }
+  }
+  return wrap;
+}
+
+function renderAttached() {
+  const box = $('attached');
+  if (!box) return;
+  box.hidden = !state.attached.length;
+  box.replaceChildren(
+    ...state.attached.map((f) => {
+      const chip = el('span', 'attach-chip', `<span title="${escape(f.name)}">${escape(f.name)} (${formatBytes(f.size)})</span>`);
+      const rm = el('button', '', '×');
+      rm.type = 'button';
+      rm.title = '移除附件';
+      rm.onclick = async () => {
+        state.attached = state.attached.filter((x) => x.id !== f.id);
+        renderAttached();
+        updateSendButton();
+        await fetch(`/api/uploads/${encodeURIComponent(f.id)}`, { method: 'DELETE' }).catch(() => {});
+      };
+      chip.append(rm);
+      return chip;
+    }),
+  );
+  updateSendButton();
+}
+
+function updateSendButton() {
+  $('send').disabled = !input.value.trim() && !state.attached.length;
+}
+
+async function uploadAttachmentFiles(fileList) {
+  const incoming = [...fileList];
+  if (!incoming.length) return;
+  for (const file of incoming) {
+    if (state.attached.length >= 5) {
+      problem('每条消息最多附带 5 个文件');
+      break;
+    }
+    problem(`正在上传附件 ${file.name}…`);
+    try {
+      const res = await fetch(`/api/uploads?${new URLSearchParams({ name: file.name })}`, { method: 'POST', body: file });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error ?? res.statusText);
+      state.attached.push(data.upload);
+      renderAttached();
+      problem();
+    } catch (err) {
+      problem(`附件上传失败：${err.message}`);
+    }
+  }
+}
+
+function renderPermits() {
+  const bar = $('permits-bar');
+  if (!bar) return;
+  const allAsks = state.permits?.asks ?? [];
+  const asks = view && view !== NEW ? allAsks.filter((a) => a.ticketId === view) : allAsks;
+  bar.hidden = !asks.length;
+  if (!asks.length) {
+    bar.replaceChildren();
+    return;
+  }
+  bar.replaceChildren(
+    ...asks.map((ask) => {
+      const ticket = state.tickets.get(ask.ticketId);
+      const card = el('div', 'permit-card');
+      const reason = ask.system
+        ? `系统改动：${ask.system}`
+        : `写入工作目录之外：${(ask.paths ?? []).join('、')}`;
+      card.innerHTML =
+        `<div class="permit-head"><span>需要授权 · 设备 ${escape(ask.machine)} (${escape(ask.tool)})</span><span class="chip warn">${escape(ticket?.title ?? ask.ticketId)}</span></div>` +
+        `<div class="permit-meta">${escape(reason)}</div>` +
+        `<div class="permit-detail">${escape(ask.detail)}</div>`;
+      const acts = el('div', 'permit-acts');
+      const sendChoice = async (choice, btn) => {
+        btn.disabled = true;
+        try {
+          const res = await api(`/api/tickets/${encodeURIComponent(ask.ticketId)}/permits/${encodeURIComponent(ask.id)}`, 'POST', { choice });
+          state.permits = res.permits ?? state.permits;
+          renderPermits();
+        } catch (err) {
+          problem(`审批失败：${err.message}`);
+          btn.disabled = false;
+        }
+      };
+      const onceBtn = el('button', 'primary', '允许本次');
+      onceBtn.type = 'button';
+      onceBtn.onclick = () => void sendChoice('once', onceBtn);
+      acts.append(onceBtn);
+      if (ask.folders?.length) {
+        const alwaysBtn = el('button', '', `以后总是允许 ${ask.folders.length === 1 ? ask.folders[0] : `${ask.folders.length} 个目录`}`);
+        alwaysBtn.type = 'button';
+        alwaysBtn.onclick = () => void sendChoice('always', alwaysBtn);
+        acts.append(alwaysBtn);
+      }
+      const denyBtn = el('button', 'danger', '拒绝');
+      denyBtn.type = 'button';
+      denyBtn.onclick = () => void sendChoice('deny', denyBtn);
+      acts.append(denyBtn);
+      card.append(acts);
+      return card;
+    }),
+  );
+}
 
 const transcript = {
   ticket: undefined,
@@ -349,8 +481,11 @@ function render() {
   const projectOpen = openTickets.filter((t) => !!t.projectId).length;
   Object.assign($('tasks-count'), { hidden: !standaloneOpen, textContent: String(standaloneOpen) });
   Object.assign($('projects-count'), { hidden: !projectOpen, textContent: String(projectOpen) });
-  $('machines-count').hidden = !state.machine || state.machine.online;
+  const pendingAsks = state.permits?.asks?.length ?? 0;
+  $('machines-count').hidden = (!state.machine || state.machine.online) && pendingAsks === 0;
+  $('machines-count').textContent = pendingAsks > 0 ? String(pendingAsks) : '!';
 
+  renderPermits();
   renderSessions();
   if (panel === 'projects') renderBoard();
   if (panel === 'machines') renderMachines();
@@ -391,9 +526,12 @@ function render() {
       row.dataset.msgId = msg.id;
       const said = el('div', `said${msg.id === pointed ? ' shown' : ''}`);
       said.dataset.id = msg.id;
+      const uBubble = el('div', 'bubble', escape(msg.text));
+      const uFiles = renderFilesBlock(msg.files);
+      if (uFiles) uBubble.append(uFiles);
       said.append(
         el('div', 'meta', `<span><b>${escape(PERSON)}</b>${moment(msg.createdAt)}</span>`),
-        el('div', 'bubble', escape(msg.text)),
+        uBubble,
       );
       row.append(said);
       nodes.push(row);
@@ -450,6 +588,8 @@ function render() {
       };
     } else {
       bubble.append(el('div', 'md', markdown(msg.text)));
+      const dFiles = renderFilesBlock(msg.files);
+      if (dFiles) bubble.append(dFiles);
     }
 
     said.append(bubble);
@@ -1015,7 +1155,7 @@ function renderMoreMenu() {
       openMore(false);
       show('machines');
     }),
-    row(`${MARKS.upload}<span>上传文件到工作区</span>`, () => {
+    row(`${MARKS.upload}<span>添加消息附件（图片/文档）</span>`, () => {
       openMore(false);
       $('file-pick').click();
     }),
@@ -1038,42 +1178,42 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !$('more-menu').hidden) openMore(false);
 });
 $('file-pick').onchange = async (e) => {
-  const file = e.target.files?.[0];
+  const picked = e.target.files;
   e.target.value = '';
-  if (!file || !state.machine) return;
-  const targetDir = state.machine.workDir || '~/SuperPi-work';
-  const dest = `${targetDir.replace(/\/$/, '')}/${file.name}`;
-  problem(`正在上传 ${file.name} 到 ${state.machine.name}…`);
-  try {
-    const res = await fetch(`/api/files/upload?${new URLSearchParams({ path: dest })}`, { method: 'PUT', body: file });
-    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error ?? res.statusText);
-    problem();
-    const prefix = input.value.trim() ? `${input.value.trim()}\n` : '';
-    input.value = `${prefix}已上传文件到执行机：${dest}`;
-    input.dispatchEvent(new Event('input'));
-    input.focus();
-  } catch (err) {
-    problem(`上传失败：${err.message}`);
-  }
+  if (!picked?.length) return;
+  await uploadAttachmentFiles(picked);
 };
+input.addEventListener('paste', (e) => {
+  const files = [...(e.clipboardData?.files ?? [])];
+  if (!files.length) return;
+  e.preventDefault();
+  void uploadAttachmentFiles(files);
+});
 
 // Send message (Router / Project / Direct New Session / Ticket Worker)
 async function sendMessage(text) {
   problem();
   const hereView = view;
   const hereScope = scope;
+  const filesToSend = [...state.attached];
+  const fileIds = filesToSend.map((f) => f.id);
+  const displayText = text || `发送了 ${filesToSend.length} 个文件：${filesToSend.map((f) => f.name).join('、')}`;
+  state.attached = [];
+  renderAttached();
 
   if (hereView === NEW) {
-    const pending = { text };
+    const pending = { text: displayText };
     transcript.sending.push(pending);
     renderTalk();
     try {
-      const { ticket } = await api('/api/sessions', 'POST', { text });
+      const { ticket } = await api('/api/sessions', 'POST', { text, ...(fileIds.length ? { fileIds } : {}) });
       state.tickets.set(ticket.id, ticket);
       transcript.sending = transcript.sending.filter((x) => x !== pending);
       go(ticket.id);
     } catch (err) {
       transcript.sending = transcript.sending.filter((x) => x !== pending);
+      state.attached = filesToSend;
+      renderAttached();
       problem(`发送失败：${err.message}`);
       input.value = text;
       input.dispatchEvent(new Event('input'));
@@ -1083,17 +1223,19 @@ async function sendMessage(text) {
   }
 
   if (hereView) {
-    const pending = { text };
+    const pending = { text: displayText };
     transcript.sending.push(pending);
     renderTalk();
     try {
-      await api(`/api/tickets/${hereView}/message`, 'POST', { text });
+      await api(`/api/tickets/${hereView}/message`, 'POST', { text, ...(fileIds.length ? { fileIds } : {}) });
       setTimeout(() => {
         transcript.sending = transcript.sending.filter((x) => x !== pending);
         void loadTranscript(hereView);
       }, 600);
     } catch (err) {
       transcript.sending = transcript.sending.filter((x) => x !== pending);
+      state.attached = filesToSend;
+      renderAttached();
       problem(`发送失败：${err.message}`);
       input.value = text;
       input.dispatchEvent(new Event('input'));
@@ -1104,18 +1246,24 @@ async function sendMessage(text) {
 
   // Main chat or Project chat -> Router
   const scopeKey = hereScope ? `project:${hereScope}` : 'main';
-  const pending = { scope: scopeKey, text };
+  const pending = { scope: scopeKey, text: displayText };
   state.pending.push(pending);
   render();
   scroller.scrollTop = scroller.scrollHeight;
   try {
-    await api('/api/chat', 'POST', { text, ...(hereScope ? { projectId: hereScope } : {}) });
+    await api('/api/chat', 'POST', {
+      text,
+      ...(hereScope ? { projectId: hereScope } : {}),
+      ...(fileIds.length ? { fileIds } : {}),
+    });
     if (!sse || sse.readyState !== EventSource.OPEN) {
       connectEvents();
       setTimeout(() => void syncAfterReconnect(), 2500);
     }
   } catch (err) {
     state.pending = state.pending.filter((x) => x !== pending);
+    state.attached = filesToSend;
+    renderAttached();
     problem(`发送失败：${err.message}`);
     input.value = text;
     input.dispatchEvent(new Event('input'));
@@ -1127,7 +1275,7 @@ input.addEventListener('input', () => {
   input.style.height = 'auto';
   input.style.overflowY = input.scrollHeight > 180 ? 'auto' : 'hidden';
   input.style.height = `${Math.min(input.scrollHeight, 180)}px`;
-  $('send').disabled = !input.value.trim();
+  updateSendButton();
 });
 input.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
@@ -1138,7 +1286,7 @@ input.addEventListener('keydown', (e) => {
 $('composer').addEventListener('submit', (e) => {
   e.preventDefault();
   const text = input.value.trim();
-  if (!text) return;
+  if (!text && !state.attached.length) return;
   input.value = '';
   input.dispatchEvent(new Event('input'));
   void sendMessage(text);
@@ -1315,82 +1463,433 @@ function renderProjectDrawer() {
   container.replaceChildren(about, foot);
 }
 
-// Execution Node & Control Plane Page
+// Interactive remote folder browser modal for any online machine (primary or external device)
+function openFolderBrowser(machineName, initialPath, title, onChoose) {
+  const over = el('div', 'peek');
+  const box = el('div', 'peek-box machine-form');
+  const close = () => over.remove();
+  let curPath = initialPath || '~';
+
+  const load = async (p) => {
+    box.innerHTML = `<header><b>${escape(title)}</b><button type="button" aria-label="关闭">×</button></header><div class="ask-body"><p>正在读取 ${escape(machineName)} 的目录…</p></div>`;
+    box.querySelector('header button').onclick = close;
+    try {
+      const data = await api(`/api/machines/${encodeURIComponent(machineName)}/browse?${new URLSearchParams({ path: p || '~' })}`);
+      curPath = data.path;
+      const body = el('div', 'ask-body');
+      body.append(el('div', 'permit-detail', escape(data.path)));
+      const list = el('div', 'browse-list');
+      if (data.parent) {
+        const up = el('button', 'browse-row', '⬆ 返回上一级');
+        up.type = 'button';
+        up.onclick = () => void load(data.parent);
+        list.append(up);
+      }
+      for (const name of data.folders ?? []) {
+        const b = el('button', 'browse-row', `📁 ${escape(name)}`);
+        b.type = 'button';
+        const sep = data.path.includes('\\') ? '\\' : '/';
+        const next = data.path.endsWith(sep) ? `${data.path}${name}` : `${data.path}${sep}${name}`;
+        b.onclick = () => void load(next);
+        list.append(b);
+      }
+      if (!data.folders?.length) list.append(el('p', 'fnote', '（此目录下没有子文件夹）'));
+      body.append(list);
+
+      const foot = el('div', 'permit-acts');
+      const chooseBtn = el('button', 'primary', '选定此目录');
+      chooseBtn.type = 'button';
+      chooseBtn.onclick = async () => {
+        chooseBtn.disabled = true;
+        try {
+          await onChoose(curPath);
+          close();
+        } catch (err) {
+          problem(err.message);
+          chooseBtn.disabled = false;
+        }
+      };
+      const mkBtn = el('button', '', '新建文件夹');
+      mkBtn.type = 'button';
+      mkBtn.onclick = async () => {
+        const nm = window.prompt('输入新文件夹名称：');
+        if (!nm?.trim()) return;
+        try {
+          const created = await api(`/api/machines/${encodeURIComponent(machineName)}/mkdir`, 'POST', { within: curPath, name: nm.trim() });
+          await load(created.path);
+        } catch (err) {
+          problem(err.message);
+        }
+      };
+      foot.append(chooseBtn, mkBtn);
+      body.append(foot);
+      box.replaceChildren(box.querySelector('header'), body);
+    } catch (err) {
+      box.querySelector('.ask-body').innerHTML = `<div class="machine-error">${escape(err.message)}</div>`;
+    }
+  };
+
+  over.onclick = (e) => { if (e.target === over) close(); };
+  over.append(box);
+  document.body.append(over);
+  void load(curPath);
+}
+
+// Multi-Machine, External Device Setup, Structured Profile & Write Permits Page
 function renderMachines() {
-  const m = state.machine;
-  const online = !!m?.online;
+  const mp = state.machines ?? { primary: state.machine?.name ?? 'superpi-mini', items: [], autoAll: false };
+  const items = mp.items?.length
+    ? mp.items
+    : [{ name: state.machine?.name ?? 'superpi-mini', primary: true, bound: true, online: !!state.machine?.online, host: state.machine?.host, folder: state.machine?.workDir, settled: { folders: [], requirements: '' }, found: null, folders: [], unrestricted: true }];
+  const primaryItem = items.find((x) => x.primary) ?? items[0];
+  const extraItems = items.filter((x) => !x.primary);
+  if (machineTab === 'exec' || (machineTab !== 'control' && !items.some((x) => x.name === machineTab))) {
+    machineTab = primaryItem.name;
+  }
+
   const groups = $('device-groups');
   const row = (id, iconHtml, title, dotClass) => {
     const b = el('button', `side-row${machineTab === id ? ' on' : ''}`, `${iconHtml}<span>${escape(title)}</span><i class="dot ${dotClass}"></i>`);
     b.type = 'button';
     b.onclick = () => {
       machineTab = id;
+      machineTestNote = null;
       renderMachines();
     };
     return b;
   };
+
+  const addBtn = el('button', 'side-row', `${MARKS.plus}<span>添加外接设备</span>`);
+  addBtn.type = 'button';
+  addBtn.onclick = () =>
+    askDialog({
+      title: '添加外接设备',
+      text: '给要接入的电脑起一个英文/数字短名称（如 macbook、win-lab），生成 24 小时一次性安装命令。外接设备默认开启写入审批保护，主执行端 Mac mini 不受限制。',
+      fields: [{ name: 'name', label: '设备名称', placeholder: '例如：macbook 或 win-lab', required: true }],
+      label: '创建并生成安装命令',
+      run: async ({ name }) => {
+        const res = await api('/api/machines', 'POST', { name: name.trim() });
+        state.machines = res.machines;
+        deviceOffers.set(res.device.name, res.offer);
+        machineTab = res.device.name;
+        renderMachines();
+      },
+    });
+
+  const autoAllLabel = el('label', 'switch-inline', `<input type="checkbox" ${mp.autoAll ? 'checked' : ''}><span>全部外接设备 Auto</span>`);
+  autoAllLabel.style.padding = '8px 10px';
+  autoAllLabel.querySelector('input').onchange = async (e) => {
+    try {
+      const res = await api('/api/permits/auto', 'PUT', { auto: e.target.checked });
+      state.permits = res;
+      state.machines.autoAll = res.auto;
+      renderMachines();
+      renderPermits();
+    } catch (err) {
+      problem(err.message);
+      e.target.checked = !e.target.checked;
+    }
+  };
+
   groups.replaceChildren(
-    el('div', 'side-title', '执行节点'),
-    row('exec', MARKS.device, m?.name ?? 'superpi-mini', online ? 'ok' : 'bad'),
+    el('div', 'side-title', '主执行端（免审批）'),
+    row(primaryItem.name, MARKS.device, primaryItem.name, primaryItem.online ? 'ok' : 'bad'),
+    el('div', 'side-title', '外接设备'),
+    ...extraItems.map((d) => row(d.name, MARKS.device, d.name, d.online ? 'ok' : d.bound ? 'bad' : 'warn')),
+    addBtn,
+    autoAllLabel,
     el('div', 'side-title', '控制平面'),
     row('control', MARKS.cloud, '云端大脑 (Control Plane)', 'ok'),
   );
 
   const body = $('device-info');
-  if (machineTab === 'exec') {
-    const facts = [
-      ['节点名称', m?.name ?? '-'],
-      ['连接方式', m?.mode === 'ssh' ? 'Tailscale SSH (@earendil-works/pi-env)' : '本地节点 (local)'],
-      ['主机地址', m?.host ?? '-'],
-      ['系统架构', m?.platform ? `${m.platform} / ${m.arch}` : '未探测'],
-      ['工作目录', m?.workDir ?? '-'],
-      ['浏览器档案', m?.browserProfileDir ?? '-'],
-      ['浏览器引擎', '@playwright/mcp (经 pi-mcp PipeTransport 按需拉起)'],
-    ];
-    const acts = el('div', 'acts');
-    const testBtn = el('button', 'primary', '测试连接');
-    testBtn.type = 'button';
-    testBtn.onclick = async () => {
-      testBtn.disabled = true;
-      machineTestNote = { text: '正在通过 pi-env 探测执行节点…', bad: false };
-      renderMachines();
-      try {
-        const res = await api('/api/machine/probe', 'POST');
-        state.machine = res.machine;
-        machineTestNote = res.machine.online
-          ? { text: `连接正常：${res.machine.platform} ${res.machine.arch} · 工作目录 ${res.machine.workDir}`, bad: false }
-          : { text: `连接失败：${res.machine.lastError ?? '节点离线'}`, bad: true };
-      } catch (err) {
-        machineTestNote = { text: `探测出错：${err.message}`, bad: true };
-      }
-      render();
-    };
-    acts.append(testBtn);
-
-    body.replaceChildren(
-      el('h1', '', `${escape(m?.name ?? '执行节点')}<span class="chip ${online ? 'ok' : 'bad'}">${online ? '在线' : '离线'}</span>`),
-      el('p', 'lead', '所有代码读写、终端 bash 命令及持久化浏览器操作均在此设备执行；云端 API 密钥零下发至本机。'),
-      el('dl', 'facts', facts.map(([k, v]) => `<dt>${k}</dt><dd>${escape(v)}</dd>`).join('')),
-      acts,
-      ...(machineTestNote ? [el('div', `task-question${machineTestNote.bad ? ' bad' : ''}`, escape(machineTestNote.text))] : []),
-    );
-  } else {
+  if (machineTab === 'control') {
     const models = state.models ?? {};
     const facts = [
       ['路由调度 (Router)', formatMind(models.router)],
       ['主执行专家 (Worker)', formatMind(models.worker)],
       ['并发子代理 (Subagent)', formatMind(models.subagent)],
       ['长期记忆 (Memory)', formatMind(models.memory)],
-      ['云端直连工具', 'DeepSeek web_search / web_fetch / ocr（API Key 仅驻留控制面内存）'],
+      ['外接设备 WS 入口', mp.wsUrl || '-'],
       ['今日花费 / 限额', `$${(state.usage?.costUsd ?? 0).toFixed(4)} / $${state.budgetUsd.toFixed(2)} USD`],
-      ['今日 Token', `输入 ${(state.usage?.inputTokens ?? 0).toLocaleString()} · 输出 ${(state.usage?.outputTokens ?? 0).toLocaleString()}`],
     ];
     body.replaceChildren(
       el('h1', '', `云端大脑<span class="chip ok">7×24 运行中</span>`),
-      el('p', 'lead', '控制面运行对话路由、Pi Durable SQLite 任务状态机、长期记忆与安全预算熔断，不运行任何高危本地 bash。'),
+      el('p', 'lead', '控制面负责对话路由、多设备调度、云端文件快照、外部设备写入审批及长期记忆；所有云端 API Key 零下发。'),
       el('dl', 'facts', facts.map(([k, v]) => `<dt>${k}</dt><dd>${escape(v)}</dd>`).join('')),
     );
+    return;
   }
+
+  const item = items.find((x) => x.name === machineTab) ?? primaryItem;
+  const nodes = [];
+  const badgeText = item.online ? '在线' : item.bound ? '离线' : '待安装';
+  const badgeClass = item.online ? 'ok' : item.bound ? 'bad' : 'warn';
+  nodes.push(
+    el(
+      'h1',
+      '',
+      `${escape(item.name)}<span class="chip ${badgeClass}">${badgeText}</span>` +
+        (item.primary ? '<span class="chip ok">主执行端 · 全权免审</span>' : '<span class="chip">外接设备 · 受写入保护</span>'),
+    ),
+    el(
+      'p',
+      'lead',
+      item.primary
+        ? '主执行端等价于云端主力机：Agent 在此享有完整权限（不弹写入审批），并托管 Playwright 浏览器与默认任务。'
+        : '外接设备通过 WebSocket + 内层 TLS 1.3 反向连回控制面。Agent 可自由读取任意文件、在工作目录与白名单目录（macOS/Linux 含 /tmp）写入；越界写或改系统会暂停等待你审批。',
+    ),
+  );
+
+  // Install command box for external devices (if unbound or freshly generated)
+  const offer = deviceOffers.get(item.name);
+  if (!item.primary && (!item.bound || offer)) {
+    const card = el('div', 'section-card');
+    card.append(el('h3', '', '<span>安装与绑定（24 小时一次性有效）</span>'));
+    if (offer) {
+      const copyLine = (label, cmd) => {
+        const wrap = el('div', '');
+        wrap.append(el('div', 'fnote', label));
+        const rowEl = el('div', 'install-cmd', `<code>${escape(cmd)}</code>`);
+        const btn = el('button', '', '复制');
+        btn.type = 'button';
+        btn.onclick = async () => {
+          await navigator.clipboard?.writeText(cmd).catch(() => {});
+          btn.textContent = '已复制';
+          setTimeout(() => (btn.textContent = '复制'), 1500);
+        };
+        rowEl.append(btn);
+        wrap.append(rowEl);
+        return wrap;
+      };
+      card.append(
+        copyLine('macOS / Linux 终端一行命令：', offer.unixCommand),
+        copyLine('Windows PowerShell 一行命令：', offer.windowsCommand),
+      );
+      const zipLink = el('a', 'file-pill', `<span class="fname">下载 Windows 备用安装包 (windows.zip)</span>`);
+      zipLink.href = offer.windowsZipUrl;
+      zipLink.style.marginTop = '8px';
+      card.append(zipLink);
+    } else {
+      const genBtn = el('button', 'primary', '生成安装命令');
+      genBtn.type = 'button';
+      genBtn.onclick = async () => {
+        const res = await api(`/api/machines/${encodeURIComponent(item.name)}/offer`, 'POST');
+        deviceOffers.set(item.name, res.offer);
+        renderMachines();
+      };
+      card.append(genBtn);
+    }
+    nodes.push(card);
+  }
+
+  // Basic facts + top actions
+  const facts = [
+    ['连接方式', item.primary ? `Tailscale SSH (${item.mode ?? 'ssh'})` : 'WebSocket 反向隧道 + mTLS 1.3'],
+    ['主机 / 系统', [item.host, item.system].filter(Boolean).join(' · ') || '待连线探测'],
+    ['工作目录', item.folder || '（连线后自动初始化）'],
+    ...(!item.primary ? [['审批模式', item.auto || mp.autoAll ? 'Auto 全放行' : '越界写/改系统需弹窗审批']] : []),
+  ];
+  nodes.push(el('dl', 'facts', facts.map(([k, v]) => `<dt>${k}</dt><dd>${escape(v)}</dd>`).join('')));
+
+  const acts = el('div', 'acts');
+  const probeBtn = el('button', 'primary', '测试连接');
+  probeBtn.type = 'button';
+  probeBtn.onclick = async () => {
+    probeBtn.disabled = true;
+    machineTestNote = { text: `正在探测 ${item.name}…`, bad: false };
+    renderMachines();
+    try {
+      const res = await api(`/api/machines/${encodeURIComponent(item.name)}/probe`, 'POST');
+      state.machines = res.machines;
+      machineTestNote = res.result.online
+        ? { text: `连接正常：${res.result.platform ?? ''} ${res.result.arch ?? ''}`, bad: false }
+        : { text: '当前离线', bad: true };
+    } catch (err) {
+      machineTestNote = { text: err.message, bad: true };
+    }
+    renderMachines();
+  };
+  acts.append(probeBtn);
+
+  if (item.online) {
+    const checkBtn = el('button', '', '一键环境体检');
+    checkBtn.type = 'button';
+    checkBtn.onclick = async () => {
+      checkBtn.disabled = true;
+      try {
+        await api(`/api/machines/${encodeURIComponent(item.name)}/check`, 'POST');
+        machineTestNote = { text: '已启动后台只读环境体检，完成后会自动刷新体检报告。', bad: false };
+      } catch (err) {
+        machineTestNote = { text: err.message, bad: true };
+      }
+      renderMachines();
+    };
+    const moveBtn = el('button', '', '更换工作目录');
+    moveBtn.type = 'button';
+    moveBtn.onclick = () =>
+      openFolderBrowser(item.name, item.folder || '~', `选择 ${item.name} 的工作目录`, async (chosen) => {
+        const res = await api(`/api/machines/${encodeURIComponent(item.name)}/folder`, 'PUT', { folder: chosen });
+        state.machines = res.machines;
+        renderMachines();
+      });
+    acts.append(checkBtn, moveBtn);
+  }
+
+  if (!item.primary) {
+    const reofferBtn = el('button', '', '重新获取安装命令');
+    reofferBtn.type = 'button';
+    reofferBtn.onclick = async () => {
+      const res = await api(`/api/machines/${encodeURIComponent(item.name)}/offer`, 'POST');
+      deviceOffers.set(item.name, res.offer);
+      renderMachines();
+    };
+    const devAuto = el('label', 'switch-inline', `<input type="checkbox" ${item.auto ? 'checked' : ''}><span>此设备 Auto</span>`);
+    devAuto.querySelector('input').onchange = async (e) => {
+      try {
+        const res = await api(`/api/permits/${encodeURIComponent(item.name)}`, 'PUT', { auto: e.target.checked });
+        state.permits = res.permits;
+        state.machines = res.machines;
+        renderMachines();
+        renderPermits();
+      } catch (err) {
+        problem(err.message);
+        e.target.checked = !e.target.checked;
+      }
+    };
+    const delBtn = el('button', 'danger', '删除设备');
+    delBtn.type = 'button';
+    delBtn.onclick = () =>
+      askDialog({
+        title: `删除设备「${item.name}」`,
+        text: '删除后该设备立即断开且旧密钥永久作废。',
+        label: '删除',
+        danger: true,
+        run: async () => {
+          const res = await api(`/api/machines/${encodeURIComponent(item.name)}`, 'DELETE');
+          state.machines = res.machines;
+          deviceOffers.delete(item.name);
+          machineTab = primaryItem.name;
+          renderMachines();
+        },
+      });
+    acts.append(reofferBtn, devAuto, delBtn);
+  }
+  nodes.push(acts);
+  if (machineTestNote) {
+    nodes.push(el('div', `task-question${machineTestNote.bad ? ' bad' : ''}`, escape(machineTestNote.text)));
+  }
+
+  // Unified Noted Folders & Write-Allowlist Section
+  const folderCard = el('div', 'section-card');
+  const folderHead = el('h3', '', `<span>${item.primary ? '重点目录与说明' : '重点目录与可写权限'}</span>`);
+  const addFolderBtn = el('button', '', '+ 添加目录');
+  addFolderBtn.type = 'button';
+  addFolderBtn.onclick = () => {
+    const commitFolder = async (folderPath) => {
+      const note = window.prompt(`为 ${folderPath} 添加一句说明（可留空）：`, '') ?? '';
+      const curNoted = [...(item.settled?.folders ?? [])];
+      if (!curNoted.some((f) => f.path === folderPath)) curNoted.push({ path: folderPath, note: note.trim() });
+      const res = await api(`/api/machines/${encodeURIComponent(item.name)}/settle`, 'PUT', { folders: curNoted });
+      state.machines = res.machines;
+      renderMachines();
+    };
+    if (item.online) openFolderBrowser(item.name, item.folder || '~', `在 ${item.name} 上选择重点目录`, commitFolder);
+    else {
+      const p = window.prompt('输入该设备上的绝对路径：');
+      if (p?.trim()) void commitFolder(p.trim());
+    }
+  };
+  folderHead.append(addFolderBtn);
+  folderCard.append(folderHead);
+
+  const flist = el('div', 'folder-list');
+  const rows = item.folders ?? [];
+  if (!rows.length) {
+    flist.append(el('div', 'fnote', '暂无额外目录。添加后，体检 Agent 会自动扫描目录内容并告诉 Worker。'));
+  } else {
+    for (const f of rows) {
+      const rEl = el('div', 'folder-row');
+      const left = el(
+        'div',
+        '',
+        `<div class="fpath">${escape(f.path)}</div>` +
+          (f.note ? `<div class="fnote">${escape(f.note)}</div>` : '') +
+          (f.inside ? `<div class="fnote">已位于免审批目录 ${escape(f.inside)} 内</div>` : ''),
+      );
+      const ctrl = el('div', 'fctrl');
+      if (!item.primary && !f.inside) {
+        const sw = el('label', 'switch-inline', `<input type="checkbox" ${f.write ? 'checked' : ''}><span>可直接写</span>`);
+        sw.querySelector('input').onchange = async (e) => {
+          const curAllowed = (item.folders ?? []).filter((x) => x.write).map((x) => x.path);
+          const next = e.target.checked ? [...new Set([...curAllowed, f.path])] : curAllowed.filter((p) => p !== f.path);
+          try {
+            const res = await api(`/api/permits/${encodeURIComponent(item.name)}`, 'PUT', { folders: next });
+            state.permits = res.permits;
+            state.machines = res.machines;
+            renderMachines();
+          } catch (err) {
+            problem(err.message);
+            e.target.checked = !e.target.checked;
+          }
+        };
+        ctrl.append(sw);
+      }
+      const rmBtn = el('button', 'link danger', '移除');
+      rmBtn.type = 'button';
+      rmBtn.onclick = async () => {
+        const nextNoted = (item.settled?.folders ?? []).filter((x) => x.path !== f.path);
+        const res = await api(`/api/machines/${encodeURIComponent(item.name)}/settle`, 'PUT', { folders: nextNoted });
+        state.machines = res.machines;
+        if (!item.primary && f.write) {
+          const curAllowed = (item.folders ?? []).filter((x) => x.write && x.path !== f.path).map((x) => x.path);
+          const pRes = await api(`/api/permits/${encodeURIComponent(item.name)}`, 'PUT', { folders: curAllowed });
+          state.permits = pRes.permits;
+          state.machines = pRes.machines;
+        }
+        renderMachines();
+      };
+      ctrl.append(rmBtn);
+      rEl.append(left, ctrl);
+      flist.append(rEl);
+    }
+  }
+  folderCard.append(flist);
+  nodes.push(folderCard);
+
+  // Requirements editor
+  const reqCard = el('div', 'section-card');
+  reqCard.append(el('h3', '', '<span>给在这台机器上干活的 Agent 的约束与要求</span>'));
+  const ta = el('textarea', 'req-textarea');
+  ta.placeholder = '例如：不要修改 ~/Documents 下的原始财务表；Python 环境优先用 conda env ml。';
+  ta.value = item.settled?.requirements ?? '';
+  const saveReqBtn = el('button', '', '保存要求');
+  saveReqBtn.type = 'button';
+  saveReqBtn.style.marginTop = '8px';
+  saveReqBtn.onclick = async () => {
+    saveReqBtn.disabled = true;
+    try {
+      const res = await api(`/api/machines/${encodeURIComponent(item.name)}/settle`, 'PUT', { requirements: ta.value });
+      state.machines = res.machines;
+      saveReqBtn.textContent = '已保存';
+      setTimeout(() => { saveReqBtn.textContent = '保存要求'; saveReqBtn.disabled = false; }, 1200);
+    } catch (err) {
+      problem(err.message);
+      saveReqBtn.disabled = false;
+    }
+  };
+  reqCard.append(ta, saveReqBtn);
+  nodes.push(reqCard);
+
+  // Read-only environment look report
+  const foundCard = el('div', 'section-card');
+  foundCard.append(
+    el('h3', '', `<span>环境体检档案</span><span class="fnote">${item.found?.at ? `更新于 ${item.found.at.slice(0, 16).replace('T', ' ')}` : '尚未体检'}</span>`),
+    el('pre', 'found-pre', escape(item.found?.text ?? '点击上方「一键环境体检」，Agent 会以只读方式摸清本机硬件、软件版本与重点目录内容，并自动注入后续任务上下文。')),
+  );
+  nodes.push(foundCard);
+
+  body.replaceChildren(...nodes);
 }
 
 // Control Plane, Budget & Lock Drawer
@@ -1518,7 +2017,7 @@ function connectEvents() {
     } else if (data.type === 'usage') {
       state.usage = data.usage;
       if (panel === 'account' || panel === 'machines') render();
-    } else if (data.type === 'memory_updated') {
+    } else if (data.type === 'memory_updated' || data.type === 'machines_updated' || data.type === 'permits_updated') {
       void refreshState();
     }
   };
@@ -1531,11 +2030,14 @@ async function refreshState() {
   state.projects = new Map((s.projects ?? []).map((p) => [p.id, p]));
   state.memory = s.memory ?? { profile: null, notes: [], records: [] };
   state.machine = s.machine ?? null;
+  state.machines = s.machines ?? state.machines;
+  state.permits = s.permits ?? state.permits;
   state.usage = s.usage ?? state.usage;
   state.budgetUsd = s.budgetUsd ?? 5;
   state.models = s.models ?? {};
   state.loaded = true;
   render();
+  renderPermits();
 }
 
 // Sign-in form handling

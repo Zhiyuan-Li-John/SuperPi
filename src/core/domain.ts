@@ -35,6 +35,12 @@ export type Ticket = {
 
 export type MessageKind = 'chat' | 'ack' | 'result' | 'problem' | 'attention' | 'progress';
 
+export type FileAttachment = {
+  id: string;
+  name: string;
+  size: number;
+};
+
 export type ChatMessage = {
   id: string;
   scope: string; // 'main' or ticketId
@@ -43,6 +49,7 @@ export type ChatMessage = {
   ticketId: string | null;
   replyTo: string | null;
   text: string;
+  files?: FileAttachment[];
   createdAt: string;
 };
 
@@ -71,4 +78,6 @@ export type RuntimeEvent =
   | { type: 'project_deleted'; id: string }
   | { type: 'activity'; activity: AgentActivity }
   | { type: 'memory_updated' }
+  | { type: 'machines_updated' }
+  | { type: 'permits_updated' }
   | { type: 'usage'; usage: DailyUsage };

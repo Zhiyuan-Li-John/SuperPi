@@ -2,7 +2,7 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { ChatMessage, DailyUsage, MessageKind, Project, RuntimeEvent, Ticket, TicketStatus } from './domain.ts';
+import type { ChatMessage, DailyUsage, FileAttachment, MessageKind, Project, RuntimeEvent, Ticket, TicketStatus } from './domain.ts';
 
 type Listener = (event: RuntimeEvent) => void;
 
@@ -76,6 +76,7 @@ export class SuperPiEngine {
     `);
 
     this.#ensureColumn('messages', 'reply_to', 'TEXT');
+    this.#ensureColumn('messages', 'files_json', 'TEXT');
     this.#ensureColumn('tickets', 'origin_message_id', 'TEXT');
   }
 
@@ -321,7 +322,9 @@ export class SuperPiEngine {
     ticketId?: string | null;
     replyTo?: string | null;
     text: string;
+    files?: FileAttachment[];
   }): ChatMessage {
+    const files = input.files?.length ? input.files : undefined;
     const message: ChatMessage = {
       id: randomUUID().replaceAll('-', '').slice(0, 16),
       scope: input.scope,
@@ -330,12 +333,13 @@ export class SuperPiEngine {
       ticketId: input.ticketId ?? null,
       replyTo: input.replyTo ?? null,
       text: input.text,
+      ...(files ? { files } : {}),
       createdAt: new Date().toISOString(),
     };
     this.#db
       .prepare(
-        `INSERT INTO messages (id, scope, role, kind, ticket_id, reply_to, text, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO messages (id, scope, role, kind, ticket_id, reply_to, text, files_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         message.id,
@@ -345,6 +349,7 @@ export class SuperPiEngine {
         message.ticketId,
         message.replyTo,
         message.text,
+        files ? JSON.stringify(files) : null,
         message.createdAt,
       );
     this.emit({ type: 'message', message });
@@ -380,6 +385,15 @@ export class SuperPiEngine {
   }
 
   #mapMessage(r: Record<string, unknown>): ChatMessage {
+    let files: FileAttachment[] | undefined;
+    if (typeof r.files_json === 'string' && r.files_json) {
+      try {
+        const parsed = JSON.parse(r.files_json);
+        if (Array.isArray(parsed) && parsed.length) files = parsed as FileAttachment[];
+      } catch {
+        files = undefined;
+      }
+    }
     return {
       id: String(r.id),
       scope: String(r.scope),
@@ -388,6 +402,7 @@ export class SuperPiEngine {
       ticketId: r.ticket_id == null ? null : String(r.ticket_id),
       replyTo: r.reply_to == null ? null : String(r.reply_to),
       text: String(r.text),
+      ...(files ? { files } : {}),
       createdAt: String(r.created_at),
     };
   }

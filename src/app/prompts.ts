@@ -5,6 +5,7 @@ const load = (name: string): string =>
 
 export const ROUTER_PROMPT = load('router');
 export const WORKER_PROMPT = load('worker');
+export const DEVICE_CHECK_PROMPT = load('device-check');
 
 export const MEMORY_PROMPTS = {
   read: load('memory/read'),

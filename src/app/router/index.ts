@@ -18,11 +18,11 @@ import {
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
 import { arr, int, obj, opt, str } from '@earendil-works/pi-schema';
 import type { AppConfig, Mind } from '../../config/env.ts';
-import type { Ticket } from '../../core/domain.ts';
+import type { FileAttachment, Ticket } from '../../core/domain.ts';
 import type { SuperPiEngine } from '../../core/engine.ts';
 import type { MemoryManager } from '../../core/memory/recall.ts';
 import type { SafetyPolicy } from '../../core/policy.ts';
-import type { ExecutionHost } from '../../env/protocol.ts';
+import type { MachineRegistry } from '../../env/machines.ts';
 import { ROUTER_PROMPT } from '../prompts.ts';
 import type { WorkerManager } from '../worker/index.ts';
 
@@ -68,10 +68,16 @@ function sumUsageState(state: UsageState): { costUsd: number; inputTokens: numbe
   return { costUsd, inputTokens, outputTokens };
 }
 
-export function formatTicketNotice(ticketId: string, kind: 'result' | 'question' | 'failed', text: string): string {
+export function formatTicketNotice(
+  ticketId: string,
+  kind: 'result' | 'question' | 'failed',
+  text: string,
+  files?: readonly FileAttachment[],
+): string {
   const flat = text.replace(/\s+/g, ' ').trim();
   const clipped = flat.length > NOTICE_PREVIEW_CHARS ? `${flat.slice(0, NOTICE_PREVIEW_CHARS)}…` : flat;
-  return `[ticket ${ticketId} | ${kind}] told the person: ${clipped}`;
+  const fileNote = files?.length ? ` [files: ${files.map((f) => f.name).join(', ')}]` : '';
+  return `[ticket ${ticketId} | ${kind}] told the person: ${clipped}${fileNote}`;
 }
 
 export function formatTicketRemoved(ticketId: string): string {
@@ -83,7 +89,7 @@ export class SuperPiRouter {
   readonly #engine: SuperPiEngine;
   readonly #models: Models;
   readonly #mind: Mind;
-  readonly #host: ExecutionHost;
+  readonly #machines: MachineRegistry;
   readonly #memory: MemoryManager;
   readonly #policy: SafetyPolicy;
   readonly #workers: WorkerManager;
@@ -96,13 +102,14 @@ export class SuperPiRouter {
   #activeProjectId: string | null = null;
   #activeUserMessageId: string | null = null;
   #activeUserText = '';
+  #activeUserFiles: FileAttachment[] = [];
 
   constructor(options: {
     config: AppConfig;
     engine: SuperPiEngine;
     models: Models;
     mind: Mind;
-    host: ExecutionHost;
+    machines: MachineRegistry;
     memory: MemoryManager;
     policy: SafetyPolicy;
     workers: WorkerManager;
@@ -111,7 +118,7 @@ export class SuperPiRouter {
     this.#engine = options.engine;
     this.#models = options.models;
     this.#mind = options.mind;
-    this.#host = options.host;
+    this.#machines = options.machines;
     this.#memory = options.memory;
     this.#policy = options.policy;
     this.#workers = options.workers;
@@ -187,29 +194,42 @@ export class SuperPiRouter {
   }
 
   /** Serializes inbound user Router turns so decisions never race. */
-  handleUserMessage(text: string, projectId?: string | null): Promise<void> {
+  handleUserMessage(text: string, projectId?: string | null, files: FileAttachment[] = []): Promise<void> {
     const trimmed = text.trim();
-    if (!trimmed) return Promise.resolve();
+    if (!trimmed && !files.length) return Promise.resolve();
+    const effectiveText = trimmed || `发送了 ${files.length} 个文件：${files.map((f) => f.name).join('、')}`;
     const project = projectId ? this.#engine.getProject(projectId) : undefined;
     const scope = project ? `project:${project.id}` : 'main';
-    const userMsg = this.#engine.addMessage({ scope, role: 'user', kind: 'chat', text: trimmed });
+    const userMsg = this.#engine.addMessage({
+      scope,
+      role: 'user',
+      kind: 'chat',
+      text: effectiveText,
+      ...(files.length ? { files } : {}),
+    });
     const card = JSON.stringify({
       kind: 'user_message',
       message_id: userMsg.id,
-      text: trimmed,
+      text: effectiveText,
+      ...(files.length ? { files: files.map((f) => ({ name: f.name, size: f.size })) } : {}),
       ...(project ? { project: { id: project.id, name: project.name, folder: project.folder } } : {}),
     });
-    return this.#enqueue(card, trimmed, scope, project?.id ?? null, userMsg.id);
+    return this.#enqueue(card, effectiveText, scope, project?.id ?? null, userMsg.id, files);
   }
 
   /**
    * Records a compact 1-line note of what a Worker delivered directly to the user,
    * using Pi Durable's `type: 'write'` submission — ZERO LLM calls, ZERO latency.
    */
-  recordTicketNotice(ticket: Ticket, kind: 'result' | 'question' | 'failed', text: string): void {
+  recordTicketNotice(
+    ticket: Ticket,
+    kind: 'result' | 'question' | 'failed',
+    text: string,
+    files?: readonly FileAttachment[],
+  ): void {
     const root = this.#root;
     if (!root) return;
-    const note = formatTicketNotice(ticket.id, kind, text);
+    const note = formatTicketNotice(ticket.id, kind, text, files);
     const requestId = `told:${ticket.id}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`;
     void root
       .submit(
@@ -253,9 +273,10 @@ export class SuperPiRouter {
     scope = 'main',
     projectId: string | null = null,
     userMessageId: string | null = null,
+    files: FileAttachment[] = [],
   ): Promise<void> {
     const next = this.#queue
-      .then(() => this.#runTurn(prompt, rawUserText, scope, projectId, userMessageId))
+      .then(() => this.#runTurn(prompt, rawUserText, scope, projectId, userMessageId, files))
       .catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
         this.#engine.addMessage({ scope, role: 'system', kind: 'problem', text: `Router error: ${msg}` });
@@ -270,6 +291,7 @@ export class SuperPiRouter {
     scope = 'main',
     projectId: string | null = null,
     userMessageId: string | null = null,
+    files: FileAttachment[] = [],
   ): Promise<void> {
     if (!this.#root) throw new Error('Router not initialized.');
     const budget = this.#policy.checkBudget(this.#engine.getDailyUsage());
@@ -283,6 +305,7 @@ export class SuperPiRouter {
     this.#activeProjectId = projectId;
     this.#activeUserMessageId = userMessageId;
     this.#activeUserText = rawUserText;
+    this.#activeUserFiles = files;
     this.#engine.emit({ type: 'activity', activity: { session: scope === 'main' ? 'router' : scope, working: true } });
     const usageBefore = this.#harness ? sumUsageState(await this.#harness.usage(CONTEXT)) : undefined;
     try {
@@ -335,7 +358,15 @@ export class SuperPiRouter {
     const listed = [...active, ...endedRecent.slice(0, room)].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     const omitted = allTickets.length - listed.length;
 
-    const machine = this.#host.lastStatus();
+    const places = this.#machines.places();
+    const machineLines = places.map((p) => {
+      const firstLine = p.found?.split('\n').find((l) => l.trim())?.trim();
+      const folderBrief = p.folders?.length
+        ? ` | folders: ${p.folders.map((f) => `${f.path}${f.note ? `(${f.note.slice(0, 30)})` : ''}`).join(', ')}`
+        : '';
+      return `- ${p.machine} (${p.primary ? 'primary, ' : ''}${p.online ? 'online' : 'offline'}${p.system ? `, ${p.system}` : ''}, cwd=${p.folder})${firstLine ? ` — ${firstLine.slice(0, 120)}` : ''}${folderBrief}`;
+    });
+
     const taskLines = listed.length
       ? listed.map(
           (t) =>
@@ -349,7 +380,9 @@ export class SuperPiRouter {
 
     return [
       '<standing>',
-      `<machine>\n${this.#host.machineName} (${machine.online ? 'online' : 'offline'}, mode=${this.#host.mode}, cwd=${this.#host.defaultWorkDir})\n</machine>`,
+      '<machines>',
+      ...machineLines,
+      '</machines>',
       '<tasks>',
       ...taskLines,
       '</tasks>',
@@ -370,6 +403,13 @@ export class SuperPiRouter {
         kind: str({ description: 'One of: answer | accept | attach | stop | retry' }),
         text: opt(str({ minLength: 1, maxLength: 20_000, description: 'answer: visible reply sent directly to the person.' })),
         title: opt(str({ minLength: 1, maxLength: 120, description: 'accept: concise task label.' })),
+        machine: opt(
+          str({
+            minLength: 1,
+            maxLength: 64,
+            description: 'accept: optional machine name from <machines> when the person explicitly targets a specific device.',
+          }),
+        ),
         acknowledgement: opt(
           str({
             minLength: 1,
@@ -390,7 +430,7 @@ export class SuperPiRouter {
           }),
         ),
       }),
-      execute: async ({ kind, text, title, acknowledgement, ticket_id, references, note }) => {
+      execute: async ({ kind, text, title, machine, acknowledgement, ticket_id, references, note }) => {
         const routeKind = kind.trim();
         if (routeKind === 'answer') {
           const reply = text?.trim();
@@ -427,14 +467,30 @@ export class SuperPiRouter {
             }
           }
           const project = this.#activeProjectId ? this.#engine.getProject(this.#activeProjectId) : undefined;
-          const folder = project ? project.folder : this.#host.defaultWorkDir;
+          const requestedMachine = machine?.trim();
+          const chosenPlace = requestedMachine
+            ? this.#machines.places().find((p) => p.machine === requestedMachine)
+            : this.#machines.main;
+          if (requestedMachine && !chosenPlace) {
+            return {
+              output: [
+                {
+                  type: 'text',
+                  text: `Refused: machine "${requestedMachine}" not found. Available: ${this.#machines.places().map((p) => p.machine).join(', ')}.`,
+                },
+              ],
+              isError: true,
+            };
+          }
+          const targetMachine = chosenPlace!.machine;
+          const folder = project ? project.folder : chosenPlace!.folder;
           const ticket = this.#engine.createTicket({
             title: cleanTitle,
             prompt: this.#activeUserText,
             projectId: project?.id ?? null,
             parentIds: refIds,
             originMessageId: this.#activeUserMessageId,
-            machine: this.#host.machineName,
+            machine: targetMachine,
             folder,
           });
           this.#engine.addMessage({
@@ -444,6 +500,7 @@ export class SuperPiRouter {
             ticketId: ticket.id,
             replyTo: this.#activeUserMessageId,
             text: this.#activeUserText,
+            ...(this.#activeUserFiles.length ? { files: this.#activeUserFiles } : {}),
           });
           this.#engine.addMessage({
             scope: this.#activeScope,
@@ -455,6 +512,7 @@ export class SuperPiRouter {
           });
           void this.#workers.launch(ticket.id, {
             ...(note?.trim() ? { note: note.trim() } : {}),
+            ...(this.#activeUserFiles.length ? { files: this.#activeUserFiles } : {}),
             replyToMessageId: this.#activeUserMessageId,
             direct: false,
           });
@@ -490,6 +548,7 @@ export class SuperPiRouter {
             ticketId: ticket.id,
             replyTo: this.#activeUserMessageId,
             text: this.#activeUserText,
+            ...(this.#activeUserFiles.length ? { files: this.#activeUserFiles } : {}),
           });
           this.#engine.addMessage({
             scope: this.#activeScope,
@@ -502,6 +561,7 @@ export class SuperPiRouter {
           void this.#workers.launch(ticket.id, {
             followUp: this.#activeUserText,
             ...(note?.trim() ? { note: note.trim() } : {}),
+            ...(this.#activeUserFiles.length ? { files: this.#activeUserFiles } : {}),
             replyToMessageId: this.#activeUserMessageId,
             direct: false,
           });
