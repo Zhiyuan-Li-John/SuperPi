@@ -1,477 +1,270 @@
-import { chmodSync, mkdirSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
-import { dirname } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
-import type { ChatMessage, DailyUsage, FileAttachment, MessageKind, Project, RuntimeEvent, Ticket, TicketStatus } from './domain.ts';
+/** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
+import { UserError } from './errors.ts'
+import { isoTime, liveTicket } from './model.ts'
+import type { ChannelRef, Decision, PolicyEffect, ThreadRef, Ticket, Trigger } from './model.ts'
+import type { Candidate, Repositories } from './ports.ts'
+import type { EngineOptions } from './part.ts'
+import { Assignments, type WorkerReport } from './assignments.ts'
+import { Evals, type Outcome } from './evals.ts'
+import { Intake, type ReceiveResult } from './intake.ts'
+import { Replies, type Reply, type ReplyRequest } from './replies.ts'
+import { Tickets } from './tickets.ts'
 
-type Listener = (event: RuntimeEvent) => void;
-
-const todayUtc = () => new Date().toISOString().slice(0, 10);
+export type { EngineOptions } from './part.ts'
+export type { WorkerReport } from './assignments.ts'
+export type { Outcome } from './evals.ts'
+export type { ReceiveResult } from './intake.ts'
+export type { Reply, ReplyRequest } from './replies.ts'
 
 /**
- * Minimalist single-user durable Engine backed by one SQLite database (`engine.sqlite`).
- * Owns all writes to Projects, Tickets, ChatMessages, and DailyUsage, and broadcasts
- * real-time events to SSE subscribers and background workers.
+ * Single transactional entry point for mutating Triggers, Threads, Decisions, Tickets, and Assignments.
+ * Coordinates Intake, Evals, Tickets, Assignments, and Replies inside synchronous repository transactions while queuing side
+ * effects through ports. Callers receive role-scoped `Pick` interfaces rather than the full engine.
  */
-export class SuperPiEngine {
-  readonly #db: DatabaseSync;
-  readonly #listeners = new Set<Listener>();
-
-  constructor(dbPath: string) {
-    mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
-    this.#db = new DatabaseSync(dbPath);
-    try {
-      chmodSync(dbPath, 0o600);
-    } catch {
-      // Ignore on filesystems without POSIX chmod
-    }
-    this.#db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = FULL;
-
-      CREATE TABLE IF NOT EXISTS projects (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL UNIQUE,
-        description TEXT NOT NULL DEFAULT '',
-        folder TEXT NOT NULL,
-        summary TEXT NOT NULL DEFAULT '',
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS tickets (
-        id TEXT PRIMARY KEY,
-        title TEXT NOT NULL,
-        prompt TEXT NOT NULL,
-        status TEXT NOT NULL,
-        project_id TEXT,
-        parent_ids TEXT NOT NULL DEFAULT '[]',
-        machine TEXT NOT NULL,
-        folder TEXT NOT NULL,
-        summary TEXT NOT NULL DEFAULT '',
-        human_question TEXT,
-        error TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_tickets_updated ON tickets(updated_at DESC);
-
-      CREATE TABLE IF NOT EXISTS messages (
-        id TEXT PRIMARY KEY,
-        scope TEXT NOT NULL,
-        role TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        ticket_id TEXT,
-        text TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_messages_scope ON messages(scope, created_at ASC);
-
-      CREATE TABLE IF NOT EXISTS usage_daily (
-        day TEXT PRIMARY KEY,
-        cost_usd REAL NOT NULL DEFAULT 0,
-        input_tokens INTEGER NOT NULL DEFAULT 0,
-        output_tokens INTEGER NOT NULL DEFAULT 0
-      );
-    `);
-
-    this.#ensureColumn('messages', 'reply_to', 'TEXT');
-    this.#ensureColumn('messages', 'files_json', 'TEXT');
-    this.#ensureColumn('tickets', 'origin_message_id', 'TEXT');
+export class Engine {
+  private readonly repo: Repositories
+  private readonly replies: Replies
+  private readonly tickets: Tickets
+  private readonly assignments: Assignments
+  private readonly evals: Evals
+  private readonly intake: Intake
+  private readonly options: EngineOptions
+  constructor(options: EngineOptions) {
+    this.options = options
+    this.repo = options.repo
+    this.replies = new Replies(options)
+    this.tickets = new Tickets(options, this.replies)
+    this.assignments = new Assignments(options, this.tickets, this.replies)
+    this.evals = new Evals(options, this.tickets)
+    this.intake = new Intake(options, this.tickets)
   }
 
-  #ensureColumn(table: string, column: string, type: string): void {
-    const cols = this.#db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
-    if (!cols.some((c) => c.name === column)) {
-      this.#db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
-    }
-  }
-
-  close(): void {
-    this.#db.close();
-  }
-
-  subscribe(listener: Listener): () => void {
-    this.#listeners.add(listener);
-    return () => this.#listeners.delete(listener);
-  }
-
-  emit(event: RuntimeEvent): void {
-    for (const listener of this.#listeners) {
-      try {
-        listener(event);
-      } catch {
-        // Never let a broken UI subscriber stall the engine
-      }
-    }
-  }
-
-  // --- Projects ---
-
-  createProject(input: { name: string; description?: string; folder: string }): Project {
-    const name = input.name.trim();
-    if (!name || name.length > 60) throw new Error('Project name must be 1-60 characters.');
-    const now = new Date().toISOString();
-    const project: Project = {
-      id: randomUUID().replaceAll('-', '').slice(0, 12),
-      name,
-      description: (input.description ?? '').trim(),
-      folder: input.folder,
-      summary: '',
-      createdAt: now,
-      updatedAt: now,
-    };
-    this.#db
-      .prepare(
-        `INSERT INTO projects (id, name, description, folder, summary, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(project.id, project.name, project.description, project.folder, project.summary, project.createdAt, project.updatedAt);
-    this.emit({ type: 'project', project });
-    return project;
-  }
-
-  getProject(idOrName: string): Project | undefined {
-    const row = this.#db
-      .prepare('SELECT * FROM projects WHERE id = ? OR lower(name) = lower(?)')
-      .get(idOrName, idOrName) as Record<string, unknown> | undefined;
-    return row ? this.#mapProject(row) : undefined;
-  }
-
-  listProjects(): Project[] {
-    const rows = this.#db.prepare('SELECT * FROM projects ORDER BY updated_at DESC').all() as Record<string, unknown>[];
-    return rows.map((r) => this.#mapProject(r));
-  }
-
-  updateProject(id: string, patch: { description?: string; summary?: string }): Project | undefined {
-    const existing = this.getProject(id);
-    if (!existing) return undefined;
-    const updated: Project = {
-      ...existing,
-      description: patch.description !== undefined ? patch.description : existing.description,
-      summary: patch.summary !== undefined ? patch.summary : existing.summary,
-      updatedAt: new Date().toISOString(),
-    };
-    this.#db
-      .prepare('UPDATE projects SET description = ?, summary = ?, updated_at = ? WHERE id = ?')
-      .run(updated.description, updated.summary, updated.updatedAt, updated.id);
-    this.emit({ type: 'project', project: updated });
-    return updated;
-  }
-
-  deleteProject(id: string): boolean {
-    const existing = this.getProject(id);
-    if (!existing) return false;
-    this.#db.prepare('DELETE FROM messages WHERE scope = ?').run(`project:${existing.id}`);
-    this.#db.prepare('UPDATE tickets SET project_id = NULL WHERE project_id = ?').run(existing.id);
-    this.#db.prepare('DELETE FROM projects WHERE id = ?').run(existing.id);
-    this.emit({ type: 'project_deleted', id: existing.id });
-    return true;
-  }
-
-  // --- Tickets ---
-
-  createTicket(input: {
-    title: string;
-    prompt: string;
-    projectId?: string | null;
-    parentIds?: string[];
-    originMessageId?: string | null;
-    machine: string;
-    folder: string;
-  }): Ticket {
-    const now = new Date().toISOString();
-    const ticket: Ticket = {
-      id: randomUUID().replaceAll('-', '').slice(0, 12),
-      title: input.title.trim().slice(0, 120) || 'Untitled Task',
-      prompt: input.prompt.trim(),
-      status: 'queued',
-      projectId: input.projectId ?? null,
-      parentIds: input.parentIds ?? [],
-      originMessageId: input.originMessageId ?? null,
-      machine: input.machine,
-      folder: input.folder,
-      summary: '',
-      humanQuestion: null,
-      error: null,
-      createdAt: now,
-      updatedAt: now,
-    };
-    this.#db
-      .prepare(
-        `INSERT INTO tickets
-         (id, title, prompt, status, project_id, parent_ids, origin_message_id, machine, folder, summary, human_question, error, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        ticket.id,
-        ticket.title,
-        ticket.prompt,
-        ticket.status,
-        ticket.projectId,
-        JSON.stringify(ticket.parentIds),
-        ticket.originMessageId,
-        ticket.machine,
-        ticket.folder,
-        ticket.summary,
-        ticket.humanQuestion,
-        ticket.error,
-        ticket.createdAt,
-        ticket.updatedAt,
-      );
-    this.emit({ type: 'ticket', ticket });
-    return ticket;
-  }
-
-  getTicket(id: string): Ticket | undefined {
-    const row = this.#db.prepare('SELECT * FROM tickets WHERE id = ?').get(id) as Record<string, unknown> | undefined;
-    return row ? this.#mapTicket(row) : undefined;
-  }
-
-  listTickets(limit = 100): Ticket[] {
-    const rows = this.#db
-      .prepare('SELECT * FROM tickets ORDER BY updated_at DESC LIMIT ?')
-      .all(limit) as Record<string, unknown>[];
-    return rows.map((r) => this.#mapTicket(r));
-  }
-
-  listActiveTickets(): Ticket[] {
-    const rows = this.#db
-      .prepare("SELECT * FROM tickets WHERE status IN ('queued', 'working', 'waiting_human') ORDER BY created_at ASC")
-      .all() as Record<string, unknown>[];
-    return rows.map((r) => this.#mapTicket(r));
-  }
-
-  updateTicket(
-    id: string,
-    patch: Partial<Pick<Ticket, 'status' | 'summary' | 'humanQuestion' | 'error' | 'title'>>,
-  ): Ticket | undefined {
-    const existing = this.getTicket(id);
-    if (!existing) return undefined;
-    const updated: Ticket = {
-      ...existing,
-      status: (patch.status ?? existing.status) as TicketStatus,
-      title: patch.title ?? existing.title,
-      summary: patch.summary !== undefined ? patch.summary : existing.summary,
-      humanQuestion: patch.humanQuestion !== undefined ? patch.humanQuestion : existing.humanQuestion,
-      error: patch.error !== undefined ? patch.error : existing.error,
-      updatedAt: new Date().toISOString(),
-    };
-    this.#db
-      .prepare(
-        `UPDATE tickets
-         SET title = ?, status = ?, summary = ?, human_question = ?, error = ?, updated_at = ?
-         WHERE id = ?`,
-      )
-      .run(updated.title, updated.status, updated.summary, updated.humanQuestion, updated.error, updated.updatedAt, updated.id);
-    this.emit({ type: 'ticket', ticket: updated });
-    return updated;
-  }
-
-  deleteTicket(id: string): boolean {
-    const existing = this.getTicket(id);
-    if (!existing) return false;
-    const linked = this.#db
-      .prepare('SELECT id, reply_to FROM messages WHERE scope = ? OR ticket_id = ?')
-      .all(existing.id, existing.id) as { id: string; reply_to: string | null }[];
-    const candidateOriginIds = [
-      ...new Set([
-        ...(existing.originMessageId ? [existing.originMessageId] : []),
-        ...linked.map((r) => r.reply_to).filter((v): v is string => Boolean(v)),
-      ]),
-    ];
-    const originIdsToDelete = candidateOriginIds.filter((msgId) => {
-      const usedByOtherTicket = Boolean(
-        this.#db
-          .prepare('SELECT 1 FROM tickets WHERE origin_message_id = ? AND id != ? LIMIT 1')
-          .get(msgId, existing.id),
-      );
-      if (usedByOtherTicket) return false;
-      const usedByOtherMessage = Boolean(
-        this.#db
-          .prepare('SELECT 1 FROM messages WHERE reply_to = ? AND scope != ? AND (ticket_id IS NULL OR ticket_id != ?) LIMIT 1')
-          .get(msgId, existing.id, existing.id),
-      );
-      return !usedByOtherMessage;
-    });
-    const deletedMessageIds = [...new Set([...linked.map((r) => r.id), ...originIdsToDelete])];
-
-    this.#db.exec('BEGIN IMMEDIATE');
-    try {
-      this.#db.prepare('DELETE FROM messages WHERE scope = ? OR ticket_id = ?').run(existing.id, existing.id);
-      for (const msgId of originIdsToDelete) {
-        this.#db.prepare('DELETE FROM messages WHERE id = ?').run(msgId);
-      }
-      this.#db.prepare('DELETE FROM tickets WHERE id = ?').run(existing.id);
-      this.#db.exec('COMMIT');
-    } catch (err) {
-      this.#db.exec('ROLLBACK');
-      throw err;
-    }
-
-    this.emit({ type: 'ticket_deleted', id: existing.id, deletedMessageIds });
-    return true;
-  }
-
-  // --- Messages ---
-
-  addMessage(input: {
-    scope: string;
-    role: 'user' | 'assistant' | 'system';
-    kind: MessageKind;
-    ticketId?: string | null;
-    replyTo?: string | null;
-    text: string;
-    files?: FileAttachment[];
-  }): ChatMessage {
-    const files = input.files?.length ? input.files : undefined;
-    const message: ChatMessage = {
-      id: randomUUID().replaceAll('-', '').slice(0, 16),
-      scope: input.scope,
-      role: input.role,
-      kind: input.kind,
-      ticketId: input.ticketId ?? null,
-      replyTo: input.replyTo ?? null,
-      text: input.text,
-      ...(files ? { files } : {}),
-      createdAt: new Date().toISOString(),
-    };
-    this.#db
-      .prepare(
-        `INSERT INTO messages (id, scope, role, kind, ticket_id, reply_to, text, files_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        message.id,
-        message.scope,
-        message.role,
-        message.kind,
-        message.ticketId,
-        message.replyTo,
-        message.text,
-        files ? JSON.stringify(files) : null,
-        message.createdAt,
-      );
-    this.emit({ type: 'message', message });
-    return message;
-  }
-
-  getMessage(id: string): ChatMessage | undefined {
-    const row = this.#db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as Record<string, unknown> | undefined;
-    return row ? this.#mapMessage(row) : undefined;
-  }
+  // Sources
 
   /**
-   * Removes a single chat message from display without affecting any Ticket,
-   * Worker SQLite transcript, Memory record, or execution-node files.
+   * A Source's request to take in a Trigger: store it once, fan it out to the tickets that subscribe to its Threads (to an
+   * ended one only a person's message, which resumes it at once unless processing is paused, and to none a person stopped),
+   * give it to the ticket the person wrote it to, which it resumes even when a person stopped it, and queue it for Eval
+   * on its primary Thread unless a ticket's worker decides it (see `followupOwners`).
+   * Triggers that arrive while an Eval of that Thread runs wait together for the next one.
    */
-  deleteMessage(id: string): ChatMessage | undefined {
-    const existing = this.getMessage(id);
-    if (!existing) return undefined;
-    this.#db.prepare('DELETE FROM messages WHERE id = ?').run(existing.id);
-    this.emit({ type: 'message_deleted', id: existing.id, scope: existing.scope });
-    return existing;
+  receive(trigger: Trigger): ReceiveResult { return this.repo.atomic(() => this.intake.receive(trigger)) }
+  /**
+   * A Source's request to make an open ticket follow one of its Threads, such as a pull request's, `own` when the ticket
+   * opened it: the ticket subscribes to it, and a ready report ends it only once `followsDone` holds (see `Tickets.followsDone`).
+   * @throws UserError when the ticket is unknown or has ended.
+   */
+  bindThread(ticketId: string, thread: ThreadRef, own: boolean): Ticket {
+    return this.repo.atomic(() => this.tickets.bind(ticketId, thread, own))
+  }
+  /**
+   * A Source's fact that a Thread closed, such as its pull request's merge, at the time it happened. An open ticket that
+   * follows it ends once it is done with the Threads it follows, unless work resumed since the close has not finished, or
+   * its worker took up a person's message the ticket decides after its latest report.
+   */
+  threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string): void {
+    // Normalize source timestamps (such as GitHub whole seconds) to canonical ISO form.
+    this.repo.atomic(() => { this.tickets.threadClosed(thread, outcome, isoTime(at)) })
   }
 
-  listMessages(scope = 'main', limit = 200): ChatMessage[] {
-    const rows = this.#db
-      .prepare(
-        `SELECT * FROM (
-           SELECT rowid AS _rid, * FROM messages WHERE scope = ? ORDER BY created_at DESC, rowid DESC LIMIT ?
-         ) ORDER BY created_at ASC, _rid ASC`,
-      )
-      .all(scope, limit) as Record<string, unknown>[];
-    return rows.map((r) => this.#mapMessage(r));
-  }
+  // The clock
 
-  #mapMessage(r: Record<string, unknown>): ChatMessage {
-    let files: FileAttachment[] | undefined;
-    if (typeof r.files_json === 'string' && r.files_json) {
-      try {
-        const parsed = JSON.parse(r.files_json);
-        if (Array.isArray(parsed) && parsed.length) files = parsed as FileAttachment[];
-      } catch {
-        files = undefined;
-      }
+  /**
+   * Requeues overdue Evals up to `REQUEUES` times before recording `unavailable` (undelivered Evals never expire), starts the
+   * Evals of Threads whose queued Triggers wait, and resumes ended tickets a person's message reached while processing was
+   * paused. While processing is paused, nothing expires: each Eval in progress notes when the pause began, and its deadline
+   * moves forward by the pause's length once processing resumes. Each Eval and each ticket update takes one transaction.
+   */
+  evaluateDue(): void {
+    const policy = this.options.policy()
+    for (const thread of this.repo.threads.active()) if (thread.evaluating) this.repo.atomic(() => { this.evals.due(thread, policy) })
+    if (policy.paused) return
+    for (const ticket of this.repo.tickets.active()) {
+      if (!liveTicket(ticket) && ticket.undelivered.length) this.repo.atomic(() => { this.tickets.wake(ticket.id) })
     }
-    return {
-      id: String(r.id),
-      scope: String(r.scope),
-      role: String(r.role) as ChatMessage['role'],
-      kind: String(r.kind) as MessageKind,
-      ticketId: r.ticket_id == null ? null : String(r.ticket_id),
-      replyTo: r.reply_to == null ? null : String(r.reply_to),
-      text: String(r.text),
-      ...(files ? { files } : {}),
-      createdAt: String(r.created_at),
-    };
-  }
-
-  // --- Daily Cost Usage ---
-
-  getDailyUsage(day = todayUtc()): DailyUsage {
-    const row = this.#db.prepare('SELECT * FROM usage_daily WHERE day = ?').get(day) as
-      | { day: string; cost_usd: number; input_tokens: number; output_tokens: number }
-      | undefined;
-    return row
-      ? { day: row.day, costUsd: row.cost_usd, inputTokens: row.input_tokens, outputTokens: row.output_tokens }
-      : { day, costUsd: 0, inputTokens: 0, outputTokens: 0 };
-  }
-
-  recordUsage(delta: { costUsd?: number; inputTokens?: number; outputTokens?: number }, day = todayUtc()): DailyUsage {
-    const c = delta.costUsd ?? 0;
-    const i = delta.inputTokens ?? 0;
-    const o = delta.outputTokens ?? 0;
-    this.#db
-      .prepare(
-        `INSERT INTO usage_daily (day, cost_usd, input_tokens, output_tokens)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(day) DO UPDATE SET
-           cost_usd = cost_usd + excluded.cost_usd,
-           input_tokens = input_tokens + excluded.input_tokens,
-           output_tokens = output_tokens + excluded.output_tokens`,
-      )
-      .run(day, c, i, o);
-    const usage = this.getDailyUsage(day);
-    this.emit({ type: 'usage', usage });
-    return usage;
-  }
-
-  #mapProject(row: Record<string, unknown>): Project {
-    return {
-      id: String(row.id),
-      name: String(row.name),
-      description: String(row.description ?? ''),
-      folder: String(row.folder),
-      summary: String(row.summary ?? ''),
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
-    };
-  }
-
-  #mapTicket(row: Record<string, unknown>): Ticket {
-    let parentIds: string[] = [];
-    try {
-      const parsed = JSON.parse(String(row.parent_ids ?? '[]'));
-      if (Array.isArray(parsed)) parentIds = parsed.map(String);
-    } catch {
-      parentIds = [];
+    for (const thread of this.repo.threads.active()) {
+      if (thread.pending.length && !thread.evaluating) this.repo.atomic(() => { this.evals.start(thread.key, policy) })
     }
-    return {
-      id: String(row.id),
-      title: String(row.title),
-      prompt: String(row.prompt),
-      status: String(row.status) as TicketStatus,
-      projectId: row.project_id == null ? null : String(row.project_id),
-      parentIds,
-      originMessageId: row.origin_message_id == null ? null : String(row.origin_message_id),
-      machine: String(row.machine),
-      folder: String(row.folder),
-      summary: String(row.summary ?? ''),
-      humanQuestion: row.human_question == null ? null : String(row.human_question),
-      error: row.error == null ? null : String(row.error),
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
-    };
+  }
+
+  // The main Session
+
+  /** The candidate of the Eval that holds a Trigger, as its assessor sees it; undefined while no Eval holds it. */
+  candidate(triggerId: string): Candidate | undefined { return this.evals.candidate(triggerId) }
+  /**
+   * Decide a Trigger: the Eval that holds it, or a direct Eval of it alone when none does, such as a person's explicit
+   * request the main Session routes. A proactive candidate is accepted only in `auto` mode with enabled rules its assessment
+   * matched, and a Trigger that already started a ticket returns that ticket's Decision. An invalid stop is recorded as
+   * `ignore`; one judged under an older Policy as `unavailable`.
+   * @throws UserError when the Trigger is unknown or not admissible, `outcome.evalId` names an Eval that has finished, a
+   * ticket's worker still decides the Trigger and the outcome is not a stop, or an inferred candidate is accepted outside `auto`
+   * mode or without enabled matching rules.
+   */
+  decide(triggerId: string, outcome: Outcome): Decision { return this.repo.atomic(() => this.evals.decide(triggerId, outcome)) }
+  /**
+   * Attach a Trigger to a ticket that the message points at: the ticket follows the Trigger's Threads and receives it as an
+   * Input with the routing note, and the Eval that holds the Trigger ends, since the ticket has it now; the other Triggers of
+   * its batch wait for a fresh Eval. A note for an Input the worker already received goes out as a new Input, and so does a
+   * message the ticket let go, read for context only, or had before it ended. An ended ticket resumes under its Mandate, at
+   * once unless processing is paused. An acknowledgement is sent to the person where they wrote the message.
+   * @throws UserError for a ticket a person stopped, which withdrew its Mandate, or one whose Mandate the Policy no longer holds.
+   */
+  attach(ticketId: string, triggerId: string, note?: string, acknowledgement?: string): Ticket {
+    return this.repo.atomic(() => {
+      // A message this ticket's worker handed back is not its work: attached here, no worker would decide it, and it could not be handed back again.
+      const handedBack = this.repo.triggers.disposition(triggerId)?.handbacks?.some(item => item.ticketId === ticketId)
+      if (handedBack) throw new UserError('handedBackHere')
+      const trigger = this.tickets.attachable(ticketId, triggerId)
+      this.evals.withdraw(trigger)
+      this.tickets.attach(ticketId, trigger, note)
+      this.evals.routed(triggerId, ticketId)
+      this.tickets.wake(ticketId)
+      if (acknowledgement) this.replies.acknowledgeRouted(ticketId, trigger, acknowledgement)
+      return this.repo.tickets.get(ticketId)!
+    })
+  }
+  /**
+   * Queue a message for the Channel its purpose names: an acknowledgement or an answer goes where the person's message was
+   * written, attention where the message that raised the question was, else, like a result, to the conversation the ticket
+   * started in. A message queued before is not queued again (see `Replies.reply`).
+   * @throws UserError when the ticket or trigger is unknown or the purpose's rule refuses it, such as a result of a ticket that
+   * is not ready, completed, merged, or dropped.
+   */
+  reply(request: ReplyRequest): Reply { return this.repo.atomic(() => this.replies.reply(request)) }
+
+  // People, through the panel or the main Session
+
+  /** The assessor delivered an Eval's candidate to its Session: the Eval's deadline counts from now. */
+  candidateDelivered(evalId: string): void { this.repo.atomic(() => { this.evals.delivered(evalId, this.options.policy()) }) }
+  /** Return a delivered but unanswered message to the usual queue, within the existing retry budget. */
+  retryUndecided(triggerId: string): boolean { return this.repo.atomic(() => this.evals.retryUndecided(triggerId)) }
+  /**
+   * Queue a stored Trigger for a fresh Eval, such as a person's replay; returns false while an Eval holds it.
+   * @throws UserError when the trigger is unknown.
+   */
+  reevaluate(triggerId: string): boolean { return this.repo.atomic(() => this.evals.reevaluate(triggerId)) }
+  /**
+   * A person dismisses the problem an unavailable Decision shows: the overview lists it no more.
+   * @throws UserError for a Decision that is unknown or not unavailable.
+   */
+  dismiss(decisionId: string): Decision { return this.repo.atomic(() => this.evals.dismiss(decisionId)) }
+  /**
+   * Drop every ticket's Subscription to a Thread, until a new Decision subscribes one again.
+   * @returns whether a Subscription was dropped.
+   */
+  unsubscribe(thread: string): boolean { return this.repo.atomic(() => this.tickets.dropSubscriptions(thread, 'person')) }
+  /**
+   * A person stops a ticket, which withdraws its Mandate: it ends and receives nothing more.
+   * @throws UserError when the ticket is unknown.
+   */
+  stopTicket(ticketId: string, reason?: string): Ticket { return this.repo.atomic(() => this.tickets.stop(ticketId, reason)) }
+  /**
+   * A person retries a ticket whose worker reported failed or blocked (or whose input delivery failed): the stalled
+   * Assignment ends and a new one starts under the same Mandate.
+   * @throws UserError when the ticket is unknown, has ended, or is not retryable.
+   */
+  retryTicket(ticketId: string): Ticket { return this.repo.atomic(() => this.tickets.retry(ticketId)) }
+
+  // The Executor
+
+  /**
+   * The Executor's fact that an Assignment runs; the Inputs that wait for it go out.
+   * @throws UserError when the ticket is unknown.
+   */
+  assignmentStarted(ticketId: string, assignmentId: string): void {
+    this.repo.atomic(() => { this.assignments.started(ticketId, assignmentId) })
+  }
+  /**
+   * The Executor's fact that Inputs reached the Assignment that runs the ticket, which clears a failed delivery. A fact about
+   * an Assignment that no longer runs is dropped. Its worker reads each once its Session takes it into a step (`inputsRead`).
+   */
+  inputsDelivered(ticketId: string, assignmentId: string, inputIds: string[]): void {
+    this.repo.atomic(() => { this.assignments.delivered(ticketId, assignmentId, inputIds) })
+  }
+  /**
+   * The Executor's fact that the worker's Session of an open ticket took the messages that carried Inputs into a step, from
+   * which its model reads them: a report or the end of a turn after that counts them as read at the ticket's end.
+   * @throws UserError when the ticket is unknown.
+   */
+  inputsRead(ticketId: string, inputIds: string[]): void {
+    this.repo.atomic(() => { this.assignments.read(ticketId, inputIds) })
+  }
+  /** The Executor's fact that a turn of the worker of the Assignment that runs the ticket ended, after a report too. */
+  turnEnded(ticketId: string, assignmentId: string): void {
+    this.repo.atomic(() => { this.assignments.turnEnded(ticketId, assignmentId) })
+  }
+  /** The Executor's fact that delivering Inputs to the Assignment that runs the ticket failed; the ticket shows it until a delivery succeeds. */
+  deliveryFailed(ticketId: string, assignmentId: string, error: string): void {
+    this.repo.atomic(() => { this.assignments.deliveryFailed(ticketId, assignmentId, error) })
+  }
+  /**
+   * A worker's request, through its Executor, to mark a Thread attached to its ticket unrelated, for `reason`: only that
+   * ticket's Subscription drops, until a new Decision subscribes it again.
+   * @throws UserError when the ticket is unknown, or for the Thread the ticket started on, one a Source bound it to (such as
+   * its pull request's), or one it does not follow.
+   */
+  markUnrelated(ticketId: string, thread: string, reason: string): void {
+    this.repo.atomic(() => { this.tickets.markUnrelated(ticketId, thread, reason) })
+  }
+  /**
+   * An Executor's Subscription to a Thread it found related, for context: see `Tickets.followForContext` and `Thread.context`.
+   * @returns false when the ticket already follows the Thread.
+   * @throws UserError when the ticket is unknown or has ended.
+   */
+  followForContext(ticketId: string, thread: ThreadRef): boolean {
+    return this.repo.atomic(() => this.tickets.followForContext(ticketId, thread))
+  }
+  /**
+   * A fact the main Session gives an open ticket's Executor: see `Tickets.note`.
+   * @throws UserError when the ticket is unknown or has ended.
+   */
+  note(ticketId: string, text: string): Ticket { return this.repo.atomic(() => this.tickets.note(ticketId, text)) }
+  /**
+   * An Executor's hand-back of a message that reached its ticket but asks for more than it: see `Evals.handback`.
+   * @returns whether it was queued for Eval: false while another ticket still decides it, and for one this ticket did not decide (see `Evals.handback`).
+   * @throws UserError when the ticket or trigger is unknown, the trigger did not reach the ticket, or the ticket already handed it back.
+   */
+  handback(ticketId: string, triggerId: string, reason: string): boolean {
+    return this.repo.atomic(() => this.evals.handback(ticketId, triggerId, reason))
+  }
+  /**
+   * Record a report on an open ticket's current Assignment. Its question for a person (`attention`) is asked, kept, or
+   * cleared (`null` or a `ready` report), and a replaced attention question whose reply has not been sent yet is withdrawn
+   * from the outbox. A `blocked` or `failed` report holds back automated inputs until a human message arrives. A `dropped`
+   * report ends the ticket, and a `ready` report ends it: `completed` without followed Threads, else with the `followsDone`
+   * outcome once `followsDone` holds.
+   * @throws UserError for an unknown or ended ticket, an ended assignment, a question that comes with a ready result or an
+   * answer, or a question or answer that names a message that is not a person's or did not reach the ticket.
+   */
+  report(ticketId: string, report: WorkerReport): Ticket { return this.repo.atomic(() => this.assignments.report(ticketId, report)) }
+  /**
+   * Handles an assignment that was running when the host stopped: restarts it with a recovery note unless its latest report is
+   * `waiting`, `ready`, `blocked`, or `failed` and no Input reached its worker after that report, in which case it keeps its
+   * Session and state and gets the Inputs that wait for it.
+   */
+  assignmentInterrupted(ticketId: string, assignmentId: string): void {
+    this.repo.atomic(() => { this.assignments.interrupted(ticketId, assignmentId) })
+  }
+
+  // Settings
+
+  /**
+   * The Policy changed: each open ticket in `effects` is told how the change bears on it, and Evals in progress start again
+   * under the new version.
+   */
+  policyChanged(from: string, to: string, effects: ReadonlyMap<string, PolicyEffect> = new Map()): void {
+    this.repo.atomic(() => { this.tickets.policyChanged(from, to, effects); this.evals.policyChanged(from, to) })
   }
 }
+
+/** What Sources ask and tell the Engine. */
+export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed'>
+/** What the main Session asks of the Engine. */
+export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'note'>
+/** What people ask of the Engine, through the panel or the main Session. */
+export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
+/** What Settings tells the Engine. */
+export type EngineForSettings = Pick<Engine, 'policyChanged'>
+/** What the Executor tells the Engine, and what its workers ask of it. */
+export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
+  | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>

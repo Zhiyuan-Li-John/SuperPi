@@ -1,0 +1,12 @@
+#!/bin/sh
+# What an execution pod runs first, as root of its own user namespace with the one right to change its network: takes
+# IPv6 off the pod's links. The deployment's network policy is of IPv4, and a cluster of IPv4 still gives every pod an
+# IPv6 address of the link, by which the node itself answers (its API, kubelet, sshd). Without an address nothing in
+# the pod speaks IPv6, and nothing that runs there later has the right to bring one back.
+set -eu
+for link in /sys/class/net/*; do
+  link=${link##*/}
+  [ "$link" = lo ] && continue
+  ip link set dev "$link" addrgenmode none
+  ip -6 addr flush dev "$link"
+done

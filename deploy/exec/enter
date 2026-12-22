@@ -1,0 +1,29 @@
+#!/bin/sh
+# What every ssh session of an execution pod runs (sshd's ForceCommand): the command the service sent, inside the
+# sandbox of the person it works for. The sandbox sees the image's programs read-only and that person's directory,
+# as its home; nothing of other people, of sshd, or of the pod's own files. Its processes are in namespaces of their
+# own and end with the session.
+set -eu
+tenant=${SUPERPI_TENANT:-}
+case "$tenant" in ''|*[!0-9a-f-]*) echo "enter: the session names no person" >&2; exit 64;; esac
+[ ${#tenant} -eq 36 ] || { echo "enter: the session names no person" >&2; exit 64; }
+[ -n "${SSH_ORIGINAL_COMMAND:-}" ] || { echo "enter: sessions run a command" >&2; exit 64; }
+
+# sshd keeps its own files to itself; what people make is as on any machine.
+umask 022
+disk=/workspaces/$tenant
+mkdir -p "$disk/home/workspace" "$disk/tmp"
+
+set -- --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try --die-with-parent --new-session \
+  --hostname cloud --clearenv \
+  --ro-bind /usr /usr --ro-bind /etc /etc --proc /proc --dev /dev --dir /run --dir /var/tmp \
+  --bind "$disk/home" /home/user --bind "$disk/tmp" /tmp
+for dir in bin sbin lib lib32 lib64 libx32; do
+  [ -L "/$dir" ] && set -- "$@" --symlink "usr/$dir" "/$dir"
+done
+exec /usr/bin/bwrap "$@" \
+  --setenv HOME /home/user --setenv USER user --setenv LOGNAME user --setenv SHELL /bin/bash --setenv LANG C.UTF-8 \
+  --setenv PATH /home/user/.local/bin:/home/user/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  --setenv NPM_CONFIG_PREFIX /home/user/.npm-global --setenv PIP_BREAK_SYSTEM_PACKAGES 1 \
+  --chdir /home/user/workspace \
+  -- /bin/sh -c "$SSH_ORIGINAL_COMMAND"

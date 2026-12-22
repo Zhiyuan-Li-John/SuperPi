@@ -1,0 +1,18 @@
+--- a/MemoryCore/src/metadata/service/metadata-service.ts
++++ b/MemoryCore/src/metadata/service/metadata-service.ts
+@@ -1741,9 +1741,12 @@
+     });
+     if (fast.allowed) return fast;
+
+-    // 只有「通过了前置门但角色默认未覆盖」(no_permission) 才需懒加载 ACL 重判
+-    if (fast.reason !== "no_permission") return fast;
+-    if (membership && roleDefaultCovers(membership.role, action)) return fast;
++    // Restricted assets require an explicit ACL even if the team role would normally allow read.
++    const restricted = asset.visibility === "restricted" && membership?.status === "active" &&
++      fast.reason === "visibility_restricted";
++    if (!restricted && (fast.reason !== "no_permission" || (membership && roleDefaultCovers(membership.role, action)))) {
++      return fast;
++    }
+
+     const aclRecords = await this.allAclRecords(params.asset_id);
+     return checkPermission({

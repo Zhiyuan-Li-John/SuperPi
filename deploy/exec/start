@@ -1,0 +1,11 @@
+#!/bin/sh
+# Starts sshd. It takes its host key and the service's public key only from files of its own, in a directory nobody
+# else reads or writes, so they are copied from where the Secret is mounted. Neither place is visible inside a
+# sandbox, whose /home/user is the person's own directory.
+set -eu
+# Sessions reach only what the network policy lets them, which holds for IPv4 alone (see ipv4-only).
+if grep -qv ' lo$' /proc/net/if_inet6 2>/dev/null; then echo "start: the pod still has IPv6 addresses" >&2; exit 1; fi
+umask 077
+mkdir -p /home/user/.sshd
+cp /run/secrets/superpi-exec/host_key /run/secrets/superpi-exec/authorized_keys /home/user/.sshd/
+exec /usr/sbin/sshd -D -e -f /etc/superpi/sshd_config

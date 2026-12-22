@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Super Pi</title>
+  <link rel="stylesheet" href="/vendor/katex/katex.min.css">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <aside class="rail">
+    <!-- The robot leads back to the chat with the assistant, from wherever the page is. With the pointer over it, the conversations of the tasks that belong to no project float beside the rail: a conversation is a task's own, with its worker, and picked here it takes the chat's place. -->
+    <div class="nav">
+      <button id="to-router" class="logo" type="button" aria-label="回到 ScienceLab，新建会话和最近的会话" aria-haspopup="true"><span id="tasks-count" class="badge" hidden></span></button>
+      <div class="flyout">
+        <div class="flyout-panel">
+          <div class="sessions above"><button id="new-session" class="side-row" type="button"></button></div>
+          <h3>最近</h3>
+          <div id="sessions" class="sessions"></div>
+        </div>
+      </div>
+    </div>
+    <!-- The projects: the button shows them in the chat's place, each a card that leads to the project's own chat with the assistant. -->
+    <button data-panel="projects" class="rail-button" title="项目" aria-label="项目">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10.5 12 4l8 6.5V18a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2z"/><path d="M9.5 20v-4.5a2.5 2.5 0 0 1 5 0V20"/></svg>
+      <span id="projects-count" class="badge" hidden></span>
+    </button>
+    <button data-panel="machines" class="rail-button" title="设备" aria-label="设备">
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+      <span id="machines-count" class="badge warn" hidden>!</span>
+    </button>
+    <div class="rail-space"></div>
+    <button id="avatar" data-panel="account" class="avatar" title="账号" aria-label="账号">·</button>
+  </aside>
+
+  <main class="chat">
+    <div class="frame">
+    <!-- A project has its name at the top, which opens what the project is. The chat with the assistant has nothing there, and a task's conversation only the way back. -->
+    <header class="top">
+      <button id="back" class="back" type="button" title="返回" aria-label="返回" hidden>
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M11 6l-6 6 6 6"/></svg>
+      </button>
+      <button id="project-pill" class="pill" type="button" title="项目文档与设备" hidden>
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span></span>
+      </button>
+      <div id="status" class="status" hidden></div>
+      <!-- A project is read in two forms: its team's chat, or its research tree with the chat beside it. While its team has something under way, the person can stop it. -->
+      <div class="top-side">
+        <button id="team-stop" class="team-stop" type="button" title="停下团队正在做的一切" hidden>停止</button>
+        <div id="forms" class="seg" role="tablist" hidden><button id="form-chat" type="button" role="tab">群聊</button><button id="form-tree" type="button" role="tab">研究树</button></div>
+      </div>
+      <!-- A conversation of the person's own, outside of the projects, is theirs to remove. -->
+      <button id="memory-review" type="button" hidden>核对记忆</button>
+      <button id="memory-retry" type="button" hidden></button>
+      <button id="session-remove" class="session-remove" type="button" hidden>删除会话</button>
+    </header>
+    <div class="stage">
+    <!-- A project's research tree: the requests its team made, each under the one it is a part of. The chat beside it is the team's. -->
+    <section id="tree" class="tree" hidden>
+      <div id="tree-canvas" class="tree-canvas"></div>
+      <p id="tree-none" class="tree-none" hidden>还没有任务。在右边把研究任务告诉负责人：它会组建团队、把问题拆开分派下去，这里会长出研究树。</p>
+      <p id="tree-legend" class="tree-legend" hidden><span><i class="edge"></i>问题拆解</span><span><i class="edge after"></i>接着这个结果做</span><span>卡片上：承担者 ← 提出者</span></p>
+    </section>
+    <!-- Until what was said is known the box is not shown: it is in the middle of a chat nothing was said in, and below one that has begun. -->
+    <div id="talk" class="talk waiting">
+    <!-- Who is in a project's team beside the person: its lead and its members, and how many requests the team made on its own. -->
+    <div id="members" class="members" hidden></div>
+    <div id="session" class="scroll" hidden>
+      <div class="timeline">
+        <div id="transcript" class="steps"></div>
+        <div id="transcript-tail" class="steps"></div>
+      </div>
+    </div>
+    <div id="scroll" class="scroll">
+      <div id="timeline" class="timeline">
+        <!-- What a chat nothing was said in yet says. The one with the assistant has the name over one line, and the box under it. -->
+        <div id="empty" class="empty" hidden>
+          <div class="brand"><b>Science</b>Lab</div>
+          <h1>让我们从哪里开始？</h1>
+          <p hidden></p>
+        </div>
+      </div>
+      <div id="typing" class="typing" hidden><span></span><span></span><span></span></div>
+      <!-- Who of a project's team is at work right now, and on what; and the steps that wait for the person's word. -->
+      <div id="live" class="live-list" hidden></div>
+    </div>
+    <button id="jump" class="jump" hidden aria-label="回到底部">↓</button>
+    <form id="composer" class="composer">
+      <!-- The members of a project's team, to pick whom a message is for. -->
+      <div id="mention" class="mention" hidden></div>
+      <div id="attached" class="attached" hidden></div>
+      <div class="more">
+        <button id="more" class="more-button" type="button" aria-label="更多" aria-haspopup="true" aria-expanded="false">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+        <div id="more-menu" class="menu" hidden></div>
+        <input id="file-pick" type="file" hidden>
+      </div>
+      <textarea id="input" rows="1" placeholder="给 Super Pi 发消息" autocomplete="off"></textarea>
+      <button id="send" type="submit" aria-label="发送" disabled>
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+      </button>
+    </form>
+    </div>
+    </div>
+    </div>
+  </main>
+
+  <!-- Who is signed in: their name and password, the browsers they are signed in from, and for an administrator the people of the deployment. -->
+  <aside id="panel-account" class="drawer" hidden>
+    <header><h2>账号</h2><button data-close aria-label="关闭">×</button></header>
+    <div class="tasks">
+      <div class="task">
+        <div class="card-head"><span id="account-name" class="card-title"></span><span id="account-role" class="chip"></span></div>
+        <div id="account-phone" class="task-body"></div>
+        <div class="task-foot"><span></span><button id="account-rename" type="button">改名</button><button id="account-password" type="button"></button><button id="sign-out" type="button">退出登录</button></div>
+      </div>
+      <form id="account-form" class="task machine-form" hidden>
+        <div class="card-title"></div>
+        <p class="hint-text"></p>
+        <input name="value" required>
+        <div class="task-foot"><span></span><button type="button" class="plain">取消</button><button type="submit">保存</button></div>
+      </form>
+      <div id="account-error" class="machine-error" hidden></div>
+      <div class="section-title">今天的模型用量</div>
+      <div id="usage" class="task"></div>
+      <div class="section-title">登录的浏览器和设备</div>
+      <div id="sign-ins" class="stack"></div>
+      <div id="people-section" class="stack" hidden>
+        <div class="section-title">成员</div>
+        <p class="hint-text">任何人都可以用手机号注册。每个成员有自己的对话、任务、设备和记忆，互相看不到。停用后对方立刻退出登录，不能再登录；删除后，这个手机号再登录就是一个新成员。</p>
+        <div id="people" class="stack"></div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- A project, beside its chat: its document, the machines it works on, and the way to remove it. -->
+  <aside id="panel-project" class="drawer" hidden>
+    <header><h2 id="project-name"></h2><button data-close aria-label="关闭">×</button></header>
+    <div id="project" class="tasks"></div>
+  </aside>
+
+  <!-- What a task's worker made, beside its conversation: each file as it is now. -->
+  <aside id="panel-preview" class="drawer wide" hidden>
+    <header><h2>产物</h2><button data-close aria-label="关闭">×</button></header>
+    <div id="preview" class="tasks"></div>
+  </aside>
+
+  <!-- The projects, in the conversation's place: the way to a new one, then each as a card with where it works and when it last moved. -->
+  <section id="panel-projects" class="page board" hidden>
+    <header class="board-head">
+      <h1>项目</h1>
+      <label class="board-search">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg>
+        <input id="project-search" type="search" placeholder="搜索项目…" autocomplete="off">
+      </label>
+    </header>
+    <div id="project-cards" class="board-cards"></div>
+  </section>
+
+  <!-- The devices, in the conversation's place: on the left what there is, on the right what is chosen. -->
+  <section id="panel-machines" class="page" hidden>
+    <nav class="page-side">
+      <h2>设备</h2>
+      <button id="device-add" class="side-row" type="button"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg><span>添加设备</span></button>
+      <div id="device-groups"></div>
+      <div id="device-auto" hidden></div>
+    </nav>
+    <div class="page-main">
+      <div id="device-flow" class="page-body">
+        <h1>添加设备</h1>
+        <p class="lead">把你自己的电脑接进来，任务就可以在它上面执行。三步：起个名字，在那台电脑上运行一行命令，连上后在这里选好目录。</p>
+        <ol id="device-steps" class="flow">
+          <li>
+            <h3>名字和系统</h3>
+            <form id="device-form" class="machine-form">
+              <input name="name" placeholder="给这台电脑起个名字，如 lab-pc" maxlength="31" autocomplete="off" required>
+              <div id="device-system" class="seg" role="radiogroup" aria-label="那台电脑的系统"></div>
+              <button type="submit">下一步</button>
+              <div id="device-error" class="machine-error" hidden></div>
+            </form>
+            <div id="device-named" class="acts" hidden></div>
+          </li>
+          <li>
+            <h3>在那台电脑上安装</h3>
+            <div id="device-install"></div>
+          </li>
+          <li>
+            <h3>设置这台设备</h3>
+            <div id="device-settle"></div>
+          </li>
+        </ol>
+      </div>
+      <div id="device-info" class="page-body" hidden></div>
+    </div>
+  </section>
+
+  <!-- The robot of the logo: a round black screen with a face on it. The first face is its everyday one; the others
+       it makes now and then. Each logo gets a copy. -->
+  <template id="bot">
+    <svg viewBox="0 0 100 100" aria-hidden="true">
+      <g class="bot-head">
+        <circle cx="50" cy="50" r="40" fill="#27272a"/>
+        <path d="M14.3 63A38 38 0 0 1 37 14.3" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="1.6" stroke-linecap="round"/>
+        <circle cx="50" cy="50" r="36" fill="#050506"/>
+        <g class="bot-face">
+          <g class="on">
+            <ellipse class="solid" cx="36" cy="46" rx="5" ry="6.8"/><ellipse class="solid" cx="64" cy="46" rx="5" ry="6.8"/>
+            <path d="M43.5 52.5q3.25 5.5 6.5 0q3.25 5.5 6.5 0"/>
+          </g>
+          <g><!-- a drink, the head tilted -->
+            <g transform="rotate(8 50 50) translate(-1 -2)">
+              <circle cx="33" cy="42" r="9.5" stroke-width="2.8"/><circle cx="67" cy="42" r="9.5" stroke-width="2.8"/>
+              <circle class="solid" cx="33" cy="37.4" r="2.8"/><circle class="solid" cx="67" cy="37.4" r="2.8"/>
+              <g transform="translate(42 67) rotate(-6) scale(1.25)" stroke-width="1.6">
+                <path class="solid" style="fill: #2fd03a" d="M-4.9 0h9.8L4.2 7.5h-8.4z"/>
+                <path d="M-7-5h14M-5.6-5l1.4 12.5h8.4L5.6-5M1-5l2.6-7 4.2-1.6"/>
+              </g>
+            </g>
+          </g>
+          <g><!-- wind -->
+            <rect class="solid" x="24" y="35" width="15" height="9" rx="3.5"/><rect class="solid" x="61" y="35" width="15" height="9" rx="3.5"/>
+            <path d="M44.5 48q2.75 4 5.5 0q2.75 4 5.5 0M30 68h27a4.5 4.5 0 1 0-4.5-4.5M36 75h12"/>
+          </g>
+          <g><!-- calling out -->
+            <path d="M25 35l10 5-10 5M75 35l-10 5 10 5"/>
+            <path transform="rotate(-14 52 64)" d="M38 60h6l14-8v24l-14-8h-6zM46 68l2 8h4M64 59q4 5 0 10M69 55q7 9 0 18"/>
+          </g>
+          <g><!-- a calculator -->
+            <ellipse class="solid" cx="30" cy="40" rx="6.5" ry="5.5"/><ellipse class="solid" cx="70" cy="40" rx="6.5" ry="5.5"/>
+            <path d="M42 48q4 6 8 0q4 6 8 0"/>
+            <g transform="rotate(10 52 68)">
+              <rect x="42" y="56" width="20" height="24" rx="2.5" stroke-width="2"/>
+              <path stroke-width="2.2" d="M46.5 61h11"/>
+              <path class="solid" d="M45 65h6v5.5h-6zM53 65h6v5.5h-6zM45 72h6v5.5h-6zM53 72h6v5.5h-6z"/>
+              <path stroke="#050506" stroke-width="1.1" d="M46.5 67.75h3M48 66.25v3M54.5 67.75h3M46.8 73.55l2.4 2.4M49.2 73.55l-2.4 2.4M54.5 74.75h3M56 73.3h.01M56 76.2h.01"/>
+            </g>
+          </g>
+          <g><!-- thanks: a crab -->
+            <path class="solid" transform="translate(36 33) rotate(-8)" d="M-6.5 1.5C-6.5-3.5-3.5-6.5 0-6.5S6.5-3.5 6.5 1.5C6.5 3.3 5.6 4 4.2 3.8Q0 3-4.2 3.8C-5.6 4-6.5 3.3-6.5 1.5z"/><path class="solid" transform="translate(67 39) rotate(6)" d="M-6.5 1.5C-6.5-3.5-3.5-6.5 0-6.5S6.5-3.5 6.5 1.5C6.5 3.3 5.6 4 4.2 3.8Q0 3-4.2 3.8C-5.6 4-6.5 3.3-6.5 1.5z"/>
+            <path transform="translate(52 48) rotate(12)" stroke-width="2" d="M-5.5-2.5q2.75 4.5 5.5 0q2.75 4.5 5.5 0M-2.8.3v1.9a2.8 2.8 0 0 0 5.6 0V.3"/>
+            <path stroke-width="2" d="M41 70a9 6.5 0 0 1 18 0 9 6.5 0 0 1-18 0zM46 63.5v-3M54 63.5v-3M41.5 67q-6-1-6.5-6M58.5 67q6-1 6.5-6M43 75.5l-4 3M57 75.5l4 3"/>
+            <circle class="solid" cx="34.5" cy="58.5" r="3"/><circle class="solid" cx="65.5" cy="58.5" r="3"/>
+          </g>
+          <g><!-- coffee -->
+            <path class="solid" transform="translate(37 33) rotate(-8)" d="M-6.5 1.5C-6.5-3.5-3.5-6.5 0-6.5S6.5-3.5 6.5 1.5C6.5 3.3 5.6 4 4.2 3.8Q0 3-4.2 3.8C-5.6 4-6.5 3.3-6.5 1.5z"/><path class="solid" transform="translate(68 37) rotate(6)" d="M-6.5 1.5C-6.5-3.5-3.5-6.5 0-6.5S6.5-3.5 6.5 1.5C6.5 3.3 5.6 4 4.2 3.8Q0 3-4.2 3.8C-5.6 4-6.5 3.3-6.5 1.5z"/>
+            <path transform="translate(57 49) rotate(12)" stroke-width="2" d="M-5.5-2.5q2.75 4.5 5.5 0q2.75 4.5 5.5 0M-2.8.3v1.9a2.8 2.8 0 0 0 5.6 0V.3"/>
+            <path class="solid" style="fill: #9a5b2e" d="M33.5 61.5h17v2.5a8.5 7 0 0 1-17 0z"/>
+            <path stroke-width="2" d="M31 59h22v5a11 9.5 0 0 1-22 0zM53 61.5h2.5a3.5 3.5 0 0 1 0 7h-3.5M30 78h24M36 54q-2.5-2.5 0-5M41 52.5h.01"/>
+          </g>
+          <g><!-- cheers -->
+            <path class="solid" transform="translate(37 33) rotate(-8)" d="M-6.5 1.5C-6.5-3.5-3.5-6.5 0-6.5S6.5-3.5 6.5 1.5C6.5 3.3 5.6 4 4.2 3.8Q0 3-4.2 3.8C-5.6 4-6.5 3.3-6.5 1.5z"/><path class="solid" transform="translate(69 36) rotate(6)" d="M-6.5 1.5C-6.5-3.5-3.5-6.5 0-6.5S6.5-3.5 6.5 1.5C6.5 3.3 5.6 4 4.2 3.8Q0 3-4.2 3.8C-5.6 4-6.5 3.3-6.5 1.5z"/>
+            <path transform="translate(62 50) rotate(12)" stroke-width="2" d="M-5.5-2.5q2.75 4.5 5.5 0q2.75 4.5 5.5 0M-2.8.3v1.9a2.8 2.8 0 0 0 5.6 0V.3"/>
+            <g transform="translate(40 68) rotate(8)" stroke-width="1.8">
+              <path d="M-5-2h-2.5a2.5 2.5 0 0 0-2.5 2.5v1a2.5 2.5 0 0 0 2.5 2.5h2.5"/>
+              <rect x="-5" y="-5" width="10" height="12" rx="1.5" style="fill: #f5a524"/>
+              <path class="solid" d="M-6.5-4.5a2.8 2.8 0 0 1 2-4.5 3.4 3.4 0 0 1 6-1 2.8 2.8 0 0 1 5 3 2 2 0 0 1-.5 2.5z"/>
+            </g>
+            <g transform="translate(55 68) rotate(-8) scale(-1 1)" stroke-width="1.8">
+              <path d="M-5-2h-2.5a2.5 2.5 0 0 0-2.5 2.5v1a2.5 2.5 0 0 0 2.5 2.5h2.5"/>
+              <rect x="-5" y="-5" width="10" height="12" rx="1.5" style="fill: #f5a524"/>
+              <path class="solid" d="M-6.5-4.5a2.8 2.8 0 0 1 2-4.5 3.4 3.4 0 0 1 6-1 2.8 2.8 0 0 1 5 3 2 2 0 0 1-.5 2.5z"/>
+            </g>
+            <path stroke-width="2.4" d="M47.5 53h.01M43.5 51h.01M51.5 51.5h.01"/>
+          </g>
+          <g><!-- worn out: hauling bricks -->
+            <circle class="solid" cx="31" cy="46" r="6.5"/><circle class="solid" cx="69" cy="40" r="6.5"/>
+            <path class="solid" d="M50 18c2.5 3.5 3.5 5 3.5 6.5a3.5 3.5 0 0 1-7 0c0-1.5 1-3 3.5-6.5zM44 30c1.8 2.5 2.5 3.6 2.5 4.7a2.5 2.5 0 0 1-5 0c0-1.1.7-2.2 2.5-4.7zM56.5 33c1.4 2 2 2.9 2 3.8a2 2 0 0 1-4 0c0-.9.6-1.8 2-3.8z"/>
+            <path class="solid" d="M40 61h6.5v4h-6.5zM47.5 61h6.5v4h-6.5zM43.5 56h6.5v4h-6.5z"/>
+            <path stroke-width="2" d="M37 67h20l-3 6.5h-14zM57 67l9-5M53 73.5l1.5 4.5"/><circle cx="43.5" cy="77" r="2.8" stroke-width="2"/>
+          </g>
+          <g><!-- an alarm clock -->
+            <path class="solid" transform="translate(41 33) rotate(-8)" d="M-6.5 1.5C-6.5-3.5-3.5-6.5 0-6.5S6.5-3.5 6.5 1.5C6.5 3.3 5.6 4 4.2 3.8Q0 3-4.2 3.8C-5.6 4-6.5 3.3-6.5 1.5z"/><path class="solid" transform="translate(70 41) rotate(6)" d="M-6.5 1.5C-6.5-3.5-3.5-6.5 0-6.5S6.5-3.5 6.5 1.5C6.5 3.3 5.6 4 4.2 3.8Q0 3-4.2 3.8C-5.6 4-6.5 3.3-6.5 1.5z"/>
+            <path transform="translate(56 50) rotate(14)" stroke-width="2" d="M-5.5-2.5q2.75 4.5 5.5 0q2.75 4.5 5.5 0M-2.8.3v1.9a2.8 2.8 0 0 0 5.6 0V.3"/>
+            <path stroke-width="2" d="M26.5 64a8.5 8.5 0 0 1 17 0 8.5 8.5 0 0 1-17 0zM35 59.5v4.5l3 2M30 72l-2 3.5M40 72l2 3.5"/>
+            <circle class="solid" cx="28" cy="55" r="2.6"/><circle class="solid" cx="42" cy="55" r="2.6"/>
+          </g>
+          <g><!-- sunglasses -->
+            <path class="solid" d="M22 35h56v4h-2v4a10 10 0 0 1-10 10h-2a10 10 0 0 1-10-10v-3h-8v3a10 10 0 0 1-10 10h-2a10 10 0 0 1-10-10v-4h-2z"/>
+            <path stroke="#050506" stroke-width="2" d="M30 41l4 5M62 41l4 5"/>
+            <path d="M41 63q9 8 18 0"/>
+          </g>
+          <g><!-- a guitar -->
+            <path d="M26 42q6-8 12 0M62 42q6-8 12 0"/>
+            <path stroke-width="3.2" d="M33 52l14 9"/><path stroke-width="5.5" d="M29.5 49.8l2.5 1.6"/>
+            <g stroke-width="2" fill="#050506"><circle cx="51" cy="64" r="5.5"/><circle cx="59.5" cy="70" r="7.5"/><circle cx="51" cy="64" r="4.5" stroke="none"/></g>
+            <circle class="solid" cx="57" cy="68.5" r="2"/>
+          </g>
+        </g>
+      </g>
+    </svg>
+  </template>
+
+  <script src="/vendor/katex/katex.min.js" defer></script>
+  <script src="/app.js" type="module"></script>
+</body>
+</html>

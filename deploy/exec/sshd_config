@@ -1,0 +1,27 @@
+# The only way into an execution pod: the service's pods, with the service's key, and every session through `enter`,
+# which shuts it into the sandbox of the person it works for. sshd runs as a plain user, so it logs in nobody else.
+Port 2222
+HostKey /home/user/.sshd/host_key
+AuthorizedKeysFile /home/user/.sshd/authorized_keys
+PidFile none
+UsePAM no
+AllowUsers user
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+# The person a session works for, as the service names them.
+AcceptEnv SUPERPI_TENANT
+ForceCommand /usr/local/bin/enter
+PermitTTY no
+PermitUserEnvironment no
+AllowTcpForwarding no
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+X11Forwarding no
+PermitTunnel no
+# Many people's sessions come from the few pods of the service.
+MaxStartups 200:30:400
+MaxSessions 64
+ClientAliveInterval 30
+ClientAliveCountMax 4
+LogLevel INFO

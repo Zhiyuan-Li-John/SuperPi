@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>登录 ScienceLab</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body class="signing">
+  <!-- Behind the form, where the screen has the room: a lab bench to play with. -->
+  <div id="lab" class="lab" aria-hidden="true"></div>
+  <!-- Signing in: with a code sent to the phone, which whoever read the picture off asks for and which makes a number that is new a new person, or with the password; and a new password, with a code. A new person fills in their profile before they go on. Each part says which of the form's faces it is in. -->
+  <form id="sign" class="sign machine-form" novalidate>
+    <h1 id="sign-title"></h1>
+    <div id="sign-ways" class="sign-ways" data-in="code password">
+      <button type="button" data-way="code">验证码登录</button>
+      <button type="button" data-way="password">密码登录</button>
+    </div>
+    <p id="sign-lead" class="hint-text"></p>
+    <input name="phone" type="tel" inputmode="numeric" autocomplete="tel-national" placeholder="手机号" maxlength="11" data-in="code reset">
+    <input name="account" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="手机号或用户名" maxlength="32" data-in="password">
+    <div class="sign-code" data-in="code reset">
+      <input name="captcha" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="图形验证码" maxlength="4">
+      <img id="sign-captcha" width="120" height="40" alt="图形验证码" title="看不清？点击换一张">
+    </div>
+    <div class="sign-code" data-in="code reset">
+      <input name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="短信验证码" maxlength="6">
+      <button id="sign-send" type="button" class="plain">获取验证码</button>
+    </div>
+    <input name="username" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="用户名：字母、数字、下划线或中文，3-32 位" maxlength="32" data-in="profile">
+    <p id="sign-username" class="sign-note" data-in="profile"></p>
+    <input name="name" autocomplete="nickname" placeholder="昵称（支持中文）" maxlength="60" data-in="profile">
+    <div class="sign-code" data-in="password reset profile">
+      <input name="password" type="password" placeholder="密码" maxlength="128">
+      <input name="again" type="password" autocomplete="new-password" placeholder="确认密码" maxlength="128" data-in="profile">
+    </div>
+    <input name="email" type="email" autocomplete="email" placeholder="邮箱" maxlength="255" data-in="profile">
+    <input name="organization" autocomplete="organization" placeholder="工作单位" maxlength="128" data-in="profile">
+    <div id="sign-referral" class="sign-referral" data-in="profile">
+      <span>了解渠道（选填）</span>
+      <button type="button" data-referral="search">搜索引擎</button>
+      <button type="button" data-referral="social">社交媒体</button>
+      <button type="button" data-referral="friend">朋友推荐</button>
+      <button type="button" data-referral="conference">学术会议</button>
+      <button type="button" data-referral="paper">论文/文献</button>
+      <button type="button" data-referral="other">其他</button>
+    </div>
+    <div id="sign-error" class="machine-error" hidden></div>
+    <button id="sign-go" type="submit"></button>
+    <p id="sign-foot" class="hint-text"></p>
+  </form>
+  <script type="module" src="/sign-in.js"></script>
+</body>
+</html>

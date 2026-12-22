@@ -1,0 +1,52 @@
+# One pod, for trying the whole thing on one machine:
+#   docker compose --env-file ~/.config/super-pi/env up --build -d
+# The env file holds the model key and, when needed, DEVICE_URL / SUPERPI_DATA_DIR, and for signing in ADMIN_PHONES and
+# SMS_URL / SMS_SECRET: without a gateway the codes sent to phones are written to the pod's log.
+# Then open http://localhost:18080 (SUPERPI_PORT changes the host port).
+services:
+  pod:
+    build:
+      context: .
+      args:
+        GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
+    environment:
+      # Which model thinks where, and the keys of the providers they name: see .env.example. Without DEEPSEEK_API_KEY
+      # the search / fetch / OCR tools are left out.
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      LLM_LOCAL_URL: ${LLM_LOCAL_URL:-}
+      LLM_LOCAL_KEY: ${LLM_LOCAL_KEY:-}
+      LLM_LOCAL_CONTEXT: ${LLM_LOCAL_CONTEXT:-}
+      LLM_LOCAL_MAX_TOKENS: ${LLM_LOCAL_MAX_TOKENS:-}
+      LLM_LOCAL_THINKING: ${LLM_LOCAL_THINKING:-}
+      LLM_LOCAL_IMAGES: ${LLM_LOCAL_IMAGES:-}
+      LLM_LOCAL_PRICE: ${LLM_LOCAL_PRICE:-}
+      LLM_DEFAULT: ${LLM_DEFAULT:-}
+      LLM_ROUTER: ${LLM_ROUTER:-}
+      LLM_WORKER: ${LLM_WORKER:-}
+      SUPERPI_ROUTER_DIRECT: "${SUPERPI_ROUTER_DIRECT:-0}"
+      SUPERPI_LOCAL_RECALL: "${SUPERPI_LOCAL_RECALL:-0}"
+      LLM_PERSONAL_WORKER: ${LLM_PERSONAL_WORKER:-}
+      LLM_SUBAGENT: ${LLM_SUBAGENT:-}
+      LLM_LEAD: ${LLM_LEAD:-}
+      LLM_MEMBER: ${LLM_MEMBER:-}
+      LLM_MEMORY: ${LLM_MEMORY:-}
+      TDAI_CONFIG: ${TDAI_CONFIG:-}
+      TDAI_CORE_KEY: ${TDAI_CORE_KEY:-}
+      TDAI_KNOWLEDGE_KEY: ${TDAI_KNOWLEDGE_KEY:-}
+      # What one person's use of the models may cost in a day, in dollars; nobody is limited without it.
+      DAILY_USD: ${DAILY_USD:-}
+      DEVICE_URL: ${DEVICE_URL:-}
+      ADMIN_PHONES: ${ADMIN_PHONES:-}
+      SMS_URL: ${SMS_URL:-}
+      SMS_SECRET: ${SMS_SECRET:-}
+      PROXIED: ${PROXIED:-}
+      POD_NAME: ${POD_NAME:-superpi-0}
+    ports:
+      - "${SUPERPI_PORT:-18080}:8080"
+    volumes:
+      # Bind a host directory when SUPERPI_DATA_DIR is set (absolute path); otherwise a named volume.
+      - ${SUPERPI_DATA_DIR:-data}:/var/lib/superpi
+
+volumes:
+  data:

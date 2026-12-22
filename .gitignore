@@ -1,82 +1,35 @@
-# === SuperPi Security-First .gitignore ===
-# NEVER commit real secrets, credentials, browser sessions, or runtime state.
+node_modules/
 
-# Environment files (only .env.example is allowed)
+# 配置和密钥：.env 里有模型的 key 和服务器密码，只提交模板
 .env
 .env.*
 !.env.example
-*.env
-!*.env.example
 
-# Secrets, keys, certificates, cloud credentials
+# 运行时数据：用户的聊天、对话、设备私钥
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+envs.json
+known_hosts
+/data/
+/backups/
+
+# 设备端连接程序的编译结果（npm run build:device）
+/device/bin/
+
+# 讨论中的方案文档，只留在本机
+/plans/
+
+# 评测脚本、题库和评测结果，只留在本机
+/evals/
+
+# 密钥文件
 *.pem
 *.key
-*.p12
-*.pfx
-*.jks
-*.keystore
-*.crt
 id_rsa*
 id_ed25519*
-*secret*
-*secrets*
-!*secrets*.sh
-*credential*
-*credentials*
-*token*
-gcp-*.json
-service-account*.json
-application_default_credentials.json
-.ssh/
 
-# Browser automation profiles, cookies, login state
-*cookie*
-*cookies*
-*storageState*
-*storage_state*
-*auth_state*
-browser-data/
-browser-profile/
-user-data-dir/
-playwright/.auth/
-.playwright/
-
-# Runtime databases, checkpoints, logs, artifacts
-*.db
-*.db-shm
-*.db-wal
-*.sqlite
-*.sqlite3
-*.sqlite3-shm
-*.sqlite3-wal
-*.log
-logs/
-data/
-tmp/
-.tmp/
-screenshots/
-
-# Local private notes (never commit personal hostnames/memos)
-docs/local/
-*.local.md
-
-# OS & editor junk
+# 系统和编辑器
 .DS_Store
-.AppleDouble
-.LSOverride
-._*
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
-
-# Language / build caches
-__pycache__/
-*.py[cod]
-.venv/
-venv/
-node_modules/
-dist/
-build/
-.cache/
+*.log
