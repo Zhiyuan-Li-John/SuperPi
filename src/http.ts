@@ -639,7 +639,8 @@ export async function serveApp(pod: Pod, options: { web: string; accounts: Accou
       if (!info.isFile()) return void response.writeHead(404).end('Not found')
       const changed = info.mtime.toUTCString(), etag = `W/"${info.ino}-${info.size}-${info.mtimeMs}"`
       const match = request.headers['if-none-match']
-      const headers = { 'cache-control': 'no-cache', 'last-modified': changed, etag, vary: 'accept-encoding' }
+      const cache = path.startsWith('/vendor/') || /\.(?:png|woff2|ico)$/i.test(path) ? 'public, max-age=86400' : 'no-cache'
+      const headers = { 'cache-control': cache, 'last-modified': changed, etag, vary: 'accept-encoding' }
       if (match ? match === etag || match === '*' : request.headers['if-modified-since'] === changed) return void response.writeHead(304, headers).end()
       const packed = !/^image\/p|^font/.test(type) && /\bgzip\b/.test(String(request.headers['accept-encoding']))
       response.writeHead(200, { ...headers, 'content-type': type, ...(packed ? { 'content-encoding': 'gzip' } : {}) })
