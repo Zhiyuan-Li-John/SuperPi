@@ -174,7 +174,7 @@ export type AgentsOptions = {
 /** A Session's harness while it is open on this pod, the agent's own conversation in it, and its subagents. */
 type Open = { harness: Harness; root: Conversation; kind: Kind; crew?: Crew; meter?: Meter }
 
-const text = (content: unknown): string => (Array.isArray(content)
+export const answerText = (content: unknown): string => (Array.isArray(content)
   ? content.flatMap((block: { type?: string; text?: string }) => (block.type === 'text' ? block.text ?? '' : [])).join('\n') : typeof content === 'string' ? content : '')
 
 /**
@@ -362,7 +362,7 @@ export class Agents {
       this.#busy.delete(session)
       kind.activity?.({ working: false })
       const { items } = await root.entries({ order: 'descending' }, 20, undefined, CONTEXT)
-      const said = (items.filter((entry) => entry.kind === 'pi.assistant') as { id?: unknown; model?: readonly { content?: unknown }[] }[]).map((entry) => ({ id: String(entry.id ?? ''), text: text(entry.model?.at(-1)?.content) }))
+      const said = (items.filter((entry) => entry.kind === 'pi.assistant') as { id?: unknown; model?: readonly { content?: unknown }[] }[]).map((entry) => ({ id: String(entry.id ?? ''), text: answerText(entry.model?.at(-1)?.content) }))
       // A run that took all its steps stopped, and did not fail: its agent goes on with what it is given next.
       if (failure?.reason === 'turn_limit' && kind.paused) kind.paused(this.#turns, said.find((entry) => entry.text.trim())?.text ?? '')
       else if (failure) kind.failed?.(`The agent's work ended without an answer: ${failure.detail ? `${failure.detail} (${failure.reason})` : failure.reason}`)

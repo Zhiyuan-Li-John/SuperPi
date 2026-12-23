@@ -86,15 +86,11 @@ export function told(ticketId: string, kind: string, text: string, files: readon
 /** That the person removed a ticket for good, as a line of the Router's conversation: what it holds of the ticket is of no use any more. */
 export const removed = (ticketId: string): string => `[ticket ${ticketId}] removed by the person: the task, what it said and what it made are gone.`
 
-/**
- * Whether what a ticket's worker reports is read by the person in the ticket's own conversation, as it is, and so is
- * not sent to them anywhere else: the message the report names, or without one the latest of the person's the ticket has,
- * was written to the ticket. The worker answers where the person last spoke to it.
- */
-export function direct(repo: Pick<Repositories, 'triggers'>, ticket: Ticket, report: Pick<WorkerReport, 'askedBy' | 'answers'> = {}): boolean {
-  const latest = ticket.inputs.findLast(input => input.kind === 'trigger' && !!input.human && !input.context)
-  const about = report.answers ?? report.askedBy ?? (latest?.kind === 'trigger' ? latest.triggerId : ticket.origin.triggerId)
-  return repo.triggers.get(about)?.ticket === ticket.id
+/** A report belongs to the last question the worker read. A newer, still queued request has its own turn. */
+export function reportTarget(ticket: Ticket, report: Pick<WorkerReport, 'askedBy' | 'answers'>): string {
+  const latest = ticket.inputs.findLast(input => input.kind === 'trigger' && input.human && !input.context
+    && input.readAt !== null && !ticket.undelivered.includes(input.id))
+  return report.answers ?? report.askedBy ?? (latest?.kind === 'trigger' ? latest.triggerId : ticket.origin.triggerId)
 }
 
 export { reasonText }

@@ -5,51 +5,102 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <title>登录 ScienceLab</title>
+  <link rel="icon" href="/knot.png" type="image/png">
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/sign-in.css">
 </head>
 <body class="signing">
-  <!-- Behind the form, where the screen has the room: a lab bench to play with. -->
-  <div id="lab" class="lab" aria-hidden="true"></div>
-  <!-- Signing in: with a code sent to the phone, which whoever read the picture off asks for and which makes a number that is new a new person, or with the password; and a new password, with a code. A new person fills in their profile before they go on. Each part says which of the form's faces it is in. -->
-  <form id="sign" class="sign machine-form" novalidate>
-    <h1 id="sign-title"></h1>
-    <div id="sign-ways" class="sign-ways" data-in="code password">
-      <button type="button" data-way="code">验证码登录</button>
-      <button type="button" data-way="password">密码登录</button>
-    </div>
-    <p id="sign-lead" class="hint-text"></p>
-    <input name="phone" type="tel" inputmode="numeric" autocomplete="tel-national" placeholder="手机号" maxlength="11" data-in="code reset">
-    <input name="account" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="手机号或用户名" maxlength="32" data-in="password">
-    <div class="sign-code" data-in="code reset">
-      <input name="captcha" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="图形验证码" maxlength="4">
-      <img id="sign-captcha" width="120" height="40" alt="图形验证码" title="看不清？点击换一张">
-    </div>
-    <div class="sign-code" data-in="code reset">
-      <input name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="短信验证码" maxlength="6">
-      <button id="sign-send" type="button" class="plain">获取验证码</button>
-    </div>
-    <input name="username" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="用户名：字母、数字、下划线或中文，3-32 位" maxlength="32" data-in="profile">
-    <p id="sign-username" class="sign-note" data-in="profile"></p>
-    <input name="name" autocomplete="nickname" placeholder="昵称（支持中文）" maxlength="60" data-in="profile">
-    <div class="sign-code" data-in="password reset profile">
-      <input name="password" type="password" placeholder="密码" maxlength="128">
-      <input name="again" type="password" autocomplete="new-password" placeholder="确认密码" maxlength="128" data-in="profile">
-    </div>
-    <input name="email" type="email" autocomplete="email" placeholder="邮箱" maxlength="255" data-in="profile">
-    <input name="organization" autocomplete="organization" placeholder="工作单位" maxlength="128" data-in="profile">
-    <div id="sign-referral" class="sign-referral" data-in="profile">
-      <span>了解渠道（选填）</span>
-      <button type="button" data-referral="search">搜索引擎</button>
-      <button type="button" data-referral="social">社交媒体</button>
-      <button type="button" data-referral="friend">朋友推荐</button>
-      <button type="button" data-referral="conference">学术会议</button>
-      <button type="button" data-referral="paper">论文/文献</button>
-      <button type="button" data-referral="other">其他</button>
-    </div>
-    <div id="sign-error" class="machine-error" hidden></div>
-    <button id="sign-go" type="submit"></button>
-    <p id="sign-foot" class="hint-text"></p>
-  </form>
+  <main class="sign">
+    <header>
+      <button type="button" class="knot" aria-label="播放 ScienceLab 标识动效"><img src="/knot.png" alt="" draggable="false"></button>
+      <h1>ScienceLab</h1>
+    </header>
+    <form id="sign" aria-label="登录" novalidate hidden>
+      <div id="sign-ways" class="sign-ways" role="group" aria-label="登录方式" data-in="code password">
+        <button type="button" data-way="code">验证码登录</button>
+        <button type="button" data-way="password">密码登录</button>
+      </div>
+      <div class="sign-intro" data-in="reset profile">
+        <h2 id="sign-title"></h2>
+        <p id="sign-lead"></p>
+      </div>
+      <div class="sign-fields">
+        <div class="sign-field" data-in="code reset">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5.5" y="2" width="13" height="20" rx="3"/><path d="M10.5 18.5h3"/></svg>
+          <input name="phone" type="tel" inputmode="numeric" autocomplete="tel-national" aria-label="手机号" placeholder="手机号" maxlength="11">
+          <button id="sign-change" type="button" hidden>更换号码</button>
+        </div>
+        <div class="sign-field" data-in="password">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4.25"/><path d="M4 21a8 7 0 0 1 16 0"/></svg>
+          <input name="account" autocomplete="username" autocapitalize="off" spellcheck="false" aria-label="手机号或用户名" placeholder="手机号或用户名" maxlength="32">
+        </div>
+        <div class="sign-field" data-in="captcha">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3.8 5.5v6c0 4.8 4.4 8.9 8.2 10.5 3.8-1.6 8.2-5.7 8.2-10.5v-6Z"/><path d="m8.5 11.5 2.5 2.6 4.7-4.8"/></svg>
+          <input name="captcha" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="图形验证码" placeholder="图形验证码" maxlength="4">
+          <button id="sign-refresh" type="button" aria-label="换一张图形验证码" title="换一张">
+            <img id="sign-captcha" width="120" height="40" alt="图形验证码">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 9A9 9 0 1 0 21 14M21 4v5.5h-5.5"/></svg>
+          </button>
+        </div>
+        <div class="sign-field" data-in="verify">
+          <input name="code" inputmode="numeric" autocomplete="one-time-code" aria-label="短信验证码" placeholder="短信验证码" maxlength="6">
+          <button id="sign-resend" type="button">重新获取</button>
+        </div>
+        <div class="sign-field" data-in="profile">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M16 8v6a3 3 0 0 0 6 0v-2a10 10 0 1 0-6 9.2"/></svg>
+          <input name="username" autocomplete="username" autocapitalize="off" spellcheck="false" aria-label="用户名" aria-describedby="sign-username" placeholder="用户名（3–32 个字符）" maxlength="32">
+        </div>
+        <p id="sign-username" data-in="profile" role="status"></p>
+        <div class="sign-field" data-in="profile">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4.25"/><path d="M4 21a8 7 0 0 1 16 0"/></svg>
+          <input name="name" autocomplete="nickname" aria-label="昵称" placeholder="昵称" maxlength="60">
+        </div>
+        <div class="sign-field" data-in="password new-password profile">
+          <input name="password" type="password" aria-label="密码" placeholder="密码" maxlength="128">
+        </div>
+        <div class="sign-field" data-in="profile">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="2.5"/><path d="M7 10V7a5 5 0 0 1 10 0v3m-7 5.5 1.6 1.6 3-3"/></svg>
+          <input name="again" type="password" autocomplete="new-password" aria-label="确认密码" placeholder="确认密码" maxlength="128">
+        </div>
+        <div class="sign-field" data-in="profile">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4.5" width="20" height="15" rx="3"/><path d="m3 6 9 7 9-7"/></svg>
+          <input name="email" type="email" autocomplete="email" aria-label="邮箱" placeholder="邮箱" maxlength="255">
+        </div>
+        <div class="sign-field" data-in="profile">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 21h20M5 21V3h10v18m0-12h5v12M9 7h2m-2 4h2m-2 4h2"/></svg>
+          <input name="organization" autocomplete="organization" aria-label="工作单位" placeholder="工作单位" maxlength="128">
+        </div>
+        <div id="sign-referral" role="group" aria-labelledby="referral-label" data-in="profile">
+          <span id="referral-label">你从哪里了解到 ScienceLab？（选填）</span>
+          <button type="button" data-referral="search">搜索引擎</button>
+          <button type="button" data-referral="social">社交媒体</button>
+          <button type="button" data-referral="friend">朋友推荐</button>
+          <button type="button" data-referral="conference">学术会议</button>
+          <button type="button" data-referral="paper">论文文献</button>
+          <button type="button" data-referral="other">其他</button>
+        </div>
+      </div>
+      <p id="sign-delivery" data-in="code reset" role="status"></p>
+      <p id="sign-error" role="alert"></p>
+      <button id="sign-go" type="submit">
+        <span></span>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg>
+      </button>
+      <footer data-in="password">
+        <a href="#code">手机号注册</a>
+        <a href="#reset">忘记密码？</a>
+      </footer>
+      <footer data-in="code">
+        <span>新手机号验证后自动注册</span>
+        <button type="button" data-received>已有验证码</button>
+      </footer>
+      <footer data-in="reset">
+        <a href="#password">返回登录</a>
+        <button type="button" data-received>已有验证码</button>
+      </footer>
+      <footer data-in="profile"><button type="button" id="sign-leave">换一个手机号</button></footer>
+    </form>
+  </main>
   <script type="module" src="/sign-in.js"></script>
 </body>
 </html>

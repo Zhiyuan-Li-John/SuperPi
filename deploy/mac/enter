@@ -1,0 +1,12 @@
+#!/bin/sh
+# Local development only. sshd authenticates the pod, Docker isolates the one user's workspace.
+set -eu
+case "${SUPERPI_TENANT:-}" in ''|*[!0-9a-f-]*) exit 64;; esac
+test "${#SUPERPI_TENANT}" -eq 36
+test -n "${SSH_ORIGINAL_COMMAND:-}"
+umask 077
+mkdir -p "$HOME/workspace"
+cd "$HOME/workspace"
+exec env -i HOME="$HOME" USER=user LOGNAME=user SHELL=/bin/bash LANG=C.UTF-8 \
+  PATH=/usr/local/bin:/usr/bin:/bin NPM_CONFIG_PREFIX="$HOME/.npm-global" \
+  /bin/sh -c "$SSH_ORIGINAL_COMMAND"

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Puts super-pi on a server's K3s, as .env says (see .env.example): builds the images of the service's pods and of the
+# Puts super-pi on a Kubernetes node, as .env says (see .env.example): builds the images of the service's pods and of the
 # execution pods, brings them and the proxy's there, makes the data, backup and work directories, and applies the
 # deployment. The same command installs, upgrades, and changes settings.
 #
@@ -22,6 +22,18 @@ number() { eval "value=\$$1"; case "$value" in ''|*[!0-9]*) echo "$1 must be a w
 for name in SUPERPI_PODS SUPERPI_CAPACITY SUPERPI_WORKERS SUPERPI_SUBAGENTS SUPERPI_IDLE_SECONDS SUPERPI_BACKUP_KEEP SUPERPI_PORT SUPERPI_EXEC_PODS SUPERPI_SMS_DAILY; do number "$name"; done
 printf '%s' "$SUPERPI_ADMIN_PHONES" | grep -Eq '^1[3-9][0-9]{9}(,1[3-9][0-9]{9})*$' || { echo "SUPERPI_ADMIN_PHONES is phone numbers of 11 digits, with commas between them" >&2; exit 2; }
 for name in SUPERPI_PODS SUPERPI_CAPACITY SUPERPI_WORKERS SUPERPI_SUBAGENTS; do eval "value=\$$name"; [ "$value" -ge 1 ] || { echo "$name must be at least 1" >&2; exit 2; }; done
+elastic=${SUPERPI_AUTOSCALE:-0}
+case "$elastic" in
+  0) ;;
+  1)
+    SUPERPI_MAX_PODS=${SUPERPI_MAX_PODS:-6}
+    SUPERPI_EXEC_MAX_PODS=${SUPERPI_EXEC_MAX_PODS:-8}
+    number SUPERPI_MAX_PODS; number SUPERPI_EXEC_MAX_PODS
+    [ "$SUPERPI_MAX_PODS" -ge "$SUPERPI_PODS" ] && [ "$SUPERPI_EXEC_MAX_PODS" -ge "$SUPERPI_EXEC_PODS" ] ||
+      { echo "maximum replicas below minimum" >&2; exit 2; }
+    . ./deploy/elastic.sh ;;
+  *) echo "SUPERPI_AUTOSCALE must be 0 or 1" >&2; exit 2 ;;
+esac
 # What one person's use of the models may cost in a day, in dollars; nobody is limited without it.
 case "${SUPERPI_DAILY_USD:-}" in *[!0-9.]*|*.*.*|.) echo "SUPERPI_DAILY_USD is a number of dollars above 0, or empty for no limit" >&2; exit 2;; esac
 case "${SUPERPI_DAILY_USD:-}" in ''|*[1-9]*) ;; *) echo "SUPERPI_DAILY_USD is a number of dollars above 0, or empty for no limit" >&2; exit 2;; esac
@@ -38,12 +50,53 @@ case "$SUPERPI_WORK_DIR" in "$SUPERPI_DATA_DIR"|"$SUPERPI_DATA_DIR"/*|"$SUPERPI_
 ask=$(mktemp); keys=$(mktemp -d); trap 'rm -rf "$ask" "$keys"' EXIT
 printf '#!/bin/sh\nprintf "%%s\\n" "$SUPERPI_SERVER_PASSWORD"\n' > "$ask"; chmod 700 "$ask"
 export SUPERPI_SERVER_PASSWORD
-on() { SSH_ASKPASS="$ask" SSH_ASKPASS_REQUIRE=prefer ssh -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 "$SUPERPI_SERVER_USER@$SUPERPI_SERVER" "$@"; }
+on() {
+  if [ -n "${SUPERPI_SSH_INTERFACE:-}" ]; then
+    case "$SUPERPI_SSH_INTERFACE" in *[!a-zA-Z0-9_-]*) echo "invalid interface name" >&2; exit 2;; esac
+    set -- -o "ProxyCommand=/usr/bin/nc -4 -b $SUPERPI_SSH_INTERFACE -G 10 %h %p" "$SUPERPI_SERVER_USER@$SUPERPI_SERVER" "$@"
+  else
+    set -- "$SUPERPI_SERVER_USER@$SUPERPI_SERVER" "$@"
+  fi
+  if [ -n "${SUPERPI_SSH_HOST_KEY_ALIAS:-}" ]; then
+    set -- -o "HostKeyAlias=$SUPERPI_SSH_HOST_KEY_ALIAS" -o StrictHostKeyChecking=yes -o UpdateHostKeys=no "$@"
+  else
+    set -- -o StrictHostKeyChecking=accept-new "$@"
+  fi
+  SSH_ASKPASS="$ask" SSH_ASKPASS_REQUIRE=prefer ssh -o ConnectTimeout=10 "$@"
+}
 root() { printf '%s\n' "$SUPERPI_SERVER_PASSWORD" | on "sudo -S -p '' sh -c '$1'"; }
 
 echo "checking $SUPERPI_SERVER"
 on 'kubectl get nodes >/dev/null' || { echo "kubectl does not work for $SUPERPI_SERVER_USER on $SUPERPI_SERVER" >&2; exit 1; }
+# Docker may have another containerd on this host. Import into the one kubelet actually uses.
+if root 'test -r /var/lib/kubelet/instance-config.yaml'; then
+  socket=$(root 'grep "^containerRuntimeEndpoint:" /var/lib/kubelet/instance-config.yaml' |
+    sed -n 's|^containerRuntimeEndpoint: *"*unix://\(/[a-zA-Z0-9_./-]*\.sock\)"* *$|\1|p')
+  [ -n "$socket" ] && root "test -S $socket" || { echo "cannot find kubelet's containerd socket on $SUPERPI_SERVER" >&2; exit 1; }
+  ctr="ctr --address $socket --namespace k8s.io"
+else
+  ctr='k3s ctr'
+fi
+root "$ctr version >/dev/null"
+import_image() {
+  archive=$(on 'mktemp /tmp/super-pi.XXXXXXXXXX')
+  docker save "$1" | gzip | on "cat > $archive"
+  root "gunzip -c $archive | $ctr images import - >/dev/null && rm -f $archive"
+}
 ns=$SUPERPI_NAMESPACE
+app_count=$SUPERPI_PODS
+exec_count=$SUPERPI_EXEC_PODS
+if [ "$elastic" = 1 ]; then
+  on 'kubectl get crd podmonitors.monitoring.coreos.com >/dev/null && kubectl get --raw /apis/custom.metrics.k8s.io/v1beta1 >/dev/null' ||
+    { echo "Install the Super Pi metrics adapter and PodMonitor CRD first (SETUP.md)" >&2; exit 1; }
+  # Reapplying a release must not scale a busy workload back down to its floor.
+  existing() {
+    n=$(on "kubectl -n $ns get $1 --ignore-not-found -o jsonpath='{.spec.replicas}'")
+    if [ "${n:-0}" -gt "$2" ]; then echo "$n"; else echo "$2"; fi
+  }
+  app_count=$(existing sts/superpi "$SUPERPI_PODS")
+  if [ "$SUPERPI_EXEC_PODS" -gt 0 ]; then exec_count=$(existing deploy/superpi-exec "$SUPERPI_EXEC_PODS"); fi
+fi
 ports=$(on "kubectl get svc -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}:{.spec.ports[*].nodePort}{\"\\n\"}{end}'")
 taken=$(echo "$ports" | grep -E ":(.* )?$SUPERPI_PORT( |\$)" | grep -v "^$ns/superpi-web:" || true)
 [ -z "$taken" ] || { echo "port $SUPERPI_PORT is taken by $taken" >&2; exit 1; }
@@ -58,19 +111,17 @@ llm_names=$(sed -n 's/^\(LLM_[A-Z_]*\)=.*/\1/p' "$config" | sort -u)
 docker run --rm -e DEEPSEEK_API_KEY -e OPENAI_API_KEY $(for name in $llm_names; do printf ' -e %s' "$name"; done) "$tag" node --no-warnings -e \
   "import('/app/src/llm.ts').then(({ llm, minded }) => console.log('models: ' + minded(llm(process.env).minds))).catch((error) => { console.error(error.message); process.exit(2) })"
 llm_env=$(for name in $llm_names; do [ "$name" = LLM_LOCAL_KEY ] || { eval "value=\$$name"; printf '\n  %s: "%s"' "$name" "$value"; }; done)
-docker save "$tag" | gzip | on 'cat > /tmp/super-pi-image.tar.gz'
-root "gunzip -c /tmp/super-pi-image.tar.gz | k3s ctr images import - >/dev/null; rm -f /tmp/super-pi-image.tar.gz"
+import_image "$tag"
 # The pods run as user 10001, and only that user reads people's data and its copies.
 root "mkdir -p $SUPERPI_DATA_DIR $SUPERPI_BACKUP_DIR && chown 10001:10001 $SUPERPI_DATA_DIR $SUPERPI_BACKUP_DIR && chmod 700 $SUPERPI_DATA_DIR $SUPERPI_BACKUP_DIR"
 block() { sed 's/^/    /' "$1"; }
 
 # The proxy in front of the pods is nginx as it is published, brought over only when the server does not have it.
 proxy_image=nginx:1.30-alpine
-if ! root "k3s ctr images ls -q | grep -qx docker.io/library/$proxy_image"; then
+if ! root "$ctr images ls -q | grep -Fqx docker.io/library/$proxy_image"; then
   echo "bringing $proxy_image to the server"
   docker image inspect "$proxy_image" >/dev/null 2>&1 || docker pull -q "$proxy_image" >/dev/null
-  docker save "$proxy_image" | gzip | on 'cat > /tmp/super-pi-proxy-image.tar.gz'
-  root "gunzip -c /tmp/super-pi-proxy-image.tar.gz | k3s ctr images import - >/dev/null; rm -f /tmp/super-pi-proxy-image.tar.gz"
+  import_image "$proxy_image"
 fi
 
 
@@ -79,11 +130,10 @@ fi
 exec_objects= exec_env= exec_mounts= exec_volumes= key_objects=
 if [ "$SUPERPI_EXEC_PODS" -ge 1 ]; then
   exec_tag=super-pi-exec:$(cat deploy/exec/* | cksum | cut -d' ' -f1)
-  if ! root "k3s ctr images ls -q | grep -qx docker.io/library/$exec_tag"; then
+  if ! root "$ctr images ls -q | grep -Fqx docker.io/library/$exec_tag"; then
     echo "building $exec_tag and bringing it to the server"
     docker build -q -t "$exec_tag" deploy/exec >/dev/null
-    docker save "$exec_tag" | gzip | on 'cat > /tmp/super-pi-exec-image.tar.gz'
-    root "gunzip -c /tmp/super-pi-exec-image.tar.gz | k3s ctr images import - >/dev/null; rm -f /tmp/super-pi-exec-image.tar.gz"
+    import_image "$exec_tag"
   fi
   # People's files there, each person's in a directory of their own, which only the execution pods' user reads.
   root "mkdir -p $SUPERPI_WORK_DIR && chown 10002:10002 $SUPERPI_WORK_DIR && chmod 700 $SUPERPI_WORK_DIR"
@@ -135,7 +185,10 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: {name: superpi-exec, namespace: $ns}
 spec:
-  replicas: $SUPERPI_EXEC_PODS
+  replicas: $exec_count
+  # Allow a full drain (1860 seconds) plus scheduling headroom between rollout steps.
+  progressDeadlineSeconds: 2100
+  strategy: {type: RollingUpdate, rollingUpdate: {maxUnavailable: 0, maxSurge: 1}}
   selector: {matchLabels: {app: superpi-exec}}
   template:
     metadata:
@@ -147,7 +200,7 @@ spec:
       hostUsers: false
       automountServiceAccountToken: false
       enableServiceLinks: false
-      terminationGracePeriodSeconds: 10
+      terminationGracePeriodSeconds: 1860
       securityContext: {runAsNonRoot: true, runAsUser: 10002, runAsGroup: 10002, seccompProfile: {type: Unconfined}, appArmorProfile: {type: Unconfined}}
       initContainers:
         # Takes IPv6 off the pod, which the network policy below does not cover: root only of the pod's own user
@@ -161,8 +214,13 @@ spec:
         - name: exec
           image: $exec_tag
           imagePullPolicy: Never
-          ports: [{containerPort: 2222}]
-          readinessProbe: {tcpSocket: {port: 2222}, periodSeconds: 20}
+          ports: [{containerPort: 2222}, {name: metrics, containerPort: 9091}]
+          env: [{name: METRICS_PORT, value: "9091"}]
+          readinessProbe: {tcpSocket: {port: 2222}, periodSeconds: 3}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/bin/sh", "-ec", "touch /home/user/.sshd/draining && flock -x -w 1800 /home/user/.sshd/running true"]
           resources: {requests: {cpu: "$SUPERPI_EXEC_CPU_REQUEST", memory: "$SUPERPI_EXEC_MEMORY_REQUEST"}, limits: {cpu: "$SUPERPI_EXEC_CPU_LIMIT", memory: "$SUPERPI_EXEC_MEMORY_LIMIT"}}
           securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, procMount: Unmasked}
           volumeMounts: [{name: keys, mountPath: /run/secrets/superpi-exec, readOnly: true}, {name: work, mountPath: /workspaces}]
@@ -182,6 +240,8 @@ spec:
   ingress:
     - from: [{podSelector: {matchLabels: {app: superpi}}}]
       ports: [{protocol: TCP, port: 2222}]
+    - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}, podSelector: {matchLabels: {app.kubernetes.io/name: prometheus}}}]
+      ports: [{protocol: TCP, port: 9091}]
   egress:
     - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}, podSelector: {matchLabels: {k8s-app: kube-dns}}}]
       ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
@@ -190,7 +250,6 @@ EXEC
 )
 fi
 
-peers=$(i=0; while [ $i -lt "$SUPERPI_PODS" ]; do printf 'superpi-%s,' $i; i=$((i + 1)); done | sed 's/,$//')
 # People's devices connect to the service on the page's port, as WebSockets: any pod takes them, and the others find a
 # device at the pod it reached. The URL is the one from where the devices are, which is wss:// where TLS ends before
 # the server's port.
@@ -221,7 +280,9 @@ apiVersion: v1
 kind: ConfigMap
 metadata: {name: superpi, namespace: $ns}
 data:
-  PEERS: "$peers"
+  PEER_PREFIX: "superpi-"
+  METRICS_PORT: "9091"
+  DRAIN_MS: "10000"
   PEER_URL: "http://{pod}.superpi:8080"
   CAPACITY: "$SUPERPI_CAPACITY"
   WORKERS: "$SUPERPI_WORKERS"
@@ -278,6 +339,8 @@ apiVersion: apps/v1
 kind: Deployment
 metadata: {name: superpi-proxy, namespace: $ns}
 spec:
+  replicas: 2
+  strategy: {type: RollingUpdate, rollingUpdate: {maxUnavailable: 0, maxSurge: 1}}
   selector: {matchLabels: {app: superpi-proxy}}
   template:
     metadata:
@@ -309,7 +372,8 @@ kind: StatefulSet
 metadata: {name: superpi, namespace: $ns}
 spec:
   serviceName: superpi
-  replicas: $SUPERPI_PODS
+  replicas: $app_count
+  minReadySeconds: 5
   podManagementPolicy: Parallel
   selector: {matchLabels: {app: superpi}}
   template:
@@ -329,8 +393,9 @@ spec:
           envFrom: [{configMapRef: {name: superpi}}, {secretRef: {name: superpi}}]
           env:
             - {name: POD_NAME, valueFrom: {fieldRef: {fieldPath: metadata.name}}}$exec_env
-          ports: [{containerPort: 8080}]
+          ports: [{containerPort: 8080}, {name: metrics, containerPort: 9091}]
           readinessProbe: {httpGet: {path: /api/health, port: 8080}, periodSeconds: 5}
+          lifecycle: {preStop: {exec: {command: ["/bin/sleep", "3"]}}}
           livenessProbe: {httpGet: {path: /api/health, port: 8080}, periodSeconds: 20, failureThreshold: 6, initialDelaySeconds: 30}
           resources: {requests: {cpu: "$SUPERPI_CPU_REQUEST", memory: "$SUPERPI_MEMORY_REQUEST"}, limits: {cpu: "$SUPERPI_CPU_LIMIT", memory: "$SUPERPI_MEMORY_LIMIT"}}
           # Nothing a model asks for runs here, so the container needs nothing beyond a plain user's rights.
@@ -382,6 +447,8 @@ spec:
   ingress:
     - from: [{podSelector: {matchLabels: {app: superpi}}}, {podSelector: {matchLabels: {app: superpi-proxy}}}]
       ports: [{protocol: TCP, port: 8080}]
+    - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}, podSelector: {matchLabels: {app.kubernetes.io/name: prometheus}}}]
+      ports: [{protocol: TCP, port: 9091}]
   egress:
     - to: [{podSelector: {}}]
     - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}}]
@@ -413,13 +480,25 @@ spec:
 $key_objects
 $exec_objects
 MANIFEST
+if [ "$elastic" = 1 ]; then
+  elastic_manifest | on 'kubectl apply -f -'
+fi
+inactive=
+if [ "$elastic" = 0 ]; then inactive="superpi superpi-exec"
+elif [ "$SUPERPI_EXEC_PODS" = 0 ]; then inactive=superpi-exec; fi
+if [ -n "$inactive" ]; then
+  on "kubectl -n $ns delete hpa $inactive --ignore-not-found"
+  on "if kubectl get crd podmonitors.monitoring.coreos.com >/dev/null 2>&1; then kubectl -n $ns delete podmonitor $inactive --ignore-not-found; fi"
+fi
 # Devices had a port of their own before they came to the page's: its service goes, and the node port with it.
 on "kubectl -n $ns delete service/superpi-devices --ignore-not-found >/dev/null"
 # Without execution pods, none stay from an earlier setting; people's files stay in the work directory.
-if [ "$SUPERPI_EXEC_PODS" -ge 1 ]; then on "kubectl -n $ns rollout status deployment/superpi-exec --timeout=300s"
+if [ "$SUPERPI_EXEC_PODS" -ge 1 ]; then on "kubectl -n $ns rollout status deployment/superpi-exec --timeout=$((exec_count * 2100 + 180))s"
 else on "kubectl -n $ns delete deployment/superpi-exec service/superpi-exec networkpolicy/superpi-exec --ignore-not-found >/dev/null"; fi
 on "kubectl -n $ns rollout status statefulset/superpi --timeout=300s"
 on "kubectl -n $ns rollout status deployment/superpi-proxy --timeout=120s"
 echo "people sign in with a code sent to their phone; the administrators are $SUPERPI_ADMIN_PHONES"
 [ "$device_url" = none ] || echo "people's devices connect to $device_url"
-echo "super-pi answers at http://$SUPERPI_SERVER:$SUPERPI_PORT: $SUPERPI_PODS pods, $((SUPERPI_PODS * SUPERPI_CAPACITY)) people at work at a time; data in $SUPERPI_DATA_DIR, copies in $SUPERPI_BACKUP_DIR; $SUPERPI_EXEC_PODS execution pods, people's work in $SUPERPI_WORK_DIR"
+echo "Super Pi http://$SUPERPI_SERVER:$SUPERPI_PORT"
+if [ "$elastic" = 1 ]; then on "kubectl -n $ns get hpa"
+else echo "$SUPERPI_PODS application pods, $SUPERPI_EXEC_PODS execution pods"; fi

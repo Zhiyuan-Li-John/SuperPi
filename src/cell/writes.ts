@@ -13,7 +13,7 @@ export type Target = { path: string; folder?: true }
 /** What a command writes: its paths, whole, and the words of what in it changes the machine. */
 export type Written = { targets: Target[]; system?: string }
 /** Where a command runs, with platform-specific rules only for a known system. */
-export type Shell = { cwd: string; home: string; windows?: boolean; linux?: boolean }
+export type Shell = { cwd: string; home: string; windows?: boolean; linux?: boolean; inspection?: boolean }
 
 /** A path as paths are compared: slashes one way, a drive as Git Bash names it (`C:\x` is `/c/x`), `.` and `..` resolved. */
 export function plain(path: string, windows = false): string {
@@ -142,6 +142,9 @@ const READS = set(`ls ll la dir cat bat head tail less more wc grep egrep fgrep 
   tasklist ping traceroute dig nslookup host ip ifconfig ipconfig netstat ss route arp ssh sw_vers system_profiler ioreg vm_stat mdfind mdls systeminfo ver findstr clear cls tput
   stty iostat vmstat mpstat getent apt-cache dpkg-query tty numfmt for case select function mktemp`)
 const POWERSHELL_READS = /^(get|test|select|measure|format|convertto|convertfrom|resolve|split|join|compare|group|where|sort|foreach)-[a-z]+$|^write-(output|host|verbose|warning|error|debug|information|progress)$|^out-(null|string|host|default)$/
+// Background inventory can query runtime versions without running scripts or managing processes.
+const VERSION_QUERIES = set('python py node deno bun r rscript julia java javac ruby perl rustc cargo gcc g++ clang clang++ cmake make docker podman uv')
+const NOT_INVENTORY = set('kill pkill killall taskkill ssh scp rsync curl wget ping traceroute dig nslookup host ip ifconfig route arp mktemp')
 /** Commands that change the machine whatever they are given. */
 const SYSTEM = set(`sudo su doas pkexec runas gsudo shutdown reboot halt poweroff init telinit wipefs mkswap swapoff umount partprobe sfdisk gdisk sgdisk losetup cryptsetup
   lvcreate lvremove vgcreate pvcreate format diskpart bcdedit useradd userdel usermod groupadd groupdel groupmod passwd chpasswd visudo adduser deluser chsh chfn setenforce
@@ -282,6 +285,11 @@ export function written(command: string, shell: Shell): Written {
     const exe = words[at]!, name = nameOf(exe).replace(/^(python|pip)[\d.]+$/, '$1'), cmd = CMD.has(name)
     const args = words.slice(at + 1).filter((word) => !(cmd && /^\/[A-Za-z?](:\S*)?$/.test(word)))
     const given = rest(args), sub = args[0]
+    if (shell.inspection) {
+      if (NOT_INVENTORY.has(name)) return sys(name)
+      if (VERSION_QUERIES.has(name) && args.length === 1 && (sub === '--version' || (name === 'python' && sub === '-V'))
+        && /^(?:\/(?:usr\/)?(?:local\/)?bin\/|\/opt\/homebrew\/bin\/)?[\w.+-]+$/.test(exe)) return NONE
+    }
     const wrap = WRAPS[name]
     if (wrap) {
       // The command it runs begins after its own options, and the words it takes itself.

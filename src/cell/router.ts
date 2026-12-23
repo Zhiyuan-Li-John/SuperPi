@@ -155,8 +155,16 @@ export class Router implements Assessor {
     return {
       instructions: this.#options.direct ? DIRECT_ROUTER_PROMPT : ROUTER_PROMPT,
       ...(memory ? { sections: [memory.profile()] } : {}),
-      current: () => standing(store.tickets.list(), this.#options.machines()),
-      window: messages => routerWindow(messages, this.#undecided()),
+      current: () => standing(store.tickets.list().filter(ticket => !this.#options.terminal.deviceChecks.has(ticket.id)), this.#options.machines()),
+      window: messages => {
+        const archived = this.#options.terminal.deviceChecks
+        const visible = archived.size ? messages.filter(message => {
+          if (message.role !== 'user' || typeof message.content !== 'string') return true
+          const id = /^\[ticket ([^ ]+) \| /.exec(message.content)?.[1]
+          return !id || !archived.has(id)
+        }) : messages
+        return routerWindow(visible, this.#undecided())
+      },
       bound: BOUND,
       tools: routerTools(!!memory, this.#options.direct)
         .map((tool) => (tool.name === 'orchestrator_route' ? { ...tool, repair: (args: Record<string, unknown>) => this.#repair(args) } : tool)),

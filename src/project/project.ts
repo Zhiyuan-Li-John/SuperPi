@@ -11,8 +11,8 @@
 import { BACKGROUND_CONTEXT as CONTEXT } from '@earendil-works/chord/context'
 import { type AssistantMessage, withClientIdentity } from '@earendil-works/pi-ai'
 import type { Models } from '@earendil-works/pi-ai/models'
-import { type AgentChange, type Conversation, type ConversationId, createRegistry, defineExtension, GenerationTask, Harness, hook, type PromptSection, section, type SettledSubmissionRecord,
-  type SubmissionId, type TaskId, type ToolRegistration, ToolTask } from '@earendil-works/pi-durable'
+import { type AgentChange, type Conversation, type ConversationId, createRegistry, defineExtension, GenerationTask, Harness, hook, LiveDoc, type PromptSection, section, type SettledSubmissionRecord,
+  type SubmissionId, type TaskId, type ToolRegistration, ToolTask, type Tx } from '@earendil-works/pi-durable'
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node'
 import { exactEdit } from '../tools/edit.ts'
 import { createReadTool, createWriteTool } from '@earendil-works/pi-durable/tools'
@@ -22,7 +22,8 @@ import { NoFile } from '../cell/files.ts'
 import { type Location, locationText, type Place } from '../cell/locations.ts'
 import { CLOUD, type Machines, notesOf } from '../cell/machines.ts'
 import { DECISION, Decision, gate, type Permit, WRITERS } from '../cell/permits.ts'
-import { copy } from '../cell/transfer.ts'
+import { EvidenceStore, type Evidence } from './evidence.ts'
+import type { DocumentStore } from './notebook.ts'
 import { type TranscriptPage, transcriptPage, type TranscriptQuery } from '../cell/transcript.ts'
 import type { Copy, Upload } from '../cell/uploads.ts'
 import type { Mind } from '../llm.ts'
@@ -30,8 +31,8 @@ import { LEAD_PROMPT, MEMBER_PROMPT } from '../prompts.ts'
 import type { Skills } from '../skills.ts'
 import { bash } from '../tools/bash.ts'
 import type { Toolbox } from '../tools/index.ts'
-import { Board, type BoardState, halt, LEAD, LIMITS, LINE, type Line, made, type Member, type Node, noted, PERSON, Refused, request, rouse, said, stands, type Station, write } from './board.ts'
-import { authorized, enroll, leadTools, memberName, memberTools, placed, type TeamHost } from './team.ts'
+import { activeRequests, Board, type BoardState, combined, halt, LEAD, LIMITS, LINE, type Line, made, type Member, type Node, noted, PERSON, Refused, releaseUnused, request, retire, rouse, said, stands, type Station, write } from './board.ts'
+import { authorized, enroll, evidenceImpact, leadTools, memberName, memberTools, placed, sourceAccess, validSource, type TeamHost } from './team.ts'
 import { historyTools } from './history.ts'
 import { HistorySearch } from './history-search.ts'
 
@@ -40,7 +41,8 @@ export const TURNS = 200
 /** Answers whose lines are remembered, so that one answer is told once. */
 const VOICED = 32
 /** Characters of a member's brief the other members are told. */
-const ABOUT = 300
+const ABOUT = 180
+const excerpt = (text: string) => [...text].length > ABOUT ? [...text].slice(0, ABOUT).join('') + '…' : text
 
 /** A project as its team needs it: what it is called, and its folder on the cloud's machine. */
 export type About = { id: string; name: string; folder: string }
@@ -55,12 +57,13 @@ export type TeamOptions = {
   /** The machines the project's members work on, the cloud's first, each with the project's folder there. */
   places: () => (Place & Station)[]
   /** The project's document. */
-  document: { read: () => string; write: (text: string) => void }
+  document: DocumentStore
   /** What is told of the person, as the Router is told it. */
   profile?: { key: string; render: () => string | undefined }
   /** Why no work starts for the person now: they spent what a day may cost. */
   over: () => string | undefined
   /** Puts files the person sent on a machine; answers where each is there. */
+  upload: (id: string) => Upload & { path: string }
   place: (files: readonly Upload[], machine: string) => Promise<Copy[]>
   /** The person's word on what members write on a machine of the person's own. */
   permit?: Permit
@@ -70,7 +73,7 @@ export type TeamOptions = {
   limits?: { seconds?: number; turns?: number }
   spent?: (answer: AssistantMessage, source: 'generation' | 'compaction') => void
   /** The chat or the tree changed. */
-  changed: () => void
+  changed: (board: Readonly<BoardState>) => void
   /** The team has work under way, or rests. */
   working: (working: boolean) => void
   activity?: (activity: Activity) => void
@@ -80,7 +83,7 @@ export type TeamOptions = {
 /** A line of the chat with its id: the lines of a project are in the order of their ids. */
 export type Shown = Line & { id: number }
 /** A team as the person sees it: its requests, its members, who of them has something under way, and how many requests it made on its own of how many it may. */
-export type TeamView = { nodes: Record<string, Node>; members: (Omit<Member, 'conversation' | 'grant'> & { name: string; unavailable?: boolean })[]; busy: string[]; requests: number; limit: number; working: boolean }
+export type TeamView = { evidence: (Omit<Evidence, 'grant'> & { available: boolean })[]; archived: string[]; nodes: Record<string, Node>; members: (Omit<Member, 'conversation' | 'grant'> & { name: string; unavailable?: boolean })[]; busy: string[]; requests: number; limit: number; working: boolean }
 
 const failure = (settled: SettledSubmissionRecord, turns: number): string => {
   if (settled.status !== 'unanswered') return settled.status
@@ -102,7 +105,7 @@ export class Team {
   /** What the team's tools ask of this host: the person's own writes of a member ask the same. */
   readonly #host: TeamHost
   readonly #history: HistorySearch
-  readonly #uses = new Map<TaskId, { agent: string; stations: Station[] }>()
+  readonly #uses = new Map<TaskId, { agent: string; station: Station }>()
 
   private constructor(options: TeamOptions, harness: Harness, root: Conversation, board: Readonly<BoardState>, host: TeamHost, history: HistorySearch) {
     this.#history = history
@@ -134,39 +137,34 @@ export class Team {
     const where = (conversation: ConversationId): Station | undefined => {
       if (team && conversation === team.#root.id) return { machine: CLOUD, folder: options.project().folder }
       const member = board()?.members[who(conversation)]
-      if (member && authorized(host, member)) return { machine: member.machine, folder: member.folder, ...(member.grant ? { grant: member.grant } : {}) }
+      if (member && authorized(host, member)) return { machine: member.machine, folder: member.inputFolder ?? member.folder, ...(member.grant ? { grant: member.grant } : {}) }
     }
     const model = (mind: Mind) => ({ model: { provider: mind.provider, modelId: mind.modelId }, thinkingLevel: mind.thinking, maxTurns: turns })
     const read = createReadTool(toolbox?.images ? { images: toolbox.images } : {}) as ToolRegistration
     const host: TeamHost = {
       lead: () => team!.#root.id,
-      member: () => ({ ...model(minds.member), tools: working, instructions: MEMBER_PROMPT }),
+      member: once => ({ ...model(minds.member), tools: once ? independent : working, instructions: MEMBER_PROMPT }),
       places: options.places,
+      connected: machine => machines.connected(machine),
       reachable: (machine) => machines.reachable(machine),
       prepare: async (location) => {
         const made = await machines.at(location).createDir(location.folder, { recursive: true }, CONTEXT)
         if (!made.ok) throw new Refused(`The project's folder could not be made on ${location.machine}: ${made.error.message}`)
       },
       over: options.over,
-      describe: (text) => {
-        try {
-          options.document.write(text)
-        } catch (error) {
-          throw error instanceof NoFile ? new Refused(`The document is too long: ${Buffer.byteLength(text)} bytes. Keep what the team needs to know, and leave the rest in files of the project's folder.`) : error
-        }
-        options.changed()
-      },
+      document: options.document,
+      evidence: new EvidenceStore(options.state, machines),
       list: async (path, context) => {
         const listed = await machines.at({ machine: CLOUD, folder: options.project().folder }).listDir(path, context)
         if (!listed.ok) throw new Refused(`${path}: ${listed.error.message}`)
         return listed.value.map(({ name, kind, size }) => ({ name, kind, size })).sort((a, b) => (a.name < b.name ? -1 : 1))
       },
-      copy: (from, path, to, target, context) => copy(machines.at(from), path, machines.at(to), target, context),
     }
     // What a member works with: the files and the shell of its machine, the toolbox, the skills, and the team's.
     const history = new HistorySearch()
     const shared = [read, ...historyTools(host.lead, history)]
     const working = [...shared, createWriteTool(), exactEdit(), bash(options.limits?.seconds), ...(toolbox?.tools ?? []), ...(skills ? [skills.tool()] : []), ...memberTools(host)] as ToolRegistration[]
+    const independent = working.filter(tool => !['history_read', 'history_search', 'ask', 'answer'].includes(tool.name))
     // The lead reads what the work made, and does none of it.
     const management = leadTools(host), leading = [...shared, ...management]
     const shown = (args: Record<string, unknown>) => [args.command, args.path, args.query, args.url, args.to, args.name, args.member].find((value) => typeof value === 'string') as string | undefined
@@ -178,7 +176,7 @@ export class Team {
     registry.install(defineExtension({ name: 'project', tools: [...working, ...management],
       // In the order of how seldom each changes.
       sections: [
-        ...(options.profile ? [told(options.profile.key, () => options.profile!.render())] : []),
+        ...(options.profile ? [told(options.profile.key, name => board()?.members[name]?.once ? undefined : options.profile!.render())] : []),
         ...(skilled ? [section('skills', (input, context) => (who(input.conversationId) === LEAD ? undefined : skilled.render(input, context)))] : []),
         section('runtime', (input, context) => {
           if (who(input.conversationId) === LEAD) return undefined
@@ -192,21 +190,48 @@ export class Team {
           }
           return note
         }),
-        told('project', () => {
-          const { name } = options.project(), document = options.document.read().trim()
+        section('project', async (input, context) => {
+          const agent = who(input.conversationId)
+          const { name } = options.project(), latest = options.document.read()
+          const helper = board()?.members[agent]
+          const scopes: string[] = []
+          let revision = latest
+          if (helper) {
+            const live = await input.read.snapshot(LiveDoc, input.conversationId, context)
+            const state = await input.read.snapshot(Board, context)
+            if (!state) throw new Error('Missing project task records')
+            const ids = activeRequests(state, live?.run?.inputs ?? [])
+            // Freeze the scientific rule, never the user's current permissions.
+            const primary = ids[0] ? state.nodes[ids[0]] : undefined, version = primary?.protocol
+            if (typeof version === 'number' && version !== latest.protocolVersion) {
+              revision = options.document.read(primary?.notesVersion ?? version)
+              scopes.push(`Historical assignment ${ids[0]}. Current protocol v${latest.protocolVersion} applies to new work.`)
+            }
+            if (ids.length > 1) for (const id of ids) {
+              const v = state.nodes[id]?.protocol ?? 0
+              scopes.push(`Request ${id}: protocol v${v}` + (v === revision.protocolVersion ? ' (below)' : ' — ' + (options.document.read(v).protocol || '(none)')))
+            }
+          }
+          const document = helper?.once ? '' : revision.text.trim()
           return [`The project: ${name}. Its folder on each of its machines:`, ...options.places().flatMap((place) => {
+            if (helper?.once && place.machine !== helper.machine) return []
+            if (helper?.inputFolder) return [`- ${place.machine}:${helper.inputFolder} (assignment directory)`, ...(place.requirements ? [place.requirements] : [])]
             const notes = notesOf(place)
             return [`- ${locationText(place)}${place.about ? ` (${place.about})` : ''}`, ...(notes ? ['', notes, ''] : [])]
-          }), '', ...(document ? ['The project\'s document:', '', document] : ['The project\'s document is not written yet.'])].join('\n')
+          }), '', `Study notes v${revision.version}. Protocol revision ${revision.protocolVersion}.`,
+          ...scopes, ...(helper?.once ? [] : [`Finding status: ${revision.status}${revision.finding ? ` — ${revision.finding}` : ''}. Evidence for: ${revision.basis.length}, against: ${revision.against.length}.`]),
+          ...(latest.localOnly ? ['Device results are local references only. Do not send any files from personal devices.'] : []),
+          ...(revision.protocol ? ['Constraints set by the person:', revision.protocol] : []), ...(document ? ['The project\'s document:', '', document] : helper?.once ? [] : ['The project\'s document is not written yet.'])].join('\n')
         }),
         told('team', (name) => {
           const members = Object.entries(board()?.members ?? {})
           if (name === LEAD) {
-            return members.length ? ['The team\'s members:', ...members.flatMap(([member, entry]) => ['', `## ${member}`, `Works on ${entry.machine}${authorized(host, entry) ? '' : ' (access withdrawn)'}. Its brief, written by ${entry.by === 'lead' ? 'you' : 'the person'}:`, '', entry.brief])].join('\n')
+            return members.length ? ['The team\'s members:', ...members.flatMap(([member, entry]) => ['', `## ${member}`, `Works on ${entry.machine}${authorized(host, entry) ? '' : ' (access withdrawn)'}. Its brief, written by ${entry.by === 'lead' ? 'you' : 'the person'}:`, '', excerpt(entry.brief)])].join('\n')
               : 'The team has no members yet.'
           }
           const own = board()?.members[name], others = members.filter(([member]) => member !== name)
           if (!own) return undefined
+          if (own.once) return `You are ${name}, a member of this project's team. You work on ${own.machine}:${own.inputFolder ?? own.folder}. This is a fresh one-shot conversation.\n${own.brief}`
           return [`You are ${name}, a member of this project's team. You work on ${locationText(own)}.`, '', `Your brief, written by the ${by(own.by)}:`, '', own.brief, '',
             ...(others.length ? ['The other members:', ...others.map(([member, { machine, brief }]) => `- ${member} (on ${machine}): ${[...brief.replace(/\s+/g, ' ')].slice(0, ABOUT).join('')}`)] : ['The team has no other member yet.'])].join('\n')
         }),
@@ -221,26 +246,16 @@ export class Team {
         }
         const own = where(api.conversationId)
         if (!own) return denied()
+        if (['history_read', 'history_search', 'ask', 'answer'].includes(name) && board()?.members[agent]?.once) return { block: 'An independent one-shot helper works only with its own inputs.' }
         if (!WRITERS.has(name)) return
-        let place = own
-        const stations = [own]
-        if (name === 'copy') {
-          const places = options.places(), to = places.find(one => one.machine === args.to), from = places.find(one => one.machine === args.from)
-          // The tool refuses invalid routes. Never ask to authorize one on the calling member's machine.
-          if (!to || args.from === args.to || !from) {
-            if (await api.memo('project.copy.route', context) !== undefined) return denied()
-            return
-          }
-          const route = JSON.stringify([from.grant, to.grant])
-          if (await api.memo('project.copy.route', route, context) !== route) return denied()
-          stations.push(from, to)
-          if (!stations.every(s => authorized(host, s))) return denied()
-          place = to
-        }
-        if (!permit || stations.every(s => s.machine === CLOUD)) return
-        team!.#uses.set(api.taskId, { agent, stations })
-        const decision = await gate(permit, () => ({ agent, place, tool: name, args }), api, context)
-        if (!stations.every(s => authorized(host, s))) return denied()
+        if (!permit || own.machine === CLOUD) return
+        // File policy uses the assignment cwd. A device grant covers the original project station.
+        const member = board()?.members[agent]
+        if (member?.conversation !== api.conversationId) return denied()
+        const station = { ...own, folder: member.folder }
+        team!.#uses.set(api.taskId, { agent, station })
+        const decision = await gate(permit, () => ({ agent, place: own, tool: name, args }), api, context)
+        if (!authorized(host, station)) return denied()
         if (decision && 'block' in decision) team!.#uses.delete(api.taskId)
         return decision
       }, afterTool: (_call, result, api) => {
@@ -271,13 +286,17 @@ export class Team {
       const watch = (await harness.watchDoc(Board, CONTEXT))!
       team = new Team(options, harness, root, watch.value, host, history)
       // Reopened members inherit the current model and tools.
-      for (const member of Object.values(watch.value.members)) await (await harness.conversation(member.conversation, CONTEXT))?.configure(host.member(), CONTEXT)
+      for (const member of Object.values(watch.value.members)) await (await harness.conversation(member.conversation, CONTEXT))?.configure(host.member(member.once), CONTEXT)
       const graph = await harness.watchTaskGraph(CONTEXT)
       team.#watches.push(watch, graph)
       team.#attend(watch.value)
       team.#rests(activityOf(graph.value, undefined) !== 'settled')
       watch.start(async (call) => { if (call.kind === 'value') team!.#attend(call.value) })
       graph.start(async (call) => { if (call.kind === 'value') team!.#rests(activityOf(call.value, undefined) !== 'settled') })
+      if (Object.values(watch.value.members).some(m => m.once)) {
+        await harness.commit(async tx => releaseUnused(tx, await tx.doc(Board)), CONTEXT)
+      }
+      await team.reconsiderQueue()
       harness.resume()
       return team
     } catch (error) {
@@ -298,9 +317,15 @@ export class Team {
     const busy = new Set(Object.values(board.open).map((open) => (open.node ? board.nodes[open.node]?.to ?? LEAD : LEAD)))
     const members = Object.entries(board.members).map(([name, entry]) => {
       const { conversation: _, grant: __, ...member } = entry
-      return { name, ...member, ...(authorized(this.#host, entry) ? {} : { unavailable: true }) }
+      return { name, ...member, folder: member.inputFolder ?? member.folder, ...(authorized(this.#host, entry) ? {} : { unavailable: true }) }
     })
-    return { nodes: board.nodes, members, busy: [...busy], requests: board.requests, limit: LIMITS.requests, working: this.working }
+    const allowed = sourceAccess(this.#host)
+    const evidence = Object.values(board.evidence ?? {}).map(item => {
+      const { grant: _, sources, ...publicItem } = item
+      const visible = allowed(item)
+      return { ...publicItem, ...(visible && sources ? { sources } : {}), available: visible && !!item.sha256 }
+    })
+    return { nodes: board.nodes, evidence, archived: Object.keys(board.archived ?? {}).filter(name => !name.startsWith('@')), members, busy: [...busy], requests: board.requests, limit: LIMITS.requests, working: this.working }
   }
 
   /**
@@ -328,7 +353,15 @@ export class Team {
 
   /** What the lead, or a member, did: a page of its conversation. Undefined when there is no such member. */
   async transcript(of: string, query: TranscriptQuery): Promise<TranscriptPage | undefined> {
-    const member = this.#board.members[of]
+    // Historical routes resolve the actual submission, even if its member was removed and replaced.
+    if (/^@t[1-9]\d*$/.test(of)) {
+      const node = this.#board.nodes[of.slice(1)]
+      if (!node) return
+      const original = await this.#harness.commit(tx => tx.submission(node.submission), CONTEXT)
+      const handle = original && await this.#harness.conversation(original.conversationId, CONTEXT)
+      return handle && transcriptPage(this.#harness, handle, query, CONTEXT)
+    }
+    const member = Object.hasOwn(this.#board.members, of) ? this.#board.members[of] : this.#board.archived?.[of]
     const conversation = of === LEAD ? this.#root : member && await this.#harness.conversation(member.conversation, CONTEXT)
     return conversation && transcriptPage(this.#harness, conversation, query, CONTEXT)
   }
@@ -337,10 +370,11 @@ export class Team {
   where(of: string): Location | undefined {
     const member = this.#board.members[of]
     return of === LEAD ? { machine: CLOUD, folder: this.#options.project().folder }
-      : member && authorized(this.#host, member) ? { machine: member.machine, folder: member.folder } : undefined
+      : member && authorized(this.#host, member) ? { machine: member.machine, folder: member.inputFolder ?? member.folder } : undefined
   }
 
   checkRecipient(to: string): void {
+    if (this.#board.members[to]?.once) throw new NoFile(409, '一次性成员仅接受负责人的一项派工')
     if (to !== LEAD && !this.#board.members[to]) throw new NoFile(404, `这个项目没有叫“${to}”的成员`)
     if (!this.where(to)) throw new NoFile(409, '成员的设备授权已失效，请在项目中授权设备并编辑成员确认工作位置')
   }
@@ -364,7 +398,10 @@ export class Team {
     const target = member ? (await this.#harness.conversation(member.conversation, CONTEXT))! : this.#root
     const files = message.files?.length ? message.files : undefined, machine = member?.machine ?? CLOUD
     const copies = files ? await this.#options.place(files, machine) : []
-    const more = copies.length ? [`The person sent ${copies.length === 1 ? 'a file' : 'files'} with this, now on ${machine}:`, ...copies.map((one) => `- ${one.name}: ${one.path}`)].join('\n') : undefined
+    // A direct message to a member stays direct. Only materials shared with the lead enter the evidence index.
+    const sources = !member && files ? await Promise.all(files.map(f => this.#host.evidence.upload(this.#options.upload(f.id)))) : []
+    const more = copies.length ? [`The person sent ${copies.length === 1 ? 'a file' : 'files'} with this, now on ${machine}:`, ...copies.map((one) => `- ${one.name}: ${one.path}`),
+      ...sources.map(f => `Evidence ID ${f.id} (original upload): ${f.name}`)].join('\n') : undefined
     const id = await this.#harness.commit(async (tx) => {
       const board = await tx.doc(Board), requestId = `say:${message.id}`
       const current = board.members[to]
@@ -374,20 +411,91 @@ export class Team {
       if (before) return before
       // What the team does from here on is upon this word of the person's.
       board.requests = 0
-      return request(tx, board, target, { from: PERSON, to, text: message.text, requestId, steer: true, ...(more ? { more } : {}), ...(files ? { files: [...files] } : {}) })
+      const { protocolVersion: protocol, version: notesVersion } = this.#options.document.read()
+      const task = await request(tx, board, target, { from: PERSON, to, protocol, notesVersion, text: message.text, requestId, steer: true,
+        mentioned: message.to === LEAD, ...(more ? { more } : {}), ...(files ? { files: [...files] } : {}) })
+      for (const source of sources) {
+        board.evidence ??= {}
+        const version = 1 + Object.values(board.evidence).filter(e => e.machine === CLOUD && e.name === source.name).length
+        board.evidence[source.id] = { ...source, version, author: PERSON, machine: CLOUD, task, used: [], at: Date.now(), protocol, method: '用户提供的原始附件' }
+      }
+      return task
     }, CONTEXT)
     if (member) await this.#harness.commit((tx) => rouse(tx, target.id), CONTEXT)
     return id
   }
 
+  /** The archive stores conversation identity, never a new device grant. */
+  async archive(name: string, restore: boolean): Promise<void> {
+    if (name.startsWith('@') || Object.hasOwn(Object.prototype, name)) throw new NoFile(400, '一次性会话仅供回读')
+    await this.#harness.commit(async tx => {
+      const board = await tx.doc(Board)
+      const from = restore ? board.archived : board.members, member = from?.[name]
+      if (!member || !from || member.once) throw new NoFile(404, '没有这个常驻成员')
+      if (restore && (board.members[name] || Object.keys(board.members).length >= LIMITS.members)) throw new NoFile(409, '成员重名或名额已满')
+      if (Object.values(board.nodes).some(n => n.to === name && n.state === 'working')) throw new NoFile(409, '请先等成员完成或停止任务')
+      board.archived ??= {}
+      const target = restore ? board.members : board.archived
+      target[name] = { ...member }
+      delete from[name]
+      await write(tx, board, { type: 'member', name, at: Date.now(), machine: member.machine, by: PERSON, change: restore ? 'restored' : 'archived' })
+    }, CONTEXT)
+    if (restore) {
+      const member = (await this.#harness.snapshot(Board, CONTEXT))?.members[name]
+      if (member) await (await this.#harness.conversation(member.conversation, CONTEXT))?.configure(this.#host.member(), CONTEXT)
+    }
+  }
+
+  impact(id: string, offset = 0) {
+    return evidenceImpact(this.#host, this.#board.evidence ?? {}, id, offset)
+  }
+
+  async result(id: string) {
+    const item = this.#board.evidence?.[id]
+    if (!item?.sha256 || !validSource(this.#host, item)) throw new NoFile(404, '成果不在这个项目、仅存于原机或授权已收回')
+    const path = await this.#host.evidence.verify(item)
+    if (!validSource(this.#host, item)) throw new NoFile(409, '设备授权已变更')
+    return { name: item.name, path, size: item.size }
+  }
+
+  /** Durable withdraws queued inputs only. An already placed run finishes under its original protocol. */
+  async reconsiderQueue(): Promise<void> {
+    const state = await this.#harness.snapshot(Board, CONTEXT)
+    if (!state) return
+    const protocol = this.#host.document.read().protocolVersion
+    for (const node of Object.values(state.nodes)) {
+      if (node.state === 'working' && node.from === LEAD && node.protocol !== undefined && node.protocol !== protocol) {
+        await this.#harness.abortSubmission(node.submission, CONTEXT)
+      }
+    }
+  }
+
+  /** Stop one worker's active and queued assignments. Detached external jobs need independent reconciliation. */
+  async stopMember(name: string): Promise<void> {
+    const target = this.#board.members[name]
+    if (!target || !Object.hasOwn(this.#board.members, name)) throw new NoFile(404, '没有这个成员')
+    await this.#harness.commit(async tx => {
+      const board = await tx.doc(Board)
+      if (board.members[name]?.conversation !== target.conversation) throw new NoFile(409, '成员已变化')
+      await halt(tx, board, n => n.to === name, PERSON, name)
+    }, CONTEXT)
+    for (const [id, step] of this.#uses) if (step.agent === name) {
+      this.#options.permit?.over(id)
+      this.#uses.delete(id)
+    }
+    await (await this.#harness.conversation(target.conversation, CONTEXT))?.abort(CONTEXT, { background: true })
+  }
+
   /** Stops the team, whatever it is doing: every request that was under way is stopped, and nothing more is told of them. */
   async stop(): Promise<void> {
+    const members = await this.#members()
     await this.#harness.commit(async (tx) => {
       const board = await tx.doc(Board)
       await halt(tx, board, () => true, PERSON)
       board.open = {}
+      await releaseUnused(tx, board)
     }, CONTEXT)
-    await Promise.all([this.#root, ...await this.#members()].map((conversation) => conversation.abort(CONTEXT, { background: true })))
+    await Promise.all([this.#root, ...members].map((conversation) => conversation.abort(CONTEXT, { background: true })))
   }
 
   /**
@@ -425,7 +533,7 @@ export class Team {
     await this.#harness.commit(async (tx) => {
       const board = await tx.doc(Board), left = board.members[name]
       if (!left) return
-      await halt(tx, board, (node) => node.to === name, PERSON, name)
+      await this.#interruptAssignments(tx, board, node => node.to === name, '成员已移出项目', name)
       delete board.members[name]
       await write(tx, board, { type: 'member', at: Date.now(), name, by: 'person', change: 'left', machine: left.machine })
     }, CONTEXT)
@@ -438,27 +546,51 @@ export class Team {
    */
   async signal(task: TaskId, allow: boolean): Promise<boolean> {
     // A stale approval must also wake the waiting step so it can finish as refused.
-    const valid = !allow || this.#uses.get(task)?.stations.every(s => authorized(this.#host, s)) === true
+    const step = this.#uses.get(task)
+    const valid = !allow || (!!step && authorized(this.#host, step.station))
     const result = await this.#harness.signal(task, Decision, DECISION, { allow: valid && allow }, CONTEXT)
     return valid && (result === 'delivered' || result === 'duplicate')
   }
 
-  /** Withdraw only the affected conversations, including copies initiated on another machine. */
+  async #interrupted(tx: Tx, board: BoardState, id: string, reason: string): Promise<void> {
+    const node = board.nodes[id]!
+    const content = [`[${id} · ${node.to} did not answer]\n${reason} ${node.title}`,
+      ...(node.checkpoint ? [`External job status unknown: ${JSON.stringify(node.checkpoint.job)}. Check before retry.`] : []), stands(board)].join('\n\n')
+    board.open[await this.#root.admit(tx, { type: 'input', content, entry: { kind: 'project.report', data: { node: id } },
+      requestId: `report:${id}`, whenBusy: 'followUp' })] = { report: id }
+  }
+
+  /** Report a partial loss of execution capacity once, without restarting any external operation. */
+  async #interruptAssignments(tx: Tx, board: BoardState, affected: (node: Node) => boolean, reason: string, member?: string): Promise<void> {
+    await halt(tx, board, affected, PERSON, member, reason, async stopped => {
+      const jobs = stopped.filter(id => board.nodes[id]!.from === LEAD), first = jobs[0]
+      if (!first) return
+      const summary = jobs.map(id => {
+        const node = board.nodes[id]!
+        return `${id} on ${node.machine} stopped` + (id !== first && node.checkpoint ? `, external status unknown: ${JSON.stringify(node.checkpoint.job)}` : '')
+      })
+      await this.#interrupted(tx, board, first, reason + '. ' + summary.join(', ') + '.')
+    })
+  }
+
+  /** Withdraw the affected conversations and their pending approvals. */
   async revoke(machines: Set<string>): Promise<void> {
     const affected = new Set(Object.entries(this.#board.members).filter(([, member]) => machines.has(member.machine)).map(([name]) => name))
     for (const step of this.#uses.values()) {
-      if (step.stations.some(s => machines.has(s.machine))) affected.add(step.agent)
+      if (machines.has(step.station.machine)) affected.add(step.agent)
     }
     for (const [id, step] of this.#uses) if (affected.has(step.agent)) {
       this.#options.permit?.over(id)
       this.#uses.delete(id)
     }
     if (!affected.size) return
+    const currentMembers = this.#board.members
     await this.#harness.commit(async tx => {
-      await halt(tx, await tx.doc(Board), node => affected.has(node.to), PERSON)
+      const board = await tx.doc(Board)
+      await this.#interruptAssignments(tx, board, node => affected.has(node.to), '执行设备授权已撤销')
     }, CONTEXT)
     for (const name of affected) {
-      const member = this.#board.members[name]
+      const member = currentMembers[name]
       if (member) await (await this.#harness.conversation(member.conversation, CONTEXT))?.abort(CONTEXT, { background: true })
     }
   }
@@ -500,7 +632,7 @@ export class Team {
       })().catch((error: unknown) => { if (!this.#closed) this.#options.report?.(error) }).finally(() => this.#following.delete(id))
     }
     if (this.working !== before) this.#options.working(this.working)
-    this.#options.changed()
+    this.#options.changed(board)
   }
 
   /**
@@ -519,12 +651,27 @@ export class Team {
       // One that was taken back as its conversation was stopped is stopped, and nothing is told of it.
       const stopped = settled.status === 'unanswered' && settled.reason === 'aborted'
       delete board.open[settled.id]
+      if (settled.conversationId === this.#root.id) await releaseUnused(tx, board)
+      if (node && done && await combined(tx, board, node, done)) node.replyKind = 'combined'
       if (node) Object.assign(node, { state: stopped ? 'stopped' : done ? 'answered' : 'failed', ended: at })
+      if (id && node) {
+        if (!done && !stopped) node.reason = failure(settled, turns)
+        retire(board, id, node)
+      }
+      if (stopped && id && node?.from === LEAD && settled.type === 'input' && settled.entry === undefined &&
+          node.protocol !== undefined && node.protocol !== this.#host.document.read().protocolVersion) {
+        node.reason = '研究口径已变更，排队任务未开始'
+        await this.#interrupted(tx, board, id, `Protocol changed. Reconsider ${id} before assigning again.`)
+      }
       if (id && node && !stopped) {
+        const outputs = Object.values(board.evidence ?? {}).filter(e => e.task === id)
+        const notice = outputs.map(e => `${e.id} · ${e.name} v${e.version} · ${e.sha256 ? 'snapshot' : 'local only'}`)
+        if (node.protocol !== undefined && node.protocol !== this.#options.document.read().protocolVersion) notice.push('Older protocol: check before use.')
+        if (node.checkpoint) notice.push(`External job (check before retry): ${node.checkpoint.job}`)
         const heard = done ? `[${id} · ${node.to} answered]\n${text || '(It ended its run without a word.)'}`
-          : `[${id} · ${node.to} did not answer]\n${node.to} did not answer ${id}: ${failure(settled, turns)}. Its conversation holds what it did: a task you give it next goes on from there.`
+          : `[${id} · ${node.to} did not answer]\n${node.to} did not answer ${id}: ${failure(settled, turns)}. ${node.once ? 'This one-shot member has retired.' : 'Its next task continues the same conversation.'}`
         if (node.from === LEAD) {
-          board.open[await this.#root.admit(tx, { type: 'input', content: `${heard}\n\n${stands(board)}`, entry: { kind: 'project.report', data: { node: id } }, requestId: `report:${id}`, whenBusy: 'followUp' })] = { report: id }
+          board.open[await this.#root.admit(tx, { type: 'input', content: [heard, ...notice, stands(board)].join('\n\n'), entry: { kind: 'project.report', data: { node: id } }, requestId: `report:${id}`, whenBusy: 'followUp' })] = { report: id }
         } else if (node.from === PERSON && node.to !== LEAD) {
           await this.#root.admit(tx, noted(id, node, heard, at))
         }

@@ -49,7 +49,7 @@ export type Choice = 'once' | 'always' | 'deny'
  * command, or the file), and why: the `paths` it writes outside of what is allowed, or `system`, the words of what
  * changes the machine. `folders` are what "from now on" would allow; none where that is not offered.
  */
-export type Ask = { id: string; agent?: string; machine: string; tool: string; detail: string; system?: string; paths: string[]; folders: string[]; at: string }
+export type Ask = { id: string; agent?: string; machine: string; tool: string; detail: string; system?: string; paths: string[]; folders: string[]; at: string; until: number }
 /** A call as it is asked about: its task, the conversation's agent, where it runs, and what it is. */
 export type Call = { task: TaskId; agent?: string; place: Location; tool: string; args: Record<string, unknown> }
 /** Saved with the tool task before it sleeps. This identifies a question, never a grant. */
@@ -60,7 +60,7 @@ export type Permit = {
   question: (call: Call) => Promise<Question | undefined>
   original: (device: string, machine: string) => boolean
   /** Show the question saved with this step, including after takeover. */
-  hold: (call: Call, question: Question) => void
+  hold: (call: Call, question: Question, until: number) => void
   /** The call waits no longer: it was decided, went ahead, or ended. */
   over: (task: TaskId) => void
 }
@@ -91,9 +91,14 @@ export async function gate(permit: Permit, call: () => Omit<Call, 'task'> | Prom
   if (told) return void over()
   const question = saved ?? await permit.question(step)
   if (!question) return void over()
-  permit.hold(step, saved ?? await api.memo('permit.question', question, context))
+  const until = await api.memo('permit.until', api.now() + WAIT, context)
+  if (api.now() >= until) {
+    over()
+    return { block: UNANSWERED }
+  }
+  permit.hold(step, saved ?? await api.memo('permit.question', question, context), until)
   waiting?.(true)
-  return { sleep: { signals: [Decision.key(DECISION)], until: await api.memo('permit.until', api.now() + WAIT, context) } }
+  return { sleep: { signals: [Decision.key(DECISION)], until } }
 }
 
 export type PermitsOptions = {
@@ -195,13 +200,13 @@ export class Permits {
     return {
       question: (call) => this.#needs(call.place, call.tool, call.args),
       original: (device, machine) => this.#options.machines.devices().some(one => one.id === device && one.name === machine),
-      hold: (call, question) => {
+      hold: (call, question, until) => {
         const held = this.#held.get(session), id = String(call.task)
         // Asked once: a call that is looked at again, as its Session is opened again, is the same question.
         if (!held?.has(id)) {
           const detail = String((call.tool === 'bash' ? call.args.command : destination(call.tool, call.args)) ?? '')
           this.#held.set(session, (held ?? new Map<string, Held>()).set(id, { id, ...(call.agent ? { agent: call.agent } : {}), machine: call.place.machine, tool: call.tool,
-            detail: detail.length > SHOWN ? `${detail.slice(0, SHOWN)}…` : detail, ...question, task: call.task, place: call.place, args: call.args }))
+            detail: detail.length > SHOWN ? `${detail.slice(0, SHOWN)}…` : detail, ...question, until, task: call.task, place: call.place, args: call.args }))
           this.#options.changed()
         }
       },
@@ -237,6 +242,8 @@ export class Permits {
   async decide(session: string, id: string, choice: Choice): Promise<void> {
     const held = this.#held.get(session)?.get(id)
     if (!held || this.#options.tenant.store.tickets.get(session)?.ended) throw new Refused('这个授权请求已经处理过了')
+    // The scheduler may still be catching up after a pause. Its original deadline also bounds the UI decision.
+    if (Date.now() >= held.until) throw new Refused('这个授权请求已经过期')
     if (choice !== 'deny') {
       const { machines } = this.#options
       if (!machines.devices().some(one => one.id === held.device && one.name === held.machine)) throw new Refused('原设备已移除，请拒绝这一步或停止任务')
@@ -258,7 +265,7 @@ export class Permits {
       for (const [id, ask] of held) {
         if (!this.#options.machines.devices().some(one => one.id === ask.device && one.pod)) continue
         if (await this.#needs(ask.place, ask.tool, ask.args).catch(() => true)) continue
-        if (this.#held.get(session)?.get(id) !== ask) continue
+        if (this.#held.get(session)?.get(id) !== ask || Date.now() >= ask.until) continue
         await this.#options.signal(session, ask.task, true)
         held.delete(id)
       }

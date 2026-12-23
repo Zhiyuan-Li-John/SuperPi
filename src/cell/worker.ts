@@ -55,7 +55,7 @@ export function ticketMessage(ticket: Ticket, assignment: Assignment, trigger: (
 export function inputMessage(ticket: Ticket, input: TicketInput, trigger: (id: string) => Trigger | undefined): string | undefined {
   if (input.kind === 'trigger') {
     const stored = trigger(input.triggerId)
-    return stored && followUp({ from: stored.ticket === ticket.id ? 'ticket' : 'chat', message_id: stored.id, text: stored.text,
+    return stored && followUp({ from: stored.channel?.address.ticket === ticket.id ? 'ticket' : 'chat', message_id: stored.id, text: stored.text,
       ...(input.note ? { note: input.note } : {}), ...(input.context ? { context: true } : {}) })
   }
   if (input.kind === 'note') return followUp({ note: `For context only: ${input.text}` })

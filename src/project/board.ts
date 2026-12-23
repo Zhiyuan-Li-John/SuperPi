@@ -1,8 +1,8 @@
 /**
  * What a project's team has under way, and what it did: the session's one document of its harness.
  *
- * A project has two layers, as p2 has: a lead (the harness's root conversation) and members, each a conversation of
- * its own that stays. Everything that happens between them is one thing: a request, made to one of them, that its run
+ * One durable session hosts the lead, persistent station conversations and one-shot helpers.
+ * They collaborate through requests, each admitted to a particular conversation, that its run
  * answers with its last words. The person asks the lead or a member, the lead gives a member a task, a member asks
  * another member or the lead. A request is a node here, and a line of the chat; its answer is another line. The chat
  * and the tree are two readings of the same records.
@@ -12,6 +12,8 @@
  */
 import { type ConversationId, defineDoc, defineSignal, LiveDoc, type SubmissionDraft, type SubmissionId, type TaskId, type Tx } from '@earendil-works/pi-durable'
 import { obj } from '@earendil-works/pi-schema'
+import { Refused } from '../cell/tools.ts'
+import type { Evidence } from './evidence.ts'
 import type { Upload } from '../cell/uploads.ts'
 
 /** Who a request is from or to beside the members, by their names. */
@@ -28,14 +30,19 @@ export const LIMITS = { members: 12, requests: 60, depth: 2, brief: 4000, name: 
  * lines of the chat; `waits` is the call of a member's `ask` that sleeps until it is answered.
  */
 export type Node = { from: string; to: string; under?: string; after?: string; title: string; state: 'working' | 'answered' | 'failed' | 'stopped';
+  interrupted?: string; replyKind?: 'combined'; machine?: string; once?: boolean; protocol?: number; notesVersion?: number; inputs?: string[]; retryOf?: string; checkpoint?: { job: string; until: number; reconnectUntil?: number }; reason?: string
   at: number; ended?: number; submission: SubmissionId; ask: number; answer?: number; waits?: TaskId }
 /** A grant belongs to one project and one installation. The cloud needs no grant. */
 export type Station = { machine: string; folder: string; grant?: string }
 /** A member: its conversation, what it is for, where it works, and who wrote it. */
-export type Member = Station & { conversation: ConversationId; brief: string; by: 'lead' | 'person'; at: number }
+export type Member = Station & { inputFolder?: string; conversation: ConversationId; brief: string; by: 'lead' | 'person'; at: number; once?: boolean }
 /** A submission that is followed until it settles: a request (`node`), or the report of one to the lead (`report`). */
 export type Open = { node?: string; report?: string }
 export type BoardState = {
+  evidence?: Record<string, Evidence>
+  /** Grant that recorded an external job. Never copied to another member or exported. */
+  jobGrants?: Record<string, string>
+  archived?: Record<string, Member>
   /** The conversation that holds the chat's lines; 0 before it is made. */
   log: ConversationId
   /** Requests so far: the next one is `t<count + 1>`. */
@@ -64,16 +71,16 @@ export const Came = defineSignal({ name: 'superpi.project.came', version: 1, sch
 export const LINE = 'project.line'
 /** A line of the chat. */
 export type Line = { at: number } & (
-  | { type: 'ask'; node: string; from: string; to: string; under?: string; text: string; files?: Upload[] }
+  | { type: 'ask'; node: string; from: string; to: string; under?: string; text: string; mentioned?: boolean; files?: Upload[] }
   | { type: 'answer'; node: string; from: string; to: string; text: string }
   /** The lead's words after a member's report: to the person. */
   | { type: 'say'; from: string; text: string }
   /** A run that ended without an answer. */
   | { type: 'fail'; node?: string; from: string; reason: string }
   | { type: 'stop'; by: string; nodes: string[]; member?: string }
-  | { type: 'member'; name: string; by: string; change: 'joined' | 'changed' | 'left'; machine: string })
+  | { type: 'member'; name: string; by: string; change: 'joined' | 'changed' | 'left' | 'archived' | 'restored'; machine: string })
 
-export { Refused } from '../cell/tools.ts'
+export { Refused }
 
 /** The member a conversation is, by name; the lead for any other. */
 export const nameOf = (board: Readonly<BoardState>, conversation: ConversationId): string =>
@@ -83,6 +90,23 @@ export const nameOf = (board: Readonly<BoardState>, conversation: ConversationId
 export async function current(tx: Tx, board: Readonly<BoardState>, conversation: ConversationId): Promise<Open> {
   for (const id of (await tx.doc(LiveDoc, conversation)).run?.inputs ?? []) if (board.open[id]) return board.open[id]
   return {}
+}
+
+/** Only inputs actually placed in this run can own a result. Follow-ups in the queue cannot. */
+export function activeRequests(board: Readonly<BoardState>, inputs: readonly SubmissionId[]): string[] {
+  return inputs.flatMap(key => {
+    const id = board.open[key]?.node
+    return id && board.nodes[id]?.state === 'working' ? [id] : []
+  })
+}
+
+export async function ownerOf(tx: Tx, board: Readonly<BoardState>, conversation: ConversationId, requested?: string): Promise<string> {
+  const active = activeRequests(board, (await tx.doc(LiveDoc, conversation)).run?.inputs ?? [])
+  const id = requested ?? (active.length === 1 ? active[0] : undefined)
+  if (!id || !active.includes(id) || board.members[board.nodes[id]!.to]?.conversation !== conversation) {
+    throw new Refused(`Specify request from this run: ${active.join(', ') || 'none'}.`)
+  }
+  return id
 }
 
 /** Whether `to` waits, directly or through others, for an answer of `from`: a question from `from` to `to` would then never be answered. */
@@ -139,8 +163,10 @@ export function stands(board: Readonly<BoardState>): string {
 }
 
 export type Asking = { from: string; to: string; under?: string; after?: string; text: string;
+  /** Show an explicit @ for the default recipient in the shared chat. */
+  mentioned?: boolean
   /** What the one asked reads after the request itself: where the person's files are. */
-  more?: string; files?: Upload[]; requestId: string;
+  more?: string; files?: Upload[]; requestId: string; inputs?: string[]; retryOf?: string; protocol?: number; notesVersion?: number
   /** The call that sleeps until the request is answered: a member's `ask`. */
   waits?: TaskId
   /** Whether the request reaches one that is at work after the step it is at, and not after all it does. */
@@ -166,10 +192,24 @@ export async function request(tx: Tx, board: BoardState, asked: Asked, asking: A
   board.nodes[id] = { from, to, ...(under ? { under } : {}), ...(after ? { after } : {}), title: [...text.replace(/\s+/g, ' ')].slice(0, LIMITS.title).join(''), state: 'working', at, submission: 0 as SubmissionId, ask: 0,
     ...(waits ? { waits } : {}) }
   const node = board.nodes[id]!
+  if (asking.steer && to !== LEAD) {
+    const interrupted = (await current(tx, board, asked.id)).node
+    if (interrupted) node.interrupted = interrupted
+  }
+  const worker = board.members[to]
+  if (worker) {
+    node.machine = worker.machine
+    if (worker.once) node.once = true
+  }
+  if (asking.inputs?.length) node.inputs = asking.inputs
+  if (asking.retryOf) node.retryOf = asking.retryOf
+  if (asking.notesVersion !== undefined) node.notesVersion = asking.notesVersion
+  if (asking.protocol !== undefined) node.protocol = asking.protocol
   const content = [`${heading(id, from)}\n${text}`, ...(asking.more ? [asking.more] : []), ...(to === LEAD ? [stands(board)] : [])].join('\n\n')
   node.submission = await asked.admit(tx, { type: 'input', content, entry: { kind: 'project.request', data: { node: id } },
     requestId: asking.requestId, whenBusy: asking.steer ? 'steer' : 'followUp', ...(waits ? { notify: { taskId: waits, key: 'answered' } } : {}) })
-  node.ask = await write(tx, board, { type: 'ask', at, node: id, from, to, ...(under ? { under } : {}), text, ...(asking.files?.length ? { files: asking.files } : {}) })
+  node.ask = await write(tx, board, { type: 'ask', at, node: id, from, to, ...(under ? { under } : {}), text,
+    ...(asking.mentioned ? { mentioned: true } : {}), ...(asking.files?.length ? { files: asking.files } : {}) })
   board.open[node.submission] = { node: id }
   return id
 }
@@ -181,7 +221,12 @@ export async function request(tx: Tx, board: BoardState, asked: Asked, asking: A
  */
 export async function rouse(tx: Tx, conversation: ConversationId): Promise<void> {
   const waits = (await tx.doc(LiveDoc, conversation)).tools?.find((slot) => slot.name === 'wait' && slot.status !== 'done')?.taskId
-  if (waits) await tx.signal(waits, Came, 'asked', {})
+  if (waits) {
+    const state = (await tx.task(waits))?.state
+    // A timed-out pi signal key cannot wake the next sleep of the same tool.
+    const signal = state?.status === 'sleeping' && state.signals?.find(s => s.signal === Came.name)
+    await tx.signal(waits, Came, signal ? signal.key : 'asked', {})
+  }
 }
 
 /** The request a submission of a conversation was made as, when it was: a call that is made again makes none. */
@@ -190,17 +235,54 @@ export async function made(tx: Tx, board: Readonly<BoardState>, conversation: Co
   return before && Object.entries(board.nodes).find(([, node]) => node.submission === before.id)?.[0]
 }
 
+/** A final report may settle both the assignment and a question that arrived mid-run. */
+export async function combined(tx: Tx, board: Readonly<BoardState>, node: Node, answer: number): Promise<boolean> {
+  const original = node.interrupted && board.nodes[node.interrupted]
+  if (!original) return false
+  const prior = await tx.submission(original.submission)
+  return prior?.type === 'input' && prior.status === 'done' && prior.answer === answer
+}
+
+/** A one-shot enrolment can be corrected until its Lead turn ends. Never reap a working member. */
+export async function releaseUnused(tx: Tx, board: BoardState): Promise<void> {
+  if (Object.values(board.open).some(o => o.report || (o.node && board.nodes[o.node]?.to === LEAD))) return
+  for (const [name, member] of Object.entries(board.members)) {
+    if (!member.once || Object.values(board.nodes).some(n => n.to === name && n.state === 'working')) continue
+    delete board.members[name]
+    await write(tx, board, { type: 'member', at: Date.now(), name, by: LEAD, change: 'left', machine: member.machine })
+  }
+}
+
+/** One-shot workers leave the roster; their original conversations remain addressable by task. */
+export function retire(board: BoardState, id: string, node: Node) {
+  if (!node.once) return
+  const member = board.members[node.to]
+  if (member?.once) {
+    board.archived ??= {}
+    board.archived[`@${id}`] = { ...member }
+    delete board.members[node.to]
+  }
+}
+
 /**
  * Ends the requests `which` picks without an answer, inside a commit: they are stopped, followed no longer, and the
  * chat says so. Gives their ids.
  */
-export async function halt(tx: Tx, board: BoardState, which: (node: Node) => boolean, by: string, member?: string): Promise<string[]> {
+export async function halt(tx: Tx, board: BoardState, which: (node: Node) => boolean, by: string, member?: string,
+  reason?: string, beforeLog?: (ids: string[]) => Promise<void>): Promise<string[]> {
   const stopped = Object.entries(board.nodes).filter(([, node]) => node.state === 'working' && which(node))
-  for (const [, node] of stopped) {
+  for (const [id, node] of stopped) {
+    retire(board, id, node)
     node.state = 'stopped'
+    node.reason = reason ?? (by === LEAD ? '负责人停止' : '用户停止')
     node.ended = Date.now()
     delete board.open[node.submission]
   }
-  if (stopped.length) await write(tx, board, { type: 'stop', at: Date.now(), by, nodes: stopped.map(([id]) => id), ...(member ? { member } : {}) })
-  return stopped.map(([id]) => id)
+  const ids = stopped.map(([id]) => id)
+  if (ids.length) {
+    // Durable requires admission before the first table write in this transaction.
+    await beforeLog?.(ids)
+    await write(tx, board, { type: 'stop', at: Date.now(), by, nodes: ids, ...(member ? { member } : {}) })
+  }
+  return ids
 }

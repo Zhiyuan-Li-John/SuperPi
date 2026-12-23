@@ -210,6 +210,38 @@ describe.skipIf(!existsSync(join(programs, `superpi-device-${system}`)))('a mach
     expect(readFileSync(receipt, 'utf8')).toBe('committed\n')
   }, 60_000)
 
+  test('a scheduled check waits for its original device, reads a late receipt and submits only once', async () => {
+    const { pods, browser, client, model } = await setup(true)
+    const ann = await browser(), start = await client(ann, 'lab'), first = start()
+    const cell = await pods[0]!.cell(ann.tenant)
+    const link = (online: boolean) => expect.poll(() => cell.machines.reachable('lab'), { timeout: 15_000, interval: 50 }).toBe(online)
+    await link(true)
+    const project = await cell.projects.create('independent instrument')
+    await cell.projects.give(project.id, ['lab'])
+    const team = await cell.projects.team(project.id)
+    await team.enroll('runner', 'Collect receipts.', 'lab')
+    const folder = team.where('runner')!.folder
+    const steps = [bash('echo submitted >> submits'),
+      { calls: [{ name: 'wait', args: { seconds: 2, job: 'instrument-30' } }] },
+      { calls: [{ name: 'read', args: { path: 'receipt' } }] }, words('checked')]
+    model.reply = () => steps.shift() ?? words('unexpected')
+    await cell.projects.say(project.id, { id: 'start', text: 'run', to: 'runner' })
+    const current = () => team.view().nodes.t1?.checkpoint
+    await expect.poll(() => current()?.job).toBe('instrument-30')
+    await first.stop()
+    await link(false)
+    await expect.poll(() => current()?.reconnectUntil, { timeout: 6000 }).toBeDefined()
+    expect(model.asked).toHaveLength(2)
+    const code = `receipt-${Date.now()}`
+    writeFileSync(join(folder, 'receipt'), code)
+    start()
+    await link(true)
+    await quiet(cell)
+    expect(model.asked.at(-1)?.lines.at(-1)).toContain(code)
+    expect(current()?.reconnectUntil).toBeUndefined()
+    expect(readFileSync(join(folder, 'submits'), 'utf8')).toBe('submitted\n')
+  }, 60_000)
+
   test('an approval stays on the disconnected device through takeover while another device keeps working', async () => {
     const { there, pods, browser, client, model } = await setup()
     const ann = await browser()

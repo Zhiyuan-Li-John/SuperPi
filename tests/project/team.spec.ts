@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { afterEach, describe, expect, test } from 'vitest'
+import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context'
+import { copy } from '../../src/cell/transfer.ts'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 import { ownerPolicy } from '../../src/cell/policy.ts'
 import { Devices } from '../../src/devices/store.ts'
 import type { PodOptions } from '../../src/cell/pod.ts'
@@ -50,6 +52,465 @@ describe('a project\'s team: a lead and the members it writes, at work on one qu
   /** The research tree: each request with who gave it to whom, what it is under, what it came after, and how it stands. */
   const tree = async (cell: Cell, project: string) => Object.entries((await cell.projects.team(project)).view().nodes)
     .map(([id, node]) => `${id} ${node.from} -> ${node.to}${node.under ? ` under ${node.under}` : ''}${node.after ? ` after ${node.after}` : ''}: ${node.state}`)
+
+  test('a finding states exactly what the evidence supports and stays with its revision', async () => {
+    let source = ''
+    const { cell, project, ask, a, id, pod, model } = await study({
+      member: () => [call('write', { path: 'sample', content: '1' }), call('deliver', { path: 'sample', method: 'measure' }), words('Done.')],
+      lead: () => [call('document', { base: 0, text: 'Two analyses', finding: 'Not all stations passed.', status: 'supported', basis: [source] }), words('OK')],
+    })
+    const team = await cell.projects.team(project.id)
+    await team.enroll('station', 'Measure.')
+    await ask('first', 'station')
+    await quiet(cell)
+    source = team.view().evidence[0]!.id
+    await ask('interpret')
+    await quiet(cell)
+    expect(answers(lead(model).at(-1)!)).toContain('Written v1.')
+    expect(team.impact(source)).toMatchObject({ cited: 'basis', revision: 1 })
+    const book = cell.projects.notebook
+    expect(book.current(project.id)).toMatchObject({ finding: 'Not all stations passed.', status: 'supported', basis: [source] })
+    await cell.projects.describe(project.id, 'new question', 1)
+    expect(book.current(project.id).finding).toBeUndefined()
+    expect(book.current(project.id).status).toBe('open')
+    await a.close()
+    const reopened = await pod('next').cell(id)
+    expect(reopened.projects.notebook.current(project.id, 1).finding).toBe('Not all stations passed.')
+  })
+
+  test('declared local sources remain separate from snapshots and grants after restart', async () => {
+    const hash = 'a'.repeat(64)
+    let target = ''
+    const { cell, project, ask, a, id, pod, model } = await study({
+      member: g => [call('write', { path: 'report', content: g.text }),
+        call('deliver', { path: 'report', method: 'in place', sources: [{ path: 'data/source.csv', ...(g.text === 'unknown' ? {} : { sha256: g.text === 'new' ? 'b'.repeat(64) : hash }) }] }), words('Done.')],
+      lead: () => [call('evidence', { impact: target }), words('Read.')],
+    }, ['lab'])
+    const team = await cell.projects.team(project.id)
+    await team.enroll('station', 'Measure.', 'lab')
+    await team.enroll('other', 'Measure.')
+    for (const msg of ['first', 'again', 'new', 'unknown', 'other']) {
+      await ask(msg, msg === 'other' ? 'other' : 'station')
+      await quiet(cell)
+    }
+    const items = team.view().evidence
+    expect(items).toHaveLength(5)
+    target = items[0]!.id
+    expect(items[0]).toMatchObject({ sources: [{ path: 'data/source.csv', sha256: hash }], used: [] })
+    await ask('impact')
+    await quiet(cell)
+    const result = JSON.parse(answers(lead(model).at(-1)!).at(-1)!)
+    expect(result.page.map((r: { relation: string }) => r.relation)).toEqual(['same-source', 'different-version', 'unknown-version'])
+    expect(JSON.stringify(result)).not.toContain(items[4]!.id)
+    await a.close()
+    const next = await pod('next').cell(id), reopened = await next.projects.team(project.id)
+    expect(reopened.impact(target).page).toEqual(result.page)
+    await next.projects.give(project.id, [])
+    expect(() => reopened.impact(target)).toThrow()
+    expect(reopened.view().evidence[0]!.sources).toBeUndefined()
+    await next.projects.give(project.id, ['lab'])
+    expect(() => reopened.impact(target)).toThrow()
+  })
+
+  test('a one-shot on a granted device can run and deliver within its assignment, but cannot reuse revoked approval', async () => {
+    let file = '', outside = ''
+    const { cell, project, ask, model, dirs } = await study({
+      lead: g => g.head === 'from the person' ? [
+        call('member', { name: 'fresh', machine: 'lab', brief: 'recompute', once: true }),
+        call('assign', { to: 'fresh', files: [file], task: 'reproduce' }), words('')] : [words('seen')],
+      member: (_g, name) => name === 'fresh' ? [
+        bash('echo 17 > measured.txt'), call('write', { path: 'report', content: 'done' }),
+        call('deliver', { path: 'measured.txt', used: [file], method: 'in assignment' }),
+        call('deliver', { path: 'report', used: [file], method: 'in assignment' }),
+        call('write', { path: outside, content: 'blocked' }), words('finished')]
+        : [call('write', { path: 'source.txt', content: '17' }), call('deliver', { path: 'source.txt', method: 'raw' }), words('input')],
+    }, ['lab'])
+    const team = await cell.projects.team(project.id), key = session(project.id)
+    outside = join(dirs.lab!, '..', 'outside.txt')
+    await team.enroll('source', 'raw data')
+    await ask('prepare', 'source')
+    await quiet(cell)
+    file = team.view().evidence[0]!.id
+    await ask('recompute')
+    await expect.poll(() => cell.permits.asks(key)).toHaveLength(1)
+    const approval = cell.permits.asks(key)[0]!
+    expect(answers(of(model, 'fresh').at(-1)!).join(' ')).not.toContain('Project device access changed')
+    const reports = team.view().evidence.slice(1)
+    expect(reports.map(e => e.name)).toEqual(['measured.txt', 'report'])
+    for (const e of reports) expect(e.path).toContain('/input-')
+    expect(readFileSync((await team.result(reports[0]!.id)).path, 'utf8').trim()).toBe('17')
+    await cell.projects.give(project.id, [])
+    await quiet(cell)
+    await cell.projects.give(project.id, ['lab'])
+    await expect(cell.permits.decide(key, approval.id, 'always')).rejects.toThrow()
+    expect(existsSync(outside)).toBe(false)
+    expect(team.impact(file).page).toHaveLength(0)
+    expect(cell.permits.access('lab').folders).toEqual([])
+  }, 15_000)
+
+  test('impact follows declared uses across tasks, never mere handoff, a same-name upload or a different project', async () => {
+    let files: string[] = [], copies: { path: string; sha256: string }[] = []
+    const { cell, project, ask, model } = await study({
+      lead: g => g.head === 'from the person' && g.text === 'derive'
+        ? [call('assign', { to: 'reader', task: 'use only the first', files }), words('')]
+        : [words('noted')],
+      member: () => [call('write', { path: 'report.txt', content: 'result' }),
+        call('deliver', { path: 'report.txt', method: 'first only', used: [files[0]], sources: copies }), words('done')],
+    })
+    const team = await cell.projects.team(project.id)
+    await team.enroll('reader', 'Analyze.')
+    async function* bytes(text: string) { yield Buffer.from(text) }
+    for (const version of ['before', 'after']) {
+      const upload = await cell.uploads.add('series.csv', bytes(version))
+      await ask('original', undefined, [upload.id])
+      await quiet(cell)
+    }
+    const [first, second] = team.view().evidence
+    files = [first!.id, second!.id]
+    copies = [{ path: first!.id + '/' + first!.name, sha256: first!.sha256! }]
+    await ask('derive')
+    await quiet(cell)
+    const derived = team.view().evidence[2]!
+    expect(derived.used, JSON.stringify(answers(lead(model).at(-1)!))).toEqual([first!.id])
+    expect(derived.sources).toBeUndefined()
+    copies = []
+    files = [derived.id]
+    await ask('derive')
+    await quiet(cell)
+    const last = team.view().evidence[3]!
+    expect(team.impact(first!.id).page).toMatchObject([
+      { id: derived.id, relation: 'direct' }, { id: last.id, relation: 'indirect' },
+    ])
+    expect(team.impact(second!.id).page).toEqual([])
+    const another = await cell.projects.create('another')
+    const other = await cell.projects.team(another.id)
+    expect(() => other.impact(first!.id)).toThrow()
+  }, 15_000)
+
+  test('existing folder mapping and immutable legacy notes survive a revision and a new pod', async () => {
+    const { a, cell, root, pod, id, project, dirs } = await study({}, ['lab'])
+    const legacyFolder = join(root, 'cloud', 'projects', 'study')
+    mkdirSync(legacyFolder, { recursive: true })
+    cell.tenant.store.db.prepare('UPDATE project SET folder=? WHERE id=?').run(legacyFolder, project.id)
+    const path = join(root, id, 'projects', project.id)
+    mkdirSync(path, { recursive: true })
+    writeFileSync(join(path, 'PROJECT.md'), 'Legacy hypothesis')
+    expect(cell.projects.places(project.id)[1]?.folder).toBe(join(dirs.lab!, 'projects', 'study'))
+    expect(cell.projects.document(project.id)).toBe('Legacy hypothesis')
+    cell.projects.describe(project.id, 'Revised', 0)
+    writeFileSync(join(path, 'PROJECT.md'), 'edit outside project')
+    await a.close()
+    const next = await pod('next').cell(id)
+    expect(next.projects.notebook.current(project.id, 0).text).toBe('Legacy hypothesis')
+    expect(next.projects.document(project.id)).toBe('Revised')
+  })
+
+  test('handoff controls: neither an overwritten path nor limiting who copied it preserves both versions', async () => {
+    const { cell, project, ask } = await study({
+      member: () => [call('deliver', { path: 'batch.csv', method: 'per-window peak' }), words('recorded')],
+    }, ['lab', 'third'])
+    const team = await cell.projects.team(project.id)
+    await team.enroll('station', 'Observe', 'lab')
+    const source = team.where('station')!, from = cell.machines.at(source), to = cell.machines.at(team.where('lead')!)
+    const data = ['H17,1.7', 'H17,2.1']
+    for (const sample of data) {
+      writeFileSync(join(source.folder, 'batch.csv'), sample)
+      // Both former strategies use the same transfer primitive. The caller role changes, the path contract does not.
+      for (const name of ['raw-path', 'station-only']) await copy(from, 'batch.csv', to, name, BACKGROUND_CONTEXT)
+      await ask('publish', 'station')
+      await quiet(cell)
+    }
+    for (const name of ['raw-path', 'station-only']) expect(readFileSync(join(project.folder, name), 'utf8')).toBe(data[1])
+    const versions = await Promise.all(team.view().evidence.map(file => team.result(file.id)))
+    expect(versions.map(v => readFileSync(v.path, 'utf8'))).toEqual(data)
+  })
+
+  test('a simulated week and a new pod preserve original sources, partial results, scope and spending limits', async () => {
+    const { cell, project, pod, id, a, ask, model } = await study({
+      lead: () => [call('document', { version: 1 }), call('evidence', {}), words('Partial.')],
+      member: () => [call('write', { path: 'measure.txt', content: '2.0' }),
+        call('deliver', { path: 'measure.txt', method: 'Plate A, 0–5 min' }),
+        call('deliver', { path: 'measure.txt', method: 'Station record', local: true }), words('A only.')],
+    }, ['lab'])
+    cell.projects.describe(project.id, 'Awaiting B', 0, 'All paired measurements')
+    const team = await cell.projects.team(project.id)
+    await team.enroll('reader', 'Review measurements.', 'lab')
+    await ask('capture', 'reader')
+    await quiet(cell)
+    const original = team.view().evidence[0]!
+    expect(original.available).toBe(true)
+    cell.projects.describe(project.id, 'B missing', 1, 'All paired measurements', true)
+    await expect(team.result(original.id)).rejects.toThrow()
+    await ask('capture again', 'reader')
+    await quiet(cell)
+    expect(team.view().evidence).toHaveLength(3)
+    expect(answers(of(model, 'reader').at(-1)!).join(' ')).toContain('only local:true')
+    cell.projects.limit(project.id, 0)
+    await a.close()
+    const realtime = Date.now
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => realtime() + 7 * 86_400_000)
+    try {
+      const next = await pod('next').cell(id), later = await next.projects.team(project.id)
+      expect(next.projects.budget(project.id).ceiling).toBe(0)
+      await expect(asks(next, project.id)('continue')).rejects.toThrow('预算')
+      expect(next.projects.notebook.current(project.id)).toMatchObject({ status: 'open', localOnly: true, protocolVersion: 2 })
+      await expect(later.result(original.id)).rejects.toThrow()
+      next.projects.limit(project.id, null)
+      await asks(next, project.id)('what remains unresolved?')
+      await quiet(next)
+      expect(answers(lead(model).at(-1)!).join(' ')).toContain('Awaiting B')
+      expect(later.view().nodes.t3!.at - original.at).toBeGreaterThanOrEqual(7 * 86_400_000)
+      expect(later.view().nodes.t3?.state).toBe('answered')
+      expect(next.projects.notebook.current(project.id).text).toBe('B missing')
+    } finally { clock.mockRestore() }
+  }, 25_000)
+
+  test('frozen versions travel to a clean one-shot reviewer, survive reopening, and stay with the original project', async () => {
+    let original = ''
+    const { a, cell, id, pod, model, project, ask, dirs } = await study({
+      lead: g => g.head === 'from the person' ? [
+        call('member', { name: 'peer', brief: 'Verify independently.', once: true }),
+        call('assign', { to: 'peer', task: 'Check the supplied input.', files: [original] }), words('')] : [words('Seen.')],
+      member: (g, name) => name === 'peer' ? [
+        call('read', { path: g.text.split(': ').at(-1)!.trim() }),
+        bash('pwd; if test -f previous-result.txt; then echo stale; fi'),
+        call('write', { path: 'review.txt', content: 'Checked' }),
+        call('deliver', { path: 'review.txt', method: 'Compare averages', used: [original] }), words('Reviewed.')]
+        : [call('write', { path: 'same.txt', content: g.text }), call('deliver', { path: 'same.txt', method: 'Take sample' }), words('Sampled.')],
+    }, ['lab'])
+    const team = await cell.projects.team(project.id)
+    writeFileSync(join(project.folder, 'previous-result.txt'), 'old conclusion')
+    writeFileSync(join(project.folder, 'review.txt'), 'previous review')
+    cell.projects.describe(project.id, 'withhold-this-outcome', 0, 'Check full interval.')
+    await team.enroll('writer', 'private-brief', 'lab')
+    for (const value of ['first-487', 'new-833']) { await ask(value, 'writer'); await quiet(cell) }
+    const [first, last] = team.view().evidence
+    original = first!.id
+    expect(last).toMatchObject({ version: 2, protocol: 1 })
+    expect(last!.sha256).not.toBe(first!.sha256)
+    const source = join(dirs.lab!, 'projects', project.id, 'same.txt')
+    expect(readFileSync(source, 'utf8')).toBe('new-833')
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await ask('check')
+      await quiet(cell)
+      const reviewer = of(model, 'peer').at(-1)!
+      expect(reviewer.system).toContain('Check full interval.')
+      expect(reviewer.system).not.toMatch(/withhold-this-outcome|private-brief/)
+      expect(reviewer.tools).not.toContain('history_read')
+      expect(reviewer.tools).not.toContain('ask')
+      expect(answers(reviewer)[0]).toContain('first-487')
+      const copy = team.view().evidence.at(-1)!
+      expect(answers(reviewer)[1]).toContain('input-')
+      expect(answers(reviewer)[1]).not.toContain('stale')
+      expect(copy.path).toMatch(/input-[0-9a-f-]+[\\/]review.txt$/)
+      expect(readFileSync(join(project.folder, 'review.txt'), 'utf8')).toBe('previous review')
+      expect(copy).toMatchObject({ author: 'peer', version: attempt + 1, used: [original] })
+      expect(team.view().nodes[copy.task]).toMatchObject({ once: true, inputs: [original], machine: 'cloud' })
+      expect(team.where('peer')).toBeUndefined()
+      expect(await team.transcript('@' + copy.task, {})).toBeDefined()
+    }
+    await team.archive('writer', false)
+    expect(team.view().archived).toEqual(['writer'])
+    const manifest = team.view().evidence
+    await a.close()
+    const next = await pod('pod-b').cell(id), reloaded = await next.projects.team(project.id)
+    expect(reloaded.view().evidence).toEqual(manifest)
+    await reloaded.archive('writer', true)
+    expect(reloaded.where('writer')?.machine).toBe('lab')
+    expect(readFileSync((await reloaded.result(original)).path, 'utf8')).toBe('first-487')
+    const other = await next.projects.create('neighbour')
+    await expect((await next.projects.team(other.id)).result(original)).rejects.toThrow()
+    await next.projects.give(project.id, [])
+    await expect(reloaded.result(original)).rejects.toThrow()
+    await next.projects.give(project.id, ['lab'])
+    await expect(reloaded.result(original)).rejects.toThrow()
+    const path = (await reloaded.result(reloaded.view().evidence.at(-1)!.id)).path
+    writeFileSync(path, 'altered')
+    await expect(reloaded.result(reloaded.view().evidence.at(-1)!.id)).rejects.toThrow('integrity')
+    await next.removeProject(project.id)
+    expect(existsSync(path)).toBe(false)
+    const reborn = await next.projects.create('study')
+    await next.projects.give(reborn.id, ['lab'])
+    const fresh = await next.projects.team(reborn.id)
+    await fresh.enroll('writer', 'Check', 'lab')
+    expect(fresh.view().evidence).toEqual([])
+    expect(next.projects.document(reborn.id)).toBe('')
+    expect(existsSync(join(fresh.where('writer')!.folder, 'same.txt'))).toBe(false)
+    expect(readFileSync(source, 'utf8')).toBe('new-833')
+  }, 30_000)
+
+  test('no handoff for a local-only reference, a symlink escape or withdrawn access', async () => {
+    let key = ''
+    const { model, cell, ask, project } = await study({
+      lead: () => [call('assign', { to: 'reader', task: 'try', files: [key] }), words('Blocked.')],
+      member: () => [call('deliver', { path: 'link', method: 'no escape' }),
+        call('deliver', { path: 'valid', method: 'local computed', local: true }),
+        call('deliver', { path: 'valid', method: 'forged', used: ['other'] }), words('Done.')],
+    }, ['lab'])
+    const team = await cell.projects.team(project.id)
+    await team.enroll('reader', 'Read here.')
+    await team.enroll('writer', 'Write there.', 'lab')
+    const folder = team.where('writer')!.folder
+    writeFileSync(join(folder, 'valid'), 'hot')
+    writeFileSync(join(folder, '..', 'secret'), 'private')
+    symlinkSync(join(folder, '..', 'secret'), join(folder, 'link'))
+    await ask('check', 'writer')
+    await quiet(cell)
+    const files = team.view().evidence
+    expect(files).toHaveLength(1)
+    expect(files[0]).toMatchObject({ available: false, name: 'valid' })
+    expect(files[0]!.sha256).toBeUndefined()
+    key = files[0]!.id
+    await expect(team.result(key)).rejects.toThrow()
+    await ask('hand off')
+    await quiet(cell)
+    expect(answers(lead(model).at(-1)!).at(-1)).toContain('snapshots')
+    expect(of(model, 'reader')).toHaveLength(0)
+  })
+
+  test('a late answer retains its original protocol, conflicts and earlier negative results survive correction', async () => {
+    let keys: string[] = []
+    const { cell, model, project, ask } = await study({
+      lead: g => g.head !== 'from the person' ? [words('Seen.')] : g.text === 'start'
+        ? [member('counter'), assign('counter', 'collect'), words('')]
+        : [call('document', { base: 1, text: 'stale' }),
+          call('document', { base: 2, text: 'missing', status: 'supported' }),
+          call('document', { base: 2, text: 'obsolete', status: 'supported', basis: keys }),
+          call('document', { base: 2, text: 'recheck', status: 'disputed', basis: [keys[0]], against: [keys[1]] }), words('Ok.')],
+      member: () => [call('wait', { seconds: 1, job: 'job-1' }), ...['a', 'b'].flatMap(path => [
+        call('write', { path, content: path }), call('deliver', { path, method: 'Test ' + path })]), words('Negative.')],
+    })
+    const team = await cell.projects.team(project.id)
+    cell.projects.describe(project.id, 'initial', 0, 'all')
+    await ask('start')
+    await expect.poll(() => team.view().nodes.t2?.checkpoint?.job).toBe('job-1')
+    cell.projects.describe(project.id, 'changed', 1, 'exclude 0')
+    await quiet(cell)
+    expect(lead(model).at(-1)!.lines.join(' ')).toContain('Older protocol')
+    expect(team.view().evidence.map(e => e.protocol)).toEqual([1, 1])
+    keys = team.view().evidence.map(item => item.id)
+    await ask('finish')
+    await quiet(cell)
+    expect(answers(lead(model).at(-1)!).slice(-4)).toEqual([expect.stringContaining('v2'), expect.stringContaining('needs its evidence'), expect.stringContaining('Recheck'), 'Written v3.'])
+    expect(cell.projects.notebook.current(project.id)).toMatchObject({ status: 'disputed', basis: [keys[0]], against: [keys[1]], protocol: 'exclude 0' })
+    expect(cell.projects.notebook.current(project.id, 1)).toMatchObject({ protocol: 'all', text: 'initial' })
+  }, 15_000)
+
+  test.each(['steer', 'stop', 'revoke', 'expire'])('a disconnected job check respects %s without another submission', async action => {
+    const { a, pod, root, id, cell, project, ask, model } = await study({
+      lead: g => g.head === 'from the person' ? [assign('meter', 'start'), words('')] : [words('noted')],
+      member: g => g.head === 'task from the lead' ? [call('wait', { seconds: 1, job: 'remote-2' }), words('unknown')]
+        : [call('answer', { request: g.id, text: 'interrupted' }), words('done')],
+    }, ['lab'])
+    const team = await cell.projects.team(project.id)
+    await team.enroll('meter', 'Measure', 'lab')
+    await ask('start')
+    const check = () => team.view().nodes.t2?.checkpoint
+    await expect.poll(() => check()?.job).toBe('remote-2')
+    const db = Devices.open(join(root, 'devices', 'devices.sqlite'))
+    try { db.absent(db.get(id, 'lab')!.id, 'pod') } finally { db.close() }
+    await expect.poll(() => check()?.reconnectUntil, { timeout: 4000 }).toBeDefined()
+    expect(of(model, 'meter')).toHaveLength(1)
+    if (action === 'expire') {
+      const deadline = check()!.reconnectUntil!
+      await a.close()
+      const now = Date.now, advance = deadline - now() + 100
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + advance)
+      try {
+        const resumed = await pod('second').cell(id)
+        await quiet(resumed)
+        expect(answers(of(model, 'meter').at(-1)!).join(' ')).toContain('Device offline. External job status unknown')
+        expect((await resumed.projects.team(project.id)).view().nodes.t2?.checkpoint?.reconnectUntil).toBeUndefined()
+      } finally { clock.mockRestore() }
+    } else if (action === 'steer') {
+      await ask('status?', 'meter')
+      await expect.poll(() => team.view().nodes.t3?.state, { timeout: 2000 }).toBe('answered')
+      await quiet(cell)
+      expect(await chat(cell, project.id)).toContain('t3 meter => person: interrupted')
+      expect(check()?.reconnectUntil).toBeUndefined()
+    } else {
+      if (action === 'stop') await team.stopMember('meter')
+      else await cell.projects.give(project.id, [])
+      await quiet(cell)
+      expect(team.view().nodes.t2?.state).toBe('stopped')
+      expect(of(model, 'meter')).toHaveLength(1)
+    }
+  }, 15_000)
+
+  test('a standalone service resumes unattended work after its deadline with no page or new message', async () => {
+    const receipt = randomUUID()
+    const { cell, project, ask, a, id, pod } = await study({
+      lead: (g) => g.head === 'from the person' ? [member('station'), assign('station', 'submit'), words('')] : [words(g.text.includes(receipt) ? 'verified' : 'missing')],
+      member: (_, _name, asked) => [bash('echo once >> submits'), call('wait', { job: 'run-9', seconds: 1 }),
+        call('read', { path: 'receipt' }), words(answers(asked).find(s => s.includes(receipt)) ?? 'unknown')],
+    }, [], { sweep: 100, peers: [] })
+    const team = await cell.projects.team(project.id)
+    await ask('start')
+    await expect.poll(() => team.view().nodes.t2?.checkpoint?.job).toBe('run-9')
+    await a.close()
+    writeFileSync(join(project.folder, 'receipt'), receipt)
+    await new Promise(resolve => setTimeout(resolve, 1100))
+    const outside = pod('unrelated')
+    const restarted = pod('pod-a')
+    await expect.poll(() => restarted.loaded(id)?.busy, { timeout: 3500 }).toBe(false)
+    expect(outside.loaded(id)).toBeUndefined()
+    const resumed = restarted.loaded(id)!
+    expect((await chat(resumed, project.id)).at(-1)).toBe('lead: verified')
+    expect(readFileSync(join(project.folder, 'submits'), 'utf8')).toBe('once\n')
+    expect((await tree(resumed, project.id))).toHaveLength(2)
+  }, 12_000)
+
+  test('only an explicit retry follows the last recorded job across an interrupted check and concurrent claim', async () => {
+    const { cell, project, ask, model } = await study({
+      lead: g => g.head !== 'from the person' ? [words('ok')] : g.text === 'start' ? [assign('station', 'submit'), words('')]
+        : g.text === 'check' ? [call('assign', { to: 'checker', task: 'check', retryOf: 't2' }),
+          call('assign', { to: 'other', task: 'also check', retryOf: 't2' }), words('')]
+        : [call('assign', { to: 'backup', task: 'recover', retryOf: 't4' }), assign('peer', 'separate', 't2'), words('')],
+      member: (_, name) => name === 'station' ? [call('wait', { job: 'queue-17', seconds: 600 }), words('unexpected')]
+        : name === 'checker' ? [call('wait', { seconds: 600 }), words('unexpected')] : [words('done')],
+    })
+    const team = await cell.projects.team(project.id)
+    for (const name of ['station', 'checker', 'other', 'backup', 'peer']) await team.enroll(name, 'Worker')
+    await ask('start')
+    await expect.poll(() => team.view().nodes.t2?.checkpoint?.job).toBe('queue-17')
+    await team.stopMember('station')
+    await quiet(cell)
+    await ask('check')
+    await expect.poll(() => team.view().nodes.t3?.state).toBe('answered')
+    await team.stopMember('checker')
+    await quiet(cell)
+    await ask('recover')
+    await quiet(cell)
+    expect(of(model, 'backup')[0]!.lines.join(' ')).toContain('queue-17')
+    expect(of(model, 'peer')[0]!.lines.join(' ')).not.toContain('queue-17')
+    expect(of(model, 'other')).toHaveLength(0)
+    expect(Object.values(team.view().nodes).filter(n => n.retryOf === 't2')).toHaveLength(1)
+  })
+
+  test('takeover recovers an external job reference, selective stop and retry leave a sibling intact', async () => {
+    const { a, pod, cell, project, ask, id } = await study({
+      lead: g => g.head !== 'from the person' ? [words('Seen.')] : g.text === 'start'
+        ? [member('long'), member('short'), assign('long', 'submit'), assign('short', 'other'), words('')]
+        : [call('assign', { to: 'long', task: 'check status only', retryOf: 't2' }), words('')],
+      member: g => g.text === 'submit' ? [bash('echo submitted >> job.log'), call('wait', { seconds: 120, job: 'q-400' }), words('pending')]
+        : g.text === 'other' ? [call('wait', { seconds: 2, job: 'q-401' }), words('other succeeded')] : [words('verified job q-400')],
+    })
+    const first = await cell.projects.team(project.id)
+    await ask('start')
+    await expect.poll(() => first.view().nodes.t2?.checkpoint?.job).toBe('q-400')
+    await expect.poll(() => first.view().nodes.t3?.checkpoint?.job).toBe('q-401')
+    await a.close()
+    const next = await pod('pod-b').cell(id), team = await next.projects.team(project.id)
+    expect(team.view().nodes.t2?.checkpoint?.job).toBe('q-400')
+    await team.stopMember('long')
+    await quiet(next)
+    expect(team.view().nodes.t2?.state).toBe('stopped')
+    expect(team.view().nodes.t3?.state).toBe('answered')
+    await asks(next, project.id)('verify')
+    await quiet(next)
+    expect(Object.values(team.view().nodes).find(n => n.retryOf === 't2')).toMatchObject({ state: 'answered', to: 'long' })
+    expect(readFileSync(join(project.folder, 'job.log'), 'utf8')).toBe('submitted\n')
+  }, 25_000)
 
   test('history resolves an old assignment after another answer and reopening, without a new assignment', async () => {
     const { model, a, pod, cell, project, ask, id } = await study({
@@ -150,7 +611,7 @@ describe('a project\'s team: a lead and the members it writes, at work on one qu
     const team = await cell.projects.team(project.id)
     expect(team.where('source')?.machine).toBe('lab')
     expect(answers(lead(model).at(-1)!).at(-1)).toContain('Only the person')
-    expect(existsSync(join(dirs.other!, 'projects', 'study'))).toBe(false)
+    expect(existsSync(join(dirs.other!, 'projects', project.id))).toBe(false)
     await team.enroll('review', 'Check work.', 'other')
     await cell.projects.give(project.id, ['other'])
     expect(team.where('source')).toBeUndefined()
@@ -169,16 +630,16 @@ describe('a project\'s team: a lead and the members it writes, at work on one qu
     expect(team.where('review')?.machine).toBe('other')
   }, 30_000)
 
-  test.each(['write', 'copy'])('revocation withdraws a waiting %s without transferring its approval to a later grant', async tool => {
+  test.each(['write', 'bash'])('revocation withdraws a waiting %s without transferring its approval to a later grant', async tool => {
     let target = ''
     const { cell, project, ask, dirs } = await study({
-      member: () => [tool === 'copy' ? call('copy', { from: 'cloud', path: 'input.txt', to: 'lab', target })
+      member: () => [tool === 'bash' ? bash(`echo outside > ${target}`)
         : call('write', { path: target, content: 'outside' }), words('finished')],
     }, ['lab'])
     target = join(dirs.lab!, '..', 'external.txt')
     writeFileSync(join(project.folder, 'input.txt'), 'input')
     const team = await cell.projects.team(project.id), key = session(project.id)
-    await team.enroll('worker', 'Prepare evidence', tool === 'copy' ? 'cloud' : 'lab')
+    await team.enroll('worker', 'Prepare evidence', 'lab')
     await ask('work', 'worker')
     await expect.poll(() => cell.permits.asks(key)).toHaveLength(1)
     const request = cell.permits.asks(key)[0]!
@@ -314,9 +775,9 @@ describe('a project\'s team: a lead and the members it writes, at work on one qu
     const calls = lead(model).map((asked) => asked.lines)
     expect(calls.length).toBeGreaterThan(4)
     for (const [index, lines] of calls.entries()) if (index) expect(lines.slice(0, calls[index - 1]!.length)).toEqual(calls[index - 1])
-    expect(lead(model)[0]!.tools.sort()).toEqual(['assign', 'document', 'history_read', 'history_search', 'list', 'member', 'read', 'stop'])
+    expect(lead(model)[0]!.tools.sort()).toEqual(['assign', 'document', 'evidence', 'history_read', 'history_search', 'list', 'member', 'read', 'stop'])
     expect(of(model, 'counter')[0]!.system).toContain('The other members:\n- checker (on cloud): You are the team\'s checker.')
-    expect(of(model, 'counter')[0]!.tools).toEqual(expect.arrayContaining(['read', 'write', 'edit', 'bash', 'ask', 'wait', 'copy', 'history_read', 'history_search']))
+    expect(of(model, 'counter')[0]!.tools).toEqual(expect.arrayContaining(['read', 'write', 'edit', 'bash', 'ask', 'wait', 'deliver', 'history_read', 'history_search']))
     expect(of(model, 'counter')[0]!.lines[0]).toBe('user: [t2 · task from the lead]\ncount the rows of data.csv')
     // The team rests, and the project says so.
     const view = (await cell.projects.team(project.id)).view()
@@ -450,7 +911,8 @@ describe('a project\'s team: a lead and the members it writes, at work on one qu
     expect(await tree(cell, project.id)).toEqual(['t1 person -> lead: answered', 't2 lead -> deep under t1: answered', 't3 lead -> asker under t1: answered', 't4 asker -> deep under t3: answered'])
     const lines = await chat(cell, project.id)
     expect(lines.filter((line) => line.includes('deep => '))).toHaveLength(1)
-    expect(lines).toContain('t3 asker => lead: heard: two metres, and done')
+    expect(lines).toContain('t3 asker => lead: heard: No separate reply. Shared final report (the question may be unresolved):\ntwo metres, and done')
+    expect((await cell.projects.team(project.id)).view().nodes.t4?.replyKind).toBe('combined')
     expect(lead(model).flatMap((asked) => asked.lines).filter((line) => line.startsWith('user: [t2 · deep answered]\ntwo metres, and done'))).not.toEqual([])
     expect(a.reported).toEqual([])
   }, 60_000)
@@ -632,11 +1094,11 @@ describe('a project\'s team: a lead and the members it writes, at work on one qu
     expect(cell.memory.store.records()).toEqual([])
   })
 
-  test.each(['once', 'deny'] as const)('a cloud member copying to a device checks the destination before writing (%s)', async choice => {
+  test.each(['once', 'deny'] as const)('only the resident member writes, with permission outside the project (%s)', async choice => {
     let target = ''
-    const send = (target: string) => call('copy', { from: 'cloud', path: 'proof.txt', to: 'lab', target })
-    const { cell, dirs, project, ask } = await study({
-      lead: given => given.head === 'from the person' ? [member('writer'), assign('writer', 'copy the proof'), words('')] : [words('Seen.')],
+    const send = (target: string) => call('write', { path: target, content: 'evidence' })
+    const { cell, dirs, project, ask, model } = await study({
+      lead: given => given.head === 'from the person' ? [member('writer', 'Prepare proof.', 'lab'), assign('writer', 'prepare the proof'), words('')] : [words('Seen.')],
       member: () => [send('inside.txt'), send(target), words('Finished.')],
     }, ['lab'])
     target = join(dirs.lab!, '..', 'external-copy.txt')
@@ -644,16 +1106,42 @@ describe('a project\'s team: a lead and the members it writes, at work on one qu
     const key = session(project.id)
     await ask('Copy the proof.')
     await expect.poll(() => cell.permits.asks(key).length > 0 || existsSync(target)).toBe(true)
-    expect(readFileSync(join(dirs.lab!, 'projects', 'study', 'inside.txt'), 'utf8')).toBe('evidence')
+    expect(readFileSync(join(dirs.lab!, 'projects', project.id, 'inside.txt'), 'utf8')).toBe('evidence')
     expect(existsSync(target)).toBe(false)
     const [request] = cell.permits.asks(key)
-    expect(request).toMatchObject({ agent: 'writer', machine: 'lab', tool: 'copy', detail: target })
+    expect(of(model, 'writer')[0]!.tools).not.toContain('copy')
+    expect(request).toMatchObject({ agent: 'writer', machine: 'lab', tool: 'write', detail: target })
     await cell.permits.decide(key, request!.id, choice)
     await quiet(cell)
     expect(cell.permits.asks(key)).toEqual([])
     expect(existsSync(target)).toBe(choice === 'once')
     if (choice === 'once') expect(readFileSync(target, 'utf8')).toBe('evidence')
   }, 20_000)
+
+  test('a late always decision cannot execute the write or grant its folder before timeout dispatch', async () => {
+    let target = ''
+    const { a, pod, id, cell, dirs, project, ask, model } = await study({
+      lead: g => g.head === 'from the person' ? [member('writer', 'Measure', 'lab'), assign('writer', 'record'), words('')] : [words('Seen.')],
+      member: () => [bash(`echo late >> ${target}`), words('reported')],
+    }, ['lab'])
+    target = join(dirs.lab!, '..', 'expired.log')
+    const key = session(project.id)
+    await ask('start')
+    await expect.poll(() => cell.permits.asks(key)).toHaveLength(1)
+    const approval = cell.permits.asks(key)[0]!
+    const now = Date.now
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + 25 * 3600_000)
+    try {
+      await expect(cell.permits.decide(key, approval.id, 'always')).rejects.toThrow(/过期/)
+      await a.close()
+      const next = await pod('late').cell(id)
+      await quiet(next)
+      expect(next.permits.asks(key)).toHaveLength(0)
+      expect(next.permits.access('lab').folders).toEqual([])
+      expect(answers(of(model, 'writer').at(-1)!).join(' ')).toContain('did not answer within a day')
+      expect(existsSync(target)).toBe(false)
+    } finally { clock.mockRestore() }
+  })
 
   test('a pending member approval survives takeover with its original identity and cannot grant access twice', async () => {
     let target = ''
@@ -680,18 +1168,18 @@ describe('a project\'s team: a lead and the members it writes, at work on one qu
     expect(await tree(next, project.id)).toEqual(['t1 person -> lead: answered', 't2 lead -> writer under t1: answered'])
   }, 30_000)
 
-  test('a member works on a machine the person gave the project, asks before it writes outside of the project\'s folder there, and copies what the lead is to read', async () => {
+  test('a member works on a machine the person gave the project, asks before it writes outside of the project\'s folder there, and delivers the result for the lead', async () => {
     const script: Script = {
       lead: (given) => (given.head === 'from the person' ? [member('far', 'Works far away.', 'other'), member('analyst', 'Analyses the runs.', 'lab'), assign('analyst', 'count the runs'), words('')]
-        : [call('list', {}), call('read', { path: 'results/count.txt' }), words(`Concluded: ${given.text}`)]),
-      member: (_given, _name, asked) => [bash('ls ../../raw | wc -l | tr -d " " > count.txt'), bash(`echo note > ${asked.system.match(/You work on lab:(\S+)\./)![1]!.replace('/lab/projects/study', '')}/note.txt`),
-        call('copy', { from: 'lab', path: 'count.txt', to: 'cloud', target: 'results/count.txt' }), call('copy', { from: 'lab', path: 'count.txt', to: 'other', target: 'x' }), words('one run; the count is in results/count.txt on cloud')],
+        : [call('evidence', {}), words(`Concluded: ${given.text}`)]),
+      member: (_given, _name, asked) => [bash('ls ../../raw | wc -l | tr -d " " > count.txt'), bash(`echo note > ${asked.system.match(/You work on lab:(\S+)\./)![1]!.replace(/\/lab\/projects\/[^/]+$/, '')}/note.txt`),
+        call('deliver', { path: 'count.txt', method: 'Count input files' }), words('one run')],
     }
     const { model, a, cell, dirs, project, ask } = await study(script, ['lab', 'other'])
     cell.projects.give(project.id, ['lab'])
     expect(() => cell.projects.give(project.id, ['nope'])).toThrow('nope')
     expect(() => cell.projects.give(project.id, ['cloud'])).toThrow('cloud')
-    const there = join(dirs.lab!, 'projects', 'study')
+    const there = join(dirs.lab!, 'projects', project.id)
     expect(cell.projects.places(project.id)).toMatchObject([{ machine: 'cloud', folder: project.folder }, { machine: 'lab', folder: there }])
     mkdirSync(join(dirs.lab!, 'raw'))
     writeFileSync(join(dirs.lab!, 'raw', 'run1.csv'), 'a,b\n1,2\n')
@@ -706,11 +1194,13 @@ describe('a project\'s team: a lead and the members it writes, at work on one qu
     expect(waits()).toEqual([])
     expect(readFileSync(join(dirs.lab!, '..', 'note.txt'), 'utf8')).toBe('note\n')
     expect(readFileSync(join(there, 'count.txt'), 'utf8')).toBe('1\n')
-    expect(readFileSync(join(project.folder, 'results', 'count.txt'), 'utf8')).toBe('1\n')
+    const team = await cell.projects.team(project.id)
+    expect(team.view().evidence, JSON.stringify(answers(of(model, 'analyst').at(-1)!))).toHaveLength(1)
+    const file = team.view().evidence[0]!
+    expect(readFileSync((await team.result(file.id)).path, 'utf8')).toBe('1\n')
     // A machine the project was not given is none of its: no member is placed there, and nothing copied.
     expect(answers(lead(model)[2]!)[0]).toBe('The project has no machine other: it has cloud, lab. The person gives a project its machines on the project\'s page.')
-    expect(answers(of(model, 'analyst').at(-1)!).slice(-2)).toEqual([`Copied 1 file (2 B) to cloud:${join(project.folder, 'results', 'count.txt')}.`, 'copy is between two of the project\'s machines: cloud, lab'])
-    expect(answers(lead(model).at(-1)!).slice(-2)).toEqual(['results/', '1\n'])
+    expect(answers(lead(model).at(-1)!).at(-1)).toContain(file.id)
     expect(of(model, 'analyst')[0]!.system).toContain(`- cloud:${project.folder}`)
     expect(existsSync(join(dirs.other!, 'projects'))).toBe(false)
     expect((await chat(cell, project.id)).slice(1, 2)).toEqual(['analyst joined by lead on lab'])
@@ -718,7 +1208,7 @@ describe('a project\'s team: a lead and the members it writes, at work on one qu
   }, 60_000)
 
   test('the files the person sends in a project\'s chat are put where whoever it is for works; a project that is removed is gone with all of it', async () => {
-    const script: Script = { lead: (given) => [call('document', { text: `# Goal\n${given.text.split('\n')[0]}` }), words('Read it.')] }
+    const script: Script = { lead: (given) => [call('document', { base: given.text.startsWith('read this') ? 0 : 1, text: `# Goal\n${given.text.split('\n')[0]}` }), words('Read it.')] }
     const { model, a, cell, project, ask } = await study(script)
     async function* bytes(text: string) { yield Buffer.from(text) }
     const notes = await cell.uploads.add('notes.txt', bytes('some notes'))
@@ -728,6 +1218,11 @@ describe('a project\'s team: a lead and the members it writes, at work on one qu
     const [, path] = /- notes\.txt: (\S+)/.exec(lead(model)[0]!.lines[0]!)!
     expect(lead(model)[0]!.lines[0]).toContain('read this\n\nThe person sent a file with this, now on cloud:\n- notes.txt: ')
     expect(readFileSync(path!, 'utf8')).toBe('some notes')
+    const team = await cell.projects.team(project.id)
+    const [evidence] = team.view().evidence
+    expect(evidence).toMatchObject({ name: 'notes.txt', version: 1, author: 'person', task: 't1' })
+    writeFileSync(path!, 'edited')
+    expect(readFileSync((await team.result(evidence!.id)).path, 'utf8')).toBe('some notes')
     expect((await (await cell.projects.team(project.id)).lines()).lines[0]).toMatchObject({ type: 'ask', text: 'read this', files: [{ id: notes.id, name: 'notes.txt', size: 10 }] })
     // The lead wrote the project's document, which the team is told from then on.
     expect(cell.projects.document(project.id)).toBe('# Goal\nread this')
@@ -747,4 +1242,207 @@ describe('a project\'s team: a lead and the members it writes, at work on one qu
     await quiet(cell)
     expect(a.reported).toEqual([])
   }, 60_000)
+
+  test('a running task keeps its protocol, queued work returns to the lead on revision, and current restrictions apply', async () => {
+    const { cell, model, project, ask } = await study({
+      lead: g => g.head === 'from the person'
+        ? [member('station'), assign('station', 'in progress'), assign('station', 'in queue'), words('')]
+        : [words('seen')],
+      member: g => g.text === 'in progress'
+        ? [call('wait', { seconds: 2, job: 'q1' }), call('write', { path: 'result', content: 'sample' }),
+          call('deliver', { path: 'result', method: 'observed' }), words('done')]
+        : [words('should not start')],
+    })
+    const team = await cell.projects.team(project.id)
+    cell.projects.describe(project.id, 'original', 0, 'OLD_RULE')
+    await ask('start')
+    await expect.poll(() => team.view().nodes.t3?.state).toBe('working')
+    await expect.poll(() => team.view().nodes.t2?.checkpoint?.job).toBe('q1')
+    await cell.projects.describe(project.id, 'RETAINED_CLAIM', 1, 'NEW_RULE', true)
+    await quiet(cell)
+    const last = of(model, 'station').at(-1)!
+    expect(last.system).toContain('OLD_RULE')
+    expect(last.system).not.toMatch(/NEW_RULE|RETAINED_CLAIM/)
+    expect(last.system).toContain('local references only')
+    expect(team.view().evidence[0]).toMatchObject({ task: 't2', protocol: 1 })
+    expect(team.view().nodes.t3).toMatchObject({ state: 'stopped', reason: expect.stringContaining('口径') })
+    expect(lead(model).at(-1)!.system).toMatch(/status: open/)
+    expect(lead(model).at(-1)!.system).toContain('NEW_RULE')
+    expect(lead(model).flatMap(it => it.lines).join(' ')).toContain('Reconsider t3')
+  }, 15_000)
+
+  test.each([false, true])('an interruption keeps its own outputs and checkpoints (revised protocol %s)', async changed => {
+    const { cell, project, ask, model, a, pod, id } = await study({
+      lead: g => g.head === 'from the person' ? [assign('lab1', 'A'), words('')] : [words('seen')],
+      member: g => g.head === 'task from the lead' ? [call('wait', { seconds: 3600, job: 'job-A' }), words('not reached')]
+        : [call('write', { path: 'data', content: 'B' }),
+          call('deliver', { path: 'data', method: 'ambiguous' }),
+          call('wait', { seconds: 1, job: 'ambiguous' }),
+          call('deliver', { path: 'data', method: 'wrong', request: 't1' }),
+          call('wait', { seconds: 1, job: 'job-B', request: g.id }),
+          call('deliver', { path: 'data', method: 'B', request: g.id }),
+          call('answer', { request: g.id, text: 'B ready' }),
+          call('write', { path: 'data', content: 'A' }),
+          call('deliver', { path: 'data', method: 'A' }), words('finished A')],
+    })
+    const team = await cell.projects.team(project.id)
+    await team.enroll('lab1', 'Analyze')
+    cell.projects.describe(project.id, '', 0, 'old-scope')
+    await ask('go')
+    await expect.poll(() => team.view().nodes.t2?.checkpoint?.job).toBe('job-A')
+    if (changed) await cell.projects.describe(project.id, '', 1, 'new-scope')
+    await ask('B', 'lab1')
+    await quiet(cell)
+    const trace = of(model, 'lab1')
+    expect(answers(trace.at(-1)!).slice(2, 5).every(it => it.includes('request'))).toBe(true)
+    if (changed) expect(trace.find(m => m.lines.at(-1)?.includes('from the person'))!.system).toContain('new-scope')
+    await a.close()
+    const reopened = await (await pod('second').cell(id)).projects.team(project.id)
+    expect(reopened.view().nodes.t2?.checkpoint?.job).toBe('job-A')
+    expect(reopened.view().nodes.t3?.checkpoint?.job).toBe('job-B')
+    const results = reopened.view().evidence
+    expect(results).toMatchObject([{ task: 't3', method: 'B', protocol: changed ? 2 : 1 }, { task: 't2', method: 'A', protocol: 1 }])
+    for (const e of results) expect(readFileSync((await reopened.result(e.id)).path, 'utf8')).toBe(e.method)
+  }, 15_000)
+
+  test('the historic task resolves its actual conversation even after replacement by name', async () => {
+    const { cell, project, ask, a, pod, id } = await study({ member: g => [words('response to ' + g.text)] }, ['lab'])
+    const team = await cell.projects.team(project.id)
+    await team.enroll('reader', 'old job', 'lab')
+    await ask('MATERIAL_ALPHA', 'reader')
+    await quiet(cell)
+    await team.enroll('reader', 'new location', 'cloud')
+    expect(team.view().nodes.t1?.machine).toBe('lab')
+    await team.dismiss('reader')
+    await team.enroll('reader', 'replacement', 'cloud')
+    await ask('MATERIAL_BETA', 'reader')
+    await quiet(cell)
+    await a.close()
+    const reopened = await (await pod('second').cell(id)).projects.team(project.id)
+    const old = JSON.stringify(await reopened.transcript('@t1', {}))
+    expect(old).toContain('MATERIAL_ALPHA')
+    expect(old).not.toContain('MATERIAL_BETA')
+    expect(await reopened.transcript('@t89', {})).toBeUndefined()
+  })
+
+  test('withdrawal interrupts the last station and reports its outcome to the lead just once', async () => {
+    const { cell, project, model, ask } = await study({
+      lead: g => g.head === 'from the person' ? [assign('station', 'measure'), words('')] : [words('partial')],
+      member: () => [call('wait', { seconds: 3600, job: 'job-25' }), words('done')],
+    }, ['lab'])
+    const team = await cell.projects.team(project.id)
+    await team.enroll('station', 'Measurements', 'lab')
+    await ask('go')
+    await expect.poll(() => team.view().nodes.t2?.checkpoint?.job).toBe('job-25')
+    await expect.poll(() => team.view().nodes.t1?.state).toBe('answered')
+    const calls = lead(model).length
+    await cell.projects.give(project.id, [])
+    await quiet(cell)
+    expect(lead(model).length).toBe(calls + 1)
+    expect(lead(model).at(-1)!.lines.at(-1)).toContain('t2')
+    expect(lead(model).at(-1)!.lines.at(-1)).toContain('job-25')
+    expect(team.view().nodes.t2).toMatchObject({ state: 'stopped', reason: expect.stringContaining('授权') })
+    expect((await chat(cell, project.id)).at(-1)).toBe('lead: partial')
+  })
+
+  test('a stopped task is inspectable by its lead and an explicit retry carries the job across restart', async () => {
+    const { cell, project, ask, model, a, id, pod } = await study({
+      lead: g => g.head !== 'from the person' ? [words('ok')] : g.text === 'start' ? [assign('station', 'work'), words('')]
+        : [call('history_read', { task: 't2' }), call('assign', { to: 'backup', task: 'Check prior job', retryOf: 't2' }), words('')],
+      member: (_, name) => name === 'station' ? [call('wait', { seconds: 3600, job: 'job-7801' }), words('not reached')] : [words('checking')],
+    })
+    const team = await cell.projects.team(project.id)
+    await team.enroll('station', 'Worker')
+    await team.enroll('backup', 'Worker')
+    await ask('start')
+    await expect.poll(() => team.view().nodes.t2?.checkpoint?.job).toBe('job-7801')
+    await expect.poll(() => team.view().nodes.t1?.state).toBe('answered')
+    await team.stopMember('station')
+    await quiet(cell)
+    await a.close()
+    const next = await pod('restart').cell(id)
+    await asks(next, project.id)('verify t2')
+    await quiet(next)
+    expect((await next.projects.team(project.id)).view().nodes.t4?.retryOf).toBe('t2')
+    expect(answers(lead(model).at(-1)!).join(' ')).toContain('job-7801')
+    expect(of(model, 'backup')[0]!.lines.join(' ')).toContain('job-7801')
+  })
+
+  test('unused helpers retire at the end of the lead turn, including after refused inputs', async () => {
+    const helper = call('member', { name: 'peer', brief: 'Verify.', once: true })
+    const { cell, project, a, id, pod, ask } = await study({
+      lead: g => g.head !== 'from the person' ? [words('ok')] : [helper,
+        call('assign', { to: 'peer', task: 'Check', files: ['unknown'] }),
+        ...(g.text === 'fix' ? [assign('peer', 'repaired')] : []), words('')],
+      member: () => [words('checked')],
+    })
+    await ask('fail')
+    await quiet(cell)
+    await a.close()
+    const reopened = await pod('b').cell(id), team = await reopened.projects.team(project.id)
+    expect(team.view().members).toEqual([])
+    await asks(reopened, project.id)('fix')
+    await quiet(reopened)
+    expect(team.view().nodes.t3?.state).toBe('answered')
+    expect(team.view().members).toEqual([])
+    expect(await team.transcript('@t3', {})).toBeDefined()
+  })
+
+  test('reversed deliveries, peer questions and same-name files use the selected request', async () => {
+    const { cell, project, ask, model } = await study({
+      lead: g => g.head === 'from the person' ? [assign('analyst', 'first'), words('')] : [words('ok')],
+      member: (g, name) => name === 'peer' ? [words('degrees')]
+        : g.head === 'task from the lead' ? [call('wait', { seconds: 600, job: 'x' }), words('not reached')]
+        : [call('ask', { to: 'peer', question: 'unit?' }), call('ask', { request: g.id, to: 'peer', question: 'unit?' }),
+          call('write', { path: 'same', content: 'A' }), call('deliver', { request: 't2', path: 'same', method: 'first' }),
+          call('write', { path: 'same', content: 'B' }), call('deliver', { request: g.id, path: 'same', method: 'second' }),
+          call('answer', { request: g.id, text: 'second ready' }), words('done')],
+    })
+    const team = await cell.projects.team(project.id)
+    await team.enroll('analyst', 'Analyze')
+    await team.enroll('peer', 'Know units')
+    await ask('start')
+    await expect.poll(() => team.view().nodes.t2?.checkpoint?.job).toBe('x')
+    await cell.projects.describe(project.id, '', 0, 'new conditions')
+    await ask('second', 'analyst')
+    await quiet(cell)
+    expect(answers(of(model, 'analyst').at(-1)!)[1]).toContain('Specify request')
+    expect(team.view().nodes.t4).toMatchObject({ under: 't3', protocol: 1 })
+    expect(team.view().evidence).toMatchObject([{ task: 't2', protocol: 0 }, { task: 't3', protocol: 1 }])
+    expect(await Promise.all(team.view().evidence.map(async e => readFileSync((await team.result(e.id)).path, 'utf8')))).toEqual(['A', 'B'])
+  })
+
+  test('withdrawal batches stopped jobs, keeps a sibling running and withholds the old checkpoint after reauthorization', async () => {
+    const { cell, project, ask, model } = await study({
+      lead: g => g.head !== 'from the person' ? [words('noted')] : g.text === 'go'
+        ? [assign('lab1', 'first'), assign('lab1', 'queued'), assign('lab2', 'other'), words('')]
+        : g.text === 'retry' ? [call('assign', { to: 'new', task: 'check', retryOf: 't2' }), words('')]
+        : [call('assign', { to: 'backup', task: 'recover', retryOf: 't6' }), words('')],
+      member: (_, name) => name === 'lab1' ? [call('wait', { seconds: 3600, job: 'private-job-id' })]
+        : name === 'lab2' ? [call('wait', { seconds: 1, job: 'other' }), words('other done')] : [words('unknown')],
+    }, ['lab'])
+    const team = await cell.projects.team(project.id)
+    await team.enroll('lab1', 'Observe', 'lab')
+    await team.enroll('lab2', 'Observe')
+    await ask('go')
+    await expect.poll(() => team.view().nodes.t2?.checkpoint?.job).toBe('private-job-id')
+    await expect.poll(() => team.view().nodes.t4?.checkpoint?.job).toBe('other')
+    await cell.projects.give(project.id, [])
+    await quiet(cell)
+    expect(team.view().nodes).toMatchObject({ t2: { state: 'stopped' }, t3: { state: 'stopped' }, t4: { state: 'answered' } })
+    const noticed = lead(model).at(-1)!.lines.filter(it => it.includes('执行设备授权已撤销'))
+    expect(noticed).toHaveLength(1)
+    expect(noticed[0]).toContain('t3')
+    await cell.projects.give(project.id, ['lab'])
+    await team.enroll('new', 'Check', 'lab')
+    await ask('retry')
+    await quiet(cell)
+    expect(of(model, 'new')[0]!.lines[0]).toContain('unavailable under current access')
+    expect(of(model, 'new')[0]!.lines.join(' ')).not.toContain('private-job-id')
+    await team.enroll('backup', 'Independent check')
+    await ask('recover')
+    await quiet(cell)
+    expect(of(model, 'backup')[0]!.lines.join(' ')).toContain('unavailable under current access')
+    expect(of(model, 'backup')[0]!.lines.join(' ')).not.toContain('private-job-id')
+  }, 12_000)
 })

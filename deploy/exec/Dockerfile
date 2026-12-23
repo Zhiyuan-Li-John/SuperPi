@@ -11,7 +11,7 @@ RUN apt-get update \
 # Everything here runs as this user: sshd, and inside their sandboxes the people's commands.
 RUN useradd --uid 10002 --create-home --shell /bin/bash user && usermod -p '*' user && mkdir -p /workspaces && chown user /workspaces
 COPY sshd_config /etc/superpi/sshd_config
-COPY enter start ipv4-only /usr/local/bin/
+COPY enter start ipv4-only sessions.cjs /usr/local/bin/
 RUN chmod 755 /usr/local/bin/enter /usr/local/bin/start /usr/local/bin/ipv4-only
 
 USER user

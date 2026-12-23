@@ -173,7 +173,9 @@ export class Machines {
     // The same folders are as old as they were, and as looked at: what the person says of one is theirs to say, and nothing to look at again for.
     const paths = (listed: readonly Noted[]) => JSON.stringify(listed.map(({ path }) => path))
     const same = !anew && before && paths(before.folders) === paths(folders)
-    write(this.#note(name), JSON.stringify({ folders, requirements, at: same ? before.at : new Date().toISOString() }))
+    // Background inspections use this revision to discard stale results, even for two saves in one millisecond.
+    const at = same ? before.at : new Date(Math.max(Date.now(), before ? Date.parse(before.at) + 1 : 0)).toISOString()
+    write(this.#note(name), JSON.stringify({ folders, requirements, at }))
   }
 
   /**

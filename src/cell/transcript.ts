@@ -14,7 +14,7 @@ import { DELIVER } from './worker.ts'
 
 /** How many entries one page holds at most. */
 export const PAGE = 100
-/** Characters of what an agent was given or wrote, of a tool's result, of a tool call's arguments and of a file's path. */
+/** Display limits for inputs, intermediate steps, tool output, arguments and file paths. */
 const LIMITS = { text: 20_000, result: 8000, call: 4000, path: 1000 }
 
 /**
@@ -46,7 +46,7 @@ export type TranscriptQuery = { before?: number; after?: number }
 const cut = (text: string, limit: number): string => (text.length <= limit ? text : `${text.slice(0, limit)}\n[... 还有 ${text.length - limit} 个字符没有显示 ...]`)
 type Block = { type?: string; text?: string; thinking?: string; name?: string; arguments?: unknown }
 const said = (content: unknown): string => (typeof content === 'string' ? content : Array.isArray(content)
-  ? (content as Block[]).flatMap((block) => (block.type === 'text' ? block.text ?? '' : block.type === 'image' ? '[图片]' : [])).join('\n') : '').trim()
+  ? (content as Block[]).flatMap((block) => (block.type === 'text' ? block.text ?? '' : block.type === 'image' ? '[图片]' : [])).join('\n') : '')
 
 /** A person's message, by its Trigger's id: its text and the files it came with; undefined for what no person wrote. */
 export type Person = (triggerId: string) => Omit<Said, 'id'> | undefined
@@ -81,7 +81,7 @@ function kept(result: string): Upload | undefined {
 
 /** The rows of one stored message. What a call that told the person got back says nothing more, unless it was refused. */
 function rows(message: { role?: string; content?: unknown; toolName?: string; isError?: boolean }, person?: Person): Row[] {
-  const text = said(message.content)
+  const source = said(message.content), text = source.trim()
   // A message that came with files is its card, and after it the files' own, with the images shown: the card is what is read here.
   if (message.role === 'user') {
     const [card] = Array.isArray(message.content) ? message.content as Block[] : []
@@ -100,7 +100,8 @@ function rows(message: { role?: string; content?: unknown; toolName?: string; is
   const thinking = blocks.flatMap((block) => (block.type === 'thinking' && block.thinking ? block.thinking : [])).join('\n').trim()
   return [
     ...(thinking ? [{ kind: 'thinking' as const, text: cut(thinking, LIMITS.text) }] : []),
-    ...(text ? [{ kind: 'said' as const, text: cut(text, LIMITS.text) }] : []),
+    // A standalone answer is also the source for copying the entire message.
+    ...(text ? [{ kind: 'said' as const, text: blocks.some((block) => block.type === 'toolCall') ? cut(text, LIMITS.text) : source }] : []),
     ...blocks.flatMap((block): Row[] => {
       if (block.type !== 'toolCall') return []
       const tool = block.name ?? '', args = block.arguments, given = args && typeof args === 'object' ? args as Record<string, unknown> : {}

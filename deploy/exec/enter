@@ -4,6 +4,8 @@
 # as its home; nothing of other people, of sshd, or of the pod's own files. Its processes are in namespaces of their
 # own and end with the session.
 set -eu
+# The parent holds a shared lock for this command. A terminating pod refuses even new channels on existing SSH connections.
+if [ -e /home/user/.sshd/draining ]; then echo 'execution pod draining' >&2; exit 75; fi
 tenant=${SUPERPI_TENANT:-}
 case "$tenant" in ''|*[!0-9a-f-]*) echo "enter: the session names no person" >&2; exit 64;; esac
 [ ${#tenant} -eq 36 ] || { echo "enter: the session names no person" >&2; exit 64; }

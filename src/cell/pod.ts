@@ -64,6 +64,8 @@ export type PodOptions = {
   capacity?: number
   /** The names of all the pods, this one among them. */
   peers?: readonly string[]
+  /** On the shared single-node volume, discover the numbered replicas of this StatefulSet. */
+  peerPrefix?: string
   policy?: CellOptions['policy']
   report?: (error: unknown) => void
 }
@@ -93,9 +95,13 @@ export class Pod {
     this.name = options.name
     // A tenant another pod took is closed here at once: nothing of it may go on.
     this.#sql = lease.open(join(options.root, 'leases.sqlite'))
+    if (options.peerPrefix) lease.heartbeat(this.#sql, this.name)
     this.#leases = new Leases(this.#sql, options.name, { onLost: (tenant) => void this.#drop(tenant) })
     const report = options.report ?? (() => {})
     this.#timers = [setInterval(() => void this.#sweep().catch(report), options.sweep ?? SWEEP), setInterval(() => void this.#watch().catch(report), WATCH)]
+    if (options.peerPrefix) this.#timers.push(setInterval(() => {
+      try { lease.heartbeat(this.#sql, this.name) } catch (error) { report(error) }
+    }, SWEEP))
     for (const timer of this.#timers) timer.unref()
   }
 
@@ -130,7 +136,8 @@ export class Pod {
   async spare(except: readonly string[] = []): Promise<string | undefined> {
     const held = lease.loads(this.#sql)
     const capacity = this.#options.capacity ?? CAPACITY
-    const free = (this.#options.peers ?? []).filter((pod) => pod !== this.name && !except.includes(pod) && (held.get(pod) ?? 0) < capacity)
+    const peers = this.#options.peerPrefix ? lease.members(this.#sql, this.#options.peerPrefix) : this.#options.peers ?? []
+    const free = peers.filter((pod) => pod !== this.name && !except.includes(pod) && (held.get(pod) ?? 0) < capacity)
     return free[Math.floor(Math.random() * free.length)]
   }
 
@@ -148,9 +155,16 @@ export class Pod {
    * Closes every tenant and gives it up. One with work under way is left for the deployment's other pods to take up,
    * so that the work goes on without anybody asking; one without is released.
    */
-  async close(): Promise<void> {
+  async close(drainMs = 0): Promise<void> {
+    if (this.#closed) return
     this.#closed = true
     for (const timer of this.#timers) clearInterval(timer)
+    if (this.#options.peerPrefix) {
+      try { lease.withdraw(this.#sql, this.name) } catch (error) { this.#options.report?.(error) }
+    }
+    // Keep renewing ownership until local work finishes or the bounded handoff starts.
+    const deadline = Date.now() + drainMs
+    while (Date.now() < deadline && [...this.#open.values()].some(cell => this.#needsHandoff(cell))) await sleep(250)
     await Promise.all([...this.#cells.keys()].map((tenant) => this.#release(tenant, true)))
     await Promise.all(this.#closing.values())
     await this.#leases.close()
@@ -204,8 +218,10 @@ export class Pod {
     }
     if (this.#closed) return
     // Only what one of this deployment's pods left: the database may serve others.
-    const peers = this.#options.peers ?? []
-    for (const orphan of peers.length ? lease.orphans(this.#sql, peers, 20) : []) {
+    const peers = this.#options.peerPrefix ? lease.members(this.#sql, this.#options.peerPrefix, true) : this.#options.peers ?? []
+    // Standalone instances also need to recover their own work after a restart without a new request.
+    const owners = peers.includes(this.name) ? peers : [...peers, this.name]
+    for (const orphan of lease.orphans(this.#sql, owners, 20)) {
       if (this.#closed || this.#open.size >= (this.#options.capacity ?? CAPACITY)) return
       // Another pod may take it first, or the tenant may not open: either way it is not this pod's.
       await this.cell(orphan.tenant).catch(() => {})
@@ -225,10 +241,18 @@ export class Pod {
     }
   }
 
+  /** Broken state must not prevent shutdown. Preserve the lease for recovery and report the read error. */
+  #needsHandoff(cell: Cell | undefined): boolean {
+    try { return cell?.busy ?? true }
+    catch (error) {
+      this.#options.report?.(error)
+      return true
+    }
+  }
+
   #release(tenant: string, leave = false): Promise<void> {
     const done = (async () => {
-      const others = (this.#options.peers ?? []).some((pod) => pod !== this.name)
-      const busy = leave && others && !!this.#open.get(tenant)?.busy
+      const busy = leave && this.#needsHandoff(this.#open.get(tenant))
       const cell = await this.#drop(tenant)
       if (cell) await (busy ? this.#leases.handOff(tenant) : this.#leases.release(tenant))
     })()

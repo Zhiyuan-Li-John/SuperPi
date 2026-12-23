@@ -1,5 +1,6 @@
 /** The pod's process: it serves the tenants it runs to their people, and runs their agents' loops. */
 import { hostname } from 'node:os'
+import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import { Accounts } from './accounts/accounts.ts'
@@ -34,7 +35,7 @@ const [cloudHost, cloudPort] = (process.env.CLOUD_HOST ?? '').split(':')
 const cloud = cloudHost ? { host: cloudHost, port: Number(cloudPort ?? 22), user: env('CLOUD_USER', 'user'), key: env('CLOUD_KEY'), hostKey: env('CLOUD_HOST_KEY').trim(),
   folder: env('CLOUD_FOLDER', '/home/user/workspace'), ...(process.env.CLOUD_NOTE?.trim() ? { note: process.env.CLOUD_NOTE.trim() } : {}) } : undefined
 
-// The pods of one deployment share DATA_DIR and reach each other by name: PEERS lists the names, PEER_URL says where a name answers.
+// Kubernetes discovers numbered replicas on the shared volume. Other deployments may supply a static PEERS list.
 const host = process.env.HOST?.trim() || undefined
 const port = Number(env('PORT', '8080')), address = env('PEER_URL', `http://{pod}:${port}`)
 const name = env('POD_NAME', hostname()), root = env('DATA_DIR', '/var/lib/superpi')
@@ -63,6 +64,7 @@ const rawSkills = process.env.SKILLS_DIR
 const skills = rawSkills === undefined ? fileURLToPath(new URL('../skills', import.meta.url))
   : /^(none|off|false|0)?$/i.test(rawSkills.trim()) ? undefined : rawSkills.trim()
 const pod = new Pod({ name, root, models, minds, report, peers: list('PEERS'),
+  ...(process.env.PEER_PREFIX ? { peerPrefix: process.env.PEER_PREFIX } : {}),
   ...(cloud ? { cloud } : {}),
   ...(fleet ? { fleet } : {}),
   routerDirect: process.env.SUPERPI_ROUTER_DIRECT === '1',
@@ -93,6 +95,13 @@ const app = await serveApp(pod, { web: fileURLToPath(new URL('../web', import.me
   peer: (name) => address.replace('{pod}', name), ...(fleet ? { upgrade: fleet.hub.upgrade.bind(fleet.hub), install: fleet.taken.bind(fleet) } : {}) })
 console.log(`super-pi listens on ${host ?? '0.0.0.0'}:${app.port}${singleUser ? ' (single-user)' : ''}; ${minded(minds)}`)
 
+// Dedicated in-cluster port. No tenant identifiers or management endpoints on either listener.
+const metrics = process.env.METRICS_PORT ? createServer((request, response) => {
+  if (request.url !== '/metrics') return void response.writeHead(404).end()
+  response.setHeader('Content-Type', 'text/plain; version=0.0.4')
+  response.end(`superpi_active_tenants ${pod.tenants}\n`)
+}).listen(Number(process.env.METRICS_PORT)) : undefined
+
 let stopping = false
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {
   process.on(signal, () => {
@@ -102,7 +111,8 @@ for (const signal of ['SIGTERM', 'SIGINT'] as const) {
     // connections at once, and is closed once the devices' connections, which it counts too, were ended.
     void (async () => {
       const closed = app.close()
-      await pod.close()
+      metrics?.close()
+      await pod.close(Number(process.env.DRAIN_MS ?? 0))
       await tools.close?.()
       fleet?.close()
       await closed

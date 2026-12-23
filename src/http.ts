@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto'
-import { createReadStream, existsSync, statSync } from 'node:fs'
+import { createReadStream } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { once } from 'node:events'
 import { createServer, request as call, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { extname, join, normalize, sep } from 'node:path'
 import { createGzip } from 'node:zlib'
 import type { Duplex } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
 import { BACKGROUND_CONTEXT, withAbortSignal } from '@earendil-works/chord/context'
 import { LIMITS as MEMORY_LIMITS } from './memory/keeper.ts'
 import { type Accounts, NoAccount, type Person } from './accounts/accounts.ts'
@@ -42,8 +44,10 @@ class Refusal extends Error {
 }
 
 /** The person's projects as their page lists them: each with the machines of their own they gave it. */
-const projectList = (cell: Cell): Array<Project & { machines: string[] }> =>
-  cell.projects.list().map((project) => ({ ...project, machines: cell.projects.places(project.id).flatMap((place) => (place.machine === CLOUD ? [] : place.machine)) }))
+const projectList = (cell: Cell): Array<Project & { machines: string[] }> => {
+  const cards = cell.projects.reviews.cards()
+  return cell.projects.list().map((project) => ({ ...project, card: cards.get(project.id), machines: cell.projects.places(project.id).flatMap((place) => (place.machine === CLOUD ? [] : place.machine)) }))
+}
 
 /**
  * A project as its page shows it: what defines it, its team with the requests it made (the research tree), and the
@@ -51,7 +55,8 @@ const projectList = (cell: Cell): Array<Project & { machines: string[] }> =>
  */
 async function projectView(cell: Cell, id: string) {
   const team = await cell.projects.team(id), asks = cell.permits.asks(teamSession(id))
-  return { project: cell.projects.get(id), document: cell.projects.document(id), places: cell.projects.places(id).map(({ machine, folder }) => ({ machine, folder })), ...team.view(),
+  const view = team.view(), revision = cell.projects.notebook.current(id)
+  return { review: cell.projects.reviews.read(id, view, revision), project: cell.projects.get(id), budget: cell.projects.budget(id), document: cell.projects.document(id), revision, places: cell.projects.places(id).map(({ machine, folder }) => ({ machine, folder })), ...view,
     ...(asks.length ? { asks } : {}) }
 }
 
@@ -198,6 +203,7 @@ export async function serveApp(pod: Pod, options: { web: string; accounts: Accou
     const unsubscribe = pod.subscribe(tenant, (notice) => {
       if (notice.type === 'moved') return void response.end()
       if (notice.type === 'activity') return void send('activity', notice)
+      if (notice.type === 'machines') return void send('machines', {})
       // A project's page reads its chat and its tree again; the list of projects tells which of them are at work.
       if (notice.type === 'project') send('project', { project: notice.project })
       show()
@@ -269,7 +275,7 @@ export async function serveApp(pod: Pod, options: { web: string; accounts: Accou
       const project = await cell.projects.create(typeof name === 'string' ? name : '')
       return void json(response, { project, projects: projectList(cell) })
     }
-    const project = /^(GET|DELETE|PUT|POST) \/api\/projects\/([0-9a-f]{32})(?:\/(document|machines|messages|stop|lines|transcript)|\/(members|asks)\/([^/]{1,300}))?$/.exec(route)
+    const project = /^(GET|DELETE|PUT|POST) \/api\/projects\/([0-9a-f]{32})(?:\/(document|machines|messages|stop|lines|transcript|archive|results|export|budget|review)|\/(members|asks)\/([^/]{1,300}))?$/.exec(route)
     if (project) {
       const [, method, id, part, kind, named] = project as unknown as [string, string, string, string | undefined, string | undefined, string | undefined]
       const what = `${method} ${part ?? kind ?? ''}`
@@ -281,10 +287,57 @@ export async function serveApp(pod: Pod, options: { web: string; accounts: Accou
         switch (what) {
           case 'GET ': return void json(response, await projectView(cell, id))
           case 'DELETE ': return void json(response, (await cell.removeProject(id), { projects: projectList(cell) }))
+          case 'POST review': {
+            const team = await cell.projects.team(id)
+            cell.projects.reviews.record(id, team.view(), cell.projects.notebook.current(id), body())
+            return void json(response, await projectView(cell, id))
+          }
+          case 'GET document': {
+            const version = page('version').version
+            if (version === undefined) throw new Refusal(400, '需要文档版本号')
+            return void json(response, cell.projects.notebook.current(id, version))
+          }
+          case 'GET results': {
+            const team = await cell.projects.team(id)
+            const impact = url.searchParams.get('impact')
+            if (impact !== null) return void json(response, team.impact(impact, page('offset').offset))
+            const result = await team.result(url.searchParams.get('id') ?? '')
+            response.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': result.size,
+              'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff',
+              'content-disposition': `attachment; filename*=UTF-8''${encodeURIComponent(result.name)}` })
+            return void createReadStream(result.path).on('error', () => response.destroy()).pipe(response)
+          }
+          case 'GET export': {
+            const view = await projectView(cell, id)
+            const revisions = Array.from({ length: view.revision.version + 1 }, (_, v) => cell.projects.notebook.current(id, v))
+            response.setHeader('content-disposition', `attachment; filename="research-${id}.json"`)
+            const team = await cell.projects.team(id), lines = []
+            for (let after = 0; ;) {
+              const page = await team.lines({ after }, 500)
+              lines.push(...page.lines)
+              if (!page.more || !page.lines.length) break
+              after = page.lines.at(-1)!.id
+            }
+            return void json(response, { schema: 1, project: view.project, budget: view.budget, revisions, reviews: view.review.entries, nodes: view.nodes, evidence: view.evidence, lines })
+          }
+          case 'PUT budget': {
+            const { ceiling } = body()
+            if (ceiling !== null && typeof ceiling !== 'number') throw new Refusal(400, '请输入金额或清除上限')
+            cell.projects.limit(id, ceiling)
+            return void json(response, await projectView(cell, id))
+          }
+          case 'POST archive': {
+            const { member, restore } = body()
+            if (typeof member !== 'string' || typeof restore !== 'boolean') throw new Refusal(400, '需要成员和归档操作')
+            await (await cell.projects.team(id)).archive(member, restore)
+            return void json(response, await projectView(cell, id))
+          }
           case 'PUT document': {
-            const { text } = body()
+            const { text, base, protocol, localOnly } = body()
+            if (localOnly !== undefined && typeof localOnly !== 'boolean') throw new Refusal(400, '无效交付范围')
+            if ((base !== undefined && !Number.isSafeInteger(base)) || (protocol !== undefined && typeof protocol !== 'string')) throw new Refusal(400, '无效版本或研究约束')
             if (typeof text !== 'string') throw new Refusal(400, 'A document needs text')
-            cell.projects.describe(id, text)
+            await cell.projects.describe(id, text, base as number | undefined, protocol as string | undefined, localOnly as boolean | undefined)
             return void json(response, await projectView(cell, id))
           }
           // The machines of their own the person gives a project, beside the cloud's: its members work on these and on no other.
@@ -307,11 +360,16 @@ export async function serveApp(pod: Pod, options: { web: string; accounts: Accou
               throw new Refusal(400, `一条消息最多带 ${FILES} 个文件`)
             }
             const request = await cell.projects.say(id, { id: typeof given === 'string' && given ? given.slice(0, 100) : randomUUID(), text: text.trim(),
-              ...(to && to !== LEAD ? { to: to.normalize('NFC') } : {}), ...(files?.length ? { files: files as string[] } : {}) })
+              ...(to ? { to: to.normalize('NFC') } : {}), ...(files?.length ? { files: files as string[] } : {}) })
             return void json(response, { request })
           }
           // The person stops the team: everything it has under way.
-          case 'POST stop': return void json(response, (await cell.projects.stop(id), await projectView(cell, id)))
+          case 'POST stop': {
+            const member = url.searchParams.get('member')
+            if (member !== null) await (await cell.projects.team(id)).stopMember(member)
+            else await cell.projects.stop(id)
+            return void json(response, await projectView(cell, id))
+          }
           // A page of the chat: the newest lines, those before a line, or those after one.
           case 'GET lines': return void json(response, await (await cell.projects.team(id)).lines({ ...page('before'), ...page('after') }))
           // What the lead or a member did, a page at a time.
@@ -396,14 +454,15 @@ export async function serveApp(pod: Pod, options: { web: string; accounts: Accou
     // `machine` is the one the person chose for the work it asks for: one that does not answer now is refused at once.
     // `files` are the uploads it comes with.
     if (route === 'POST /api/messages') {
-      const { id, text, ticket, machine, files, session } = body()
+      const { id, text, ticket, machine, files, session, inChat } = body()
       if (typeof text !== 'string' || !text.trim()) throw new Refusal(400, 'A message needs text')
       if (text.length > MESSAGE) throw new Refusal(400, `A message has at most ${MESSAGE} characters`)
       // One who spent what their use of the models may cost in a day is told so, and the message is not taken: every message has a model called.
       const over = cell.usage.over()
       if (over) throw new Refusal(429, over)
+      if (inChat !== undefined && (inChat !== true || !ticket)) throw new Refusal(400, 'A chat follow-up needs a ticket')
       if (session === true && ticket !== undefined) throw new Refusal(400, 'A conversation of the person\'s own begins outside of tickets')
-      if (ticket !== undefined && (typeof ticket !== 'string' || !cell.tenant.store.tickets.get(ticket))) throw new Refusal(404, 'There is no such ticket')
+      if (ticket !== undefined && (typeof ticket !== 'string' || cell.terminal.deviceChecks.has(ticket) || !cell.tenant.store.tickets.get(ticket))) throw new Refusal(404, 'There is no such ticket')
       if (machine !== undefined) {
         const shown = machine === CLOUD ? '云端环境' : `设备“${String(machine).slice(0, 60)}”`
         if (ticket !== undefined) throw new Refusal(400, 'A message to a ticket goes where the ticket works')
@@ -420,7 +479,7 @@ export async function serveApp(pod: Pod, options: { web: string; accounts: Accou
         if (!cell.machines.places().length) throw new Refusal(409, '还没有可以执行任务的设备，请先在「设备」里添加一台')
         return void json(response, { result: 'stored', ticket: await cell.terminal.begin(message) })
       }
-      const result = await cell.terminal.receive({ ...message, ...(ticket ? { ticket } : {}) })
+      const result = await cell.terminal.receive({ ...message, ...(ticket ? { ticket, inChat: inChat === true } : {}) })
       return void json(response, { result })
     }
     // The person's word on a step of a ticket's agents that waits for it before it writes on a machine of theirs: this once, from now on for the folders it writes, or not.
@@ -452,7 +511,7 @@ export async function serveApp(pod: Pod, options: { web: string; accounts: Accou
     const all = () => ({ devices: devices(), systems: machines.systems(), cloud: machines.main?.machine === CLOUD, limits: { requirements: LIMITS.requirements, folders: LIMITS.folders, note: LIMITS.note }, access: cell.permits.all() })
     // A machine the person settled and no agent has looked at yet is looked at from here, as the person looks.
     if (route === 'GET /api/machines') {
-      await cell.verify(tenant)
+      cell.checks.verify()
       return void json(response, all())
     }
     // Whether agents ask before they write on the person's devices beyond the folders that are free: the one switch for all of them, and each device's own.
@@ -486,8 +545,8 @@ export async function serveApp(pod: Pod, options: { web: string; accounts: Accou
         if ((folder !== undefined && typeof folder !== 'string') || (requirements !== undefined && typeof requirements !== 'string')
           || (listed !== undefined && (!Array.isArray(listed) || !listed.every(row)))) throw new Refusal(400, 'A device is settled with a folder, folders and requirements')
         await cell.settle(name, { ...(folder === undefined ? {} : { folder }), ...(listed === undefined ? {} : { folders: listed as { path: string; note: string; write: boolean }[] }),
-          ...(requirements === undefined ? {} : { requirements }) }, tenant)
-      } else if (method === 'POST' && what === 'check') await cell.check(name, tenant)
+          ...(requirements === undefined ? {} : { requirements }) })
+      } else if (method === 'POST' && what === 'check') cell.checks.start(name)
       else if (method === 'POST' && what === 'test') {
         // Why the device did not answer is for the person to read.
         const info = await machines.test(name).catch((error: unknown) => { throw error instanceof Refused ? error : new Refusal(502, error instanceof Error ? error.message : String(error)) })
@@ -567,18 +626,28 @@ export async function serveApp(pod: Pod, options: { web: string; accounts: Accou
   }
 
   /** A file of the page. The browser asks again each time and is sent it only when it changed; text is sent compressed to a browser that takes it so. */
-  function page(request: IncomingMessage, response: ServerResponse, path: string): void {
+  async function page(request: IncomingMessage, response: ServerResponse, path: string): Promise<void> {
     if (singlePerson && (path === '/sign-in' || path === '/sign-in.html')) {
       return void response.writeHead(302, { location: '/' }).end()
     }
     const file = join(options.web, normalize(path === '/' ? '/index.html' : path === '/sign-in' ? '/sign-in.html' : path)), type = TYPES[extname(file)]
-    if (!file.startsWith(join(options.web, sep)) || !existsSync(file) || !type) return void response.writeHead(404).end('Not found')
-    const changed = statSync(file).mtime.toUTCString()
-    if (request.headers['if-modified-since'] === changed) return void response.writeHead(304).end()
-    const packed = !/^image\/p|^font/.test(type) && /\bgzip\b/.test(String(request.headers['accept-encoding']))
-    response.writeHead(200, { 'content-type': type, 'cache-control': 'no-cache', 'last-modified': changed, vary: 'accept-encoding', ...(packed ? { 'content-encoding': 'gzip' } : {}) })
-    const sent = createReadStream(file)
-    ;(packed ? sent.pipe(createGzip()) : sent).pipe(response)
+    if (!file.startsWith(join(options.web, sep)) || !type) return void response.writeHead(404).end('Not found')
+    // An editor can replace a file at any moment. Read the metadata and bytes from the same open file.
+    const handle = await open(file, 'r')
+    try {
+      const info = await handle.stat()
+      if (!info.isFile()) return void response.writeHead(404).end('Not found')
+      const changed = info.mtime.toUTCString(), etag = `W/"${info.ino}-${info.size}-${info.mtimeMs}"`
+      const match = request.headers['if-none-match']
+      const headers = { 'cache-control': 'no-cache', 'last-modified': changed, etag, vary: 'accept-encoding' }
+      if (match ? match === etag || match === '*' : request.headers['if-modified-since'] === changed) return void response.writeHead(304, headers).end()
+      const packed = !/^image\/p|^font/.test(type) && /\bgzip\b/.test(String(request.headers['accept-encoding']))
+      response.writeHead(200, { ...headers, 'content-type': type, ...(packed ? { 'content-encoding': 'gzip' } : {}) })
+      if (packed) await pipeline(handle.createReadStream(), createGzip(), response)
+      else await pipeline(handle.createReadStream(), response)
+    } finally {
+      await handle.close()
+    }
   }
 
   const server = createServer((request, response) => {
@@ -590,7 +659,11 @@ export async function serveApp(pod: Pod, options: { web: string; accounts: Accou
       return void response.writeHead(200, { 'content-type': taken.type, 'content-length': taken.bytes.length, 'cache-control': 'no-store',
         ...(taken.name ? { 'content-disposition': `attachment; filename="${taken.name}"` } : {}) }).end(taken.bytes)
     }
-    if (!url.pathname.startsWith('/api/')) return page(request, response, url.pathname)
+    if (!url.pathname.startsWith('/api/')) return void page(request, response, url.pathname).catch((error: NodeJS.ErrnoException) => {
+      if (response.headersSent || response.destroyed) return response.destroy()
+      if (['ENOENT', 'ENOTDIR', 'EACCES', 'EISDIR'].includes(error.code ?? '')) return response.writeHead(404).end('Not found')
+      response.writeHead(500).end('Could not read page')
+    })
     api(request, response, url).catch((error: unknown) => {
       if (response.headersSent) return void response.end()
       const status = error instanceof Refusal || error instanceof NoFile || error instanceof NoAccount ? error.status : error instanceof UserError || error instanceof Refused ? 409 : 500

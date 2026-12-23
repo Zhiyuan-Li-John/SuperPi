@@ -1,5 +1,5 @@
 import type { OutboxHost } from '../app/outbox.ts'
-import { key, UserError, type DomainEvent, type OutboundMessage, type ReceiveResult, type Trigger } from '../core/index.ts'
+import { key, UserError, type DomainEvent, type OutboundMessage, type ReceiveResult, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import { beganSession, checkedMachine } from './locations.ts'
 import type { Tenant } from './tenant.ts'
 import { attached, type Upload, type Uploads } from './uploads.ts'
@@ -15,7 +15,7 @@ export const TERMINAL = 'terminal'
  * as of any other line, and it is not written again.
  */
 export type Entry = { seq: number; at: string } & (
-  | { kind: 'user'; id: string; text: string; machine?: string; files?: Upload[] }
+  | { kind: 'user'; id: string; text: string; ticket?: string; machine?: string; files?: Upload[] }
   | { kind: 'agent'; id: string; text: string; purpose: OutboundMessage['kind']; ticket?: string; replyTo?: string; files?: Upload[] }
   | { kind: 'unhandled'; id: string; replyTo: string }
   | { kind: 'gone'; id: string }
@@ -25,9 +25,6 @@ const SAID: readonly Entry['kind'][] = ['user', 'agent']
 
 /** A message of the person: `id` is the sender's own for it, `machine` the one they chose for the work, `files` the uploads it comes with. */
 type Message = { id: string; text: string; user: string; machine?: string; files?: readonly string[] }
-/** How a message begins a ticket at once: the ticket's title, and for a check of what the person wrote of a machine (`check`), that machine. */
-type Beginning = { title: string; check?: string }
-
 /** The title of a ticket the person began themselves: what their message begins with, on one line. */
 function titleOf(text: string): string {
   const line = [...(text.trim().split('\n')[0] ?? '').replace(/\s+/g, ' ').trim()]
@@ -52,6 +49,9 @@ export class Terminal {
   readonly #tenant: Tenant
   readonly #changed: () => void
   readonly #uploads: Uploads
+  readonly #focused
+  /** Tickets created for device checks before inspections moved out of chat. */
+  readonly deviceChecks: ReadonlySet<string>
 
   /** @param changed Called when the chat has lines to show that are in the journal. */
   constructor(tenant: Tenant, changed: () => void, uploads: Uploads) {
@@ -60,6 +60,24 @@ export class Terminal {
     this.#uploads = uploads
     tenant.store.db.exec(`CREATE TABLE IF NOT EXISTS timeline (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, at TEXT NOT NULL,
       value TEXT NOT NULL)`)
+    const { db } = tenant.store
+    this.#focused = db.prepare(`SELECT id, at, value ->> '$.text' AS question, count(*) OVER () AS total
+      FROM trigger WHERE id IN (SELECT value FROM json_each(?)) AND value ->> '$.channel.address.ticket' = ?
+      ORDER BY rowid DESC LIMIT 1`)
+    // Keep the old data intact. Only replies from the first genuine follow-up onward belong in
+    // chat, without the obsolete ticket link. Filter before LIMIT so pagination stays correct.
+    db.exec(`CREATE TEMP TABLE old_device_check (id TEXT PRIMARY KEY, origin TEXT UNIQUE, personal TEXT);
+      INSERT INTO old_device_check
+        SELECT t.id, m.id, (SELECT min(i.value ->> '$.at') FROM json_each(t.value, '$.inputs') i
+          WHERE i.value ->> '$.kind' = 'trigger' AND i.value ->> '$.human' = 1)
+        FROM ticket t JOIN trigger m ON m.id = t.value ->> '$.origin.triggerId'
+        WHERE m.value ->> '$.meta.check' IS NOT NULL;
+      CREATE TEMP VIEW chat_history AS
+        SELECT l.seq, l.at, CASE WHEN c.id IS NULL THEN l.value ELSE json_remove(l.value, '$.ticket') END AS value
+        FROM timeline l LEFT JOIN old_device_check c ON c.id = l.value ->> '$.ticket'
+        WHERE l.value ->> '$.project' IS NULL AND l.id NOT IN (SELECT origin FROM old_device_check) AND (c.id IS NULL OR
+          (l.at >= c.personal AND l.value ->> '$.purpose' != 'acknowledgement'))`)
+    this.deviceChecks = new Set(db.prepare('SELECT id FROM old_device_check').all().map(row => String(row.id)))
   }
 
   /**
@@ -68,7 +86,7 @@ export class Terminal {
    * Resolves once it is in the journal: only then may the sender be told that it is stored.
    * @throws UserError when there is no such ticket, NoFile when one of the files is gone or went with another message.
    */
-  async receive(message: Message & { ticket?: string }): Promise<ReceiveResult> {
+  async receive(message: Message & { ticket?: string; inChat?: boolean }): Promise<ReceiveResult> {
     return (await this.#stored(() => this.#take(message))).result
   }
 
@@ -80,16 +98,7 @@ export class Terminal {
    * @throws UserError when the message may start no ticket, NoFile as `receive`.
    */
   async begin(message: Message): Promise<string> {
-    return (await this.#stored(() => this.#take(message, { title: titleOf(message.text) }))).ticket!
-  }
-
-  /**
-   * Begins the check of what the person wrote of a machine of theirs: a conversation of the person's own on that
-   * machine, begun for them with `message`, whose worker is told to check the description there.
-   * @returns the ticket.
-   */
-  async check(message: Message & { machine: string }): Promise<string> {
-    return (await this.#stored(() => this.#take(message, { title: titleOf(message.text), check: message.machine }))).ticket!
+    return (await this.#stored(() => this.#take(message, titleOf(message.text)))).ticket!
   }
 
   /** Takes something in, in a transaction of its own, and tells that the chat changed once that is stored. */
@@ -100,24 +109,26 @@ export class Terminal {
   }
 
   /** Takes a message in, inside a transaction. One that `begins` a ticket starts it there, ahead of the Eval it would else be judged in. */
-  #take(message: Message & { ticket?: string }, begins?: Beginning): { result: ReceiveResult; ticket?: string } {
+  #take(message: Message & { ticket?: string; inChat?: boolean }, begins?: string): { result: ReceiveResult; ticket?: string } {
     const id = key(TERMINAL, message.id)
     const at = new Date().toISOString()
     const { ticket, machine } = message
+    // The selected worker and the surface to answer on are independent. A pinned main-chat
+    // follow-up goes straight to that worker but keeps the normal chat return address.
+    const focused = ticket && !message.inChat
     const { store, passes, engine } = this.#tenant
-    if (ticket && !store.tickets.get(ticket)) throw new UserError('unknownTicket')
+    if (ticket && (this.deviceChecks.has(ticket) || !store.tickets.get(ticket))) throw new UserError('unknownTicket')
     // A message taken before has its files already.
     const files = store.triggers.get(id) ? [] : this.#uploads.send(message.files ?? [])
     const trigger: Trigger = { id, source: TERMINAL, threads: [{ source: TERMINAL, id }], actor: { source: TERMINAL, id: message.user }, human: true,
       addressed: 'direct', ...(ticket ? { ticket } : {}), at, text: message.text,
-      channel: { source: TERMINAL, thread: `${TERMINAL}:${id}`, address: { message: id, ...(ticket ? { ticket } : {}) } },
-      meta: { ...(machine ? { machine } : {}), ...(files.length ? { files } : {}), ...(begins ? { session: true } : {}), ...(begins?.check ? { check: begins.check } : {}) } }
+      channel: { source: TERMINAL, thread: `${TERMINAL}:${id}`, address: { message: id, ...(focused ? { ticket } : {}) } },
+      meta: { ...(machine ? { machine } : {}), ...(files.length ? { files } : {}), ...(begins ? { session: true } : {}) } }
     const result = passes.receive(trigger)
-    // What the person writes to the Router is a line of the chat; what they write to a ticket is read in the ticket's conversation.
-    if (result === 'stored' && !begins && !ticket) this.#write(id, at, { kind: 'user', id, text: message.text, ...(machine ? { machine } : {}), ...(files.length ? { files } : {}) })
+    if (result === 'stored' && !begins && !focused) this.#write(id, at, { kind: 'user', id, text: message.text, ...(ticket ? { ticket } : {}), ...(machine ? { machine } : {}), ...(files.length ? { files } : {}) })
     if (!begins || result === 'filtered') return { result }
     // Its ticket starts in the transaction that takes it in, ahead of the Eval it would else be judged in.
-    const began = engine.decide(id, { kind: 'accept', title: begins.title, scope: begins.title, reason: { code: 'personBegan' } }).ticketId
+    const began = engine.decide(id, { kind: 'accept', title: begins, scope: begins, reason: { code: 'personBegan' } }).ticketId
     if (!began) throw new UserError('notAdmissible', { reason: 'the message started no ticket' })
     return { result, ticket: began }
   }
@@ -128,7 +139,8 @@ export class Terminal {
    */
   readonly send: OutboxHost['send'] = async (message) => {
     if (message.channel.source !== TERMINAL) return 'ignored'
-    const { message: replyTo, ticket } = message.channel.address
+    const { ticket } = message.channel.address
+    const replyTo = message.replyTo ?? message.channel.address.message
     const about = message.ticketId ? this.#tenant.store.tickets.get(message.ticketId) : undefined
     // A ticket that was removed meanwhile has nothing left to say.
     if (message.ticketId && !about) return 'sent'
@@ -163,14 +175,28 @@ export class Terminal {
     setImmediate(this.#changed)
   }
 
+  /** Only messages written in the separate conversation count. The assignment that read
+   * the last one owns its preview, even after a later chat turn has changed the ticket summary. */
+  followUp(ticket: Ticket, inputs: Extract<TicketInput, { kind: 'trigger' }>[]) {
+    if (!inputs.length) return
+    const row = this.#focused.get(JSON.stringify(inputs.map(input => input.triggerId)), ticket.id)
+    if (!row) return
+    const index = inputs.findLastIndex(input => input.triggerId === row.id)
+    const input = inputs[index]!, next = inputs[index + 1]
+    const report = ticket.assignments.findLast(item => item.id === input.deliveredTo)?.report
+    const matched = report && report.at >= input.at && (!next || report.at < next.at)
+    return { id: input.triggerId, count: Number(row.total), question: String(row.question).slice(0, 240),
+      at: matched ? report.at : String(row.at), ...(matched ? { answer: report.summary.slice(0, 800) } : {}) }
+  }
+
   /** The lines after `seq`, oldest first. */
   after(seq: number, limit = 200): Entry[] {
-    return this.#rows("SELECT seq, at, value FROM timeline WHERE seq > ? AND value ->> '$.project' IS NULL ORDER BY seq LIMIT ?", seq, limit)
+    return this.#rows("SELECT seq, at, value FROM chat_history WHERE seq > ? ORDER BY seq LIMIT ?", seq, limit)
   }
 
   /** The lines before `seq`, or the latest ones, oldest first. What is gone is not among them. */
   before(seq: number | undefined, limit = 50): Entry[] {
-    return this.#rows("SELECT seq, at, value FROM timeline WHERE seq < ? AND value ->> '$.project' IS NULL AND value ->> '$.kind' != 'gone' ORDER BY seq DESC LIMIT ?", seq ?? Number.MAX_SAFE_INTEGER, limit).reverse()
+    return this.#rows("SELECT seq, at, value FROM chat_history WHERE seq < ? AND value ->> '$.kind' != 'gone' ORDER BY seq DESC LIMIT ?", seq ?? Number.MAX_SAFE_INTEGER, limit).reverse()
   }
 
   /**
@@ -203,11 +229,11 @@ export class Terminal {
 
   /**
    * Gives a message the person wrote to a ticket, or began one with, its line of the chat, now that the chat says
-   * something about it. What began the check of a machine's description is not theirs: the chat tells only what the check found.
+   * something about it. A service-generated device check in an older database was never a message from the person.
    */
   #quote(id: string): void {
     const trigger = this.#tenant.store.triggers.get(id)
-    if (trigger && !checkedMachine(trigger) && (trigger.ticket || beganSession(trigger))) this.#write(id, trigger.at, { kind: 'user', id, text: trigger.text, ...(attached(trigger).length ? { files: attached(trigger) } : {}) })
+    if (trigger && !checkedMachine(trigger) && (trigger.channel?.address.ticket || beganSession(trigger))) this.#write(id, trigger.at, { kind: 'user', id, text: trigger.text, ...(attached(trigger).length ? { files: attached(trigger) } : {}) })
   }
 
   #write(id: string, at: string, value: object): void {

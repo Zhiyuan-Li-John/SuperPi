@@ -74,6 +74,7 @@ test.each([
   const day = cell.usage.today()
   expect(day.models).toEqual([{ model: 'faux/short', calls: answers.length, input: sum('input') + sum('cacheWrite'),
     cached: sum('cacheRead'), output: sum('output'), cost: attempts }])
+  expect(cell.projects.budget(project.id)).toMatchObject({ cost: day.cost, calls: answers.length })
   expect(other.usage.today().models).toEqual([])
   await a.close()
   await resume.close()

@@ -1,0 +1,20 @@
+# prometheus-community/prometheus-adapter 5.3.0. The cluster owns one custom.metrics API.
+fullnameOverride: superpi-metrics
+prometheus:
+  url: http://monitoring-kube-prometheus-prometheus.monitoring.svc
+  port: 9090
+metricsRelistInterval: 20s
+extraArguments: [--metrics-max-age=2m]
+resources:
+  requests: {cpu: 50m, memory: 64Mi}
+  limits: {cpu: "1", memory: 256Mi}
+rules:
+  default: false
+  custom:
+    - seriesQuery: '{__name__=~"superpi_active_tenants|superpi_running_commands",namespace!="",pod!=""}'
+      resources:
+        overrides:
+          namespace: {resource: namespace}
+          pod: {resource: pod}
+      name: {matches: "^(superpi_active_tenants|superpi_running_commands)$", as: "$1"}
+      metricsQuery: 'max(<<.Series>>{<<.LabelMatchers>>}) by (<<.GroupBy>>)'

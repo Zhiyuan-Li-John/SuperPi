@@ -1,0 +1,116 @@
+# Overlay for the single-user Colima stack, started via deploy/mac/local.sh.
+services:
+  pod:
+    image: ${MAC_POD_IMAGE:?use deploy/mac/local.sh}
+    build: !reset null
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      exec:
+        condition: service_healthy
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      DEVICE_URL: ws://127.0.0.1:18080/device/connect
+      CLOUD_HOST: exec:2222
+      CLOUD_KEY: /run/client/client_key
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        export CLOUD_HOST_KEY="$$(cat /run/client/host_key.pub)"
+        exec node --no-warnings src/main.ts
+    ports: !override
+      - "127.0.0.1:18080:8080"
+    volumes: !override
+      - data:/var/lib/superpi
+      - client:/run/client:ro
+      - ./src:/app/src:ro
+      - ./web:/app/web:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/api/health').then(r=>process.exit(r.ok?0:1))"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      start_interval: 2s
+      retries: 4
+    stop_grace_period: 60s
+
+  # The local container itself is the execution boundary. There is just one workspace.
+  exec:
+    image: ${MAC_EXEC_IMAGE:?use deploy/mac/local.sh}
+    pull_policy: never
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+      - /home/user/.sshd:uid=10002,gid=10002,mode=0700
+    volumes:
+      - work:/home/user
+      - host:/run/secrets/superpi-exec:ro
+      - ./deploy/mac/enter:/usr/local/bin/enter:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('node:net').connect(2222,'127.0.0.1').once('data',b=>process.exit(b.toString().startsWith('SSH-')?0:1))"]
+      interval: 15s
+      timeout: 4s
+      start_period: 10s
+      start_interval: 2s
+      retries: 4
+
+  # Run on demand. The image provides a writable mount point owned by the service user.
+  backup:
+    profiles: [maintenance]
+    image: ${MAC_POD_IMAGE:?use deploy/mac/local.sh}
+    pull_policy: never
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    volumes:
+      # SQLite opens the databases read-only but may need to create WAL sidecars.
+      - data:/data
+      - backups:/var/lib/superpi
+    command: [node, --no-warnings, src/backup.ts, /data, /var/lib/superpi, "7"]
+
+  # Run offline. Each side gets only its own private key and the peer's public key.
+  keys:
+    profiles: [setup]
+    image: ${MAC_EXEC_IMAGE:?use deploy/mac/local.sh}
+    pull_policy: never
+    network_mode: none
+    user: "0:0"
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: [/tmp]
+    volumes:
+      - client:/client
+      - host:/host
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        if test ! -e /host/host_key && test ! -e /client/client_key; then
+          ssh-keygen -q -t ed25519 -N '' -C superpi-local-host -f /tmp/host_key
+          ssh-keygen -q -t ed25519 -N '' -C superpi-local-client -f /tmp/client_key
+          cp /tmp/host_key /host/host_key
+          cp /tmp/client_key.pub /host/authorized_keys
+          cp /tmp/client_key /client/client_key
+          cut -d' ' -f1,2 /tmp/host_key.pub > /client/host_key.pub
+          chmod 700 /client /host
+          chown -R 10001:10001 /client
+          chown -R 10002:10002 /host
+        fi
+        test -s /client/client_key && test -s /client/host_key.pub
+        test -s /host/host_key && test -s /host/authorized_keys
+        test "$$(ssh-keygen -y -f /client/client_key | cut -d' ' -f1,2)" = "$$(cut -d' ' -f1,2 /host/authorized_keys)"
+        test "$$(ssh-keygen -y -f /host/host_key | cut -d' ' -f1,2)" = "$$(cat /client/host_key.pub)"
+
+volumes:
+  work:
+  client:
+  host:
+  backups:

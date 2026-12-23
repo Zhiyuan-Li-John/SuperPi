@@ -3,10 +3,22 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, test } from 'vitest'
+import { heartbeat, members, withdraw } from '../../src/db/lease.ts'
 import { acquire, epochs, handOff, holder, loads, open, orphans, release, renew } from '../../src/db/lease.ts'
 
 describe('lease', () => {
   const dir = mkdtempSync(join(tmpdir(), 'lease-'))
+  test('live replicas exclude other deployments and expired pods, but orphan discovery keeps former owners', () => {
+    const name = 'fleet-17', tenant = randomUUID()
+    for (const n of [name, 'fleet-other-2', 'another-2']) heartbeat(a, n)
+    expect(members(b, 'fleet-')).toEqual([name])
+    acquire(a, tenant, name, -1)
+    heartbeat(a, name, -1)
+    expect(members(b, 'fleet-')).toEqual([])
+    withdraw(a, name)
+    expect(members(b, 'fleet-', true)).toEqual([name])
+    expect(members(b, 'another-', true)).toEqual([])
+  })
   // Two pods, each with the file open, as in one data directory.
   const [a, b] = [open(join(dir, 'leases.sqlite')), open(join(dir, 'leases.sqlite'))]
   afterAll(() => {

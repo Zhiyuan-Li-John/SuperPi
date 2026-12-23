@@ -11,7 +11,7 @@ PasswordAuthentication no
 KbdInteractiveAuthentication no
 # The person a session works for, as the service names them.
 AcceptEnv SUPERPI_TENANT
-ForceCommand /usr/local/bin/enter
+ForceCommand /usr/bin/flock --shared --nonblock --close /home/user/.sshd/running /usr/local/bin/enter
 PermitTTY no
 PermitUserEnvironment no
 AllowTcpForwarding no

@@ -10,7 +10,8 @@ import { join } from 'node:path'
  *   router/state.sqlite           the Router's durable harness: the one conversation the person's messages go through
  *   tickets/<ticket>/state.sqlite the durable harness of a ticket: its worker and the worker's subagents
  *   projects/<project>/           what defines a project, and what was said in it; what its work makes is on the machines it works on
- *     PROJECT.md                    its document
+ *     PROJECT.md                    legacy document (v0). Revisions live in engine.sqlite.
+ *     evidence/<id>                 immutable result snapshots indexed in the project's board
  *     state.sqlite                  the durable harness of its team: the lead, each member, and the chat
  *   memory/memory.sqlite          what is remembered across tickets: a record of each, the person's profile, their notes
  *   devices/<device>.json         what the person settled of a device of theirs; <device>.checked.md, what an agent found when it looked at the machine

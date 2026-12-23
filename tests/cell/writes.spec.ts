@@ -4,6 +4,16 @@ import { parent, plain, within, written } from '../../src/cell/writes.ts'
 // What a shell command writes, told from its text by rules: the paths it changes, and whether it changes the machine.
 describe('what a shell command writes, as far as its text says', () => {
   const shell = { cwd: '/home/ann/lab', home: '/home/ann' }
+  test('background inventory allows runtime version queries while checking adjacent commands and redirects', () => {
+    const check = { ...shell, inspection: true }
+    expect(written('python3 --version; node --version; /usr/bin/python3 -V; R --version', check)).toEqual({ targets: [] })
+    expect(written('node --version > log', check).targets).toEqual([{ path: '/home/ann/lab/log' }])
+    expect(written('node --version; touch marker', check).targets).toEqual([{ path: '/home/ann/lab/marker' }])
+    expect(written('python3 script.py --version', check).targets).not.toEqual([])
+    expect(written('./node --version', check).targets).not.toEqual([])
+    expect(written('kill 123', check).system).toBe('kill')
+    expect(written('python3 --version', shell).targets).not.toEqual([])
+  })
   test('only an isolated Linux loader cache query is read-only, with redirects and adjacent commands still checked', () => {
     const linux = { ...shell, linux: true }
     for (const cmd of ['ldconfig -p', '/sbin/ldconfig --print-cache', '/usr/sbin/ldconfig -p | grep png']) {

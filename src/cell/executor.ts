@@ -4,13 +4,13 @@ import { KV } from '../kv.ts'
 import { latestAssignment, liveTicket, runningAssignment, UserError, waitsForPerson } from '../core/index.ts'
 import type { AssessmentOutcome, Assignment, Executor, ReplyRequest, Ticket, WorkerReport } from '../core/index.ts'
 import type { Activity, Agents, Kind, Member } from './agents.ts'
-import { direct, told } from './cards.ts'
+import { reportTarget, told } from './cards.ts'
 import { CLOUD, type Machines, notesOf } from './machines.ts'
-import { checkedMachine, chosenMachine, joinPath, type Location } from './locations.ts'
+import { chosenMachine, joinPath, type Location } from './locations.ts'
 import { fromPerson } from './messages.ts'
 import type { Assets } from '../memory/assets.ts'
 import type { Memory } from '../memory/memory.ts'
-import { CHECK_PROMPT, WORKER_PROMPT } from '../prompts.ts'
+import { WORKER_PROMPT } from '../prompts.ts'
 import { BACKGROUND_CONTEXT as CONTEXT, withAbortSignal } from '@earendil-works/chord/context'
 import type { Section } from '../memory/view.ts'
 import type { Permit } from './permits.ts'
@@ -304,23 +304,6 @@ export class LocalExecutor implements Executor {
     return [{ key: 'machine', render: () => { const notes = told(); return notes && [`## The machine you work on: ${machine}`, '', notes].join('\n') } }]
   }
 
-  /** What the worker that looks at a machine for the person is told: how to look, and what the person settled of the machine, as it is now. */
-  #check(machine: string): Section[] {
-    return [{ key: 'check', render: () => {
-      const { machines } = this.#options, settled = machines.settled(machine), start = machines.places().find((place) => place.machine === machine)?.folder
-      return [CHECK_PROMPT, '', `## The folders of ${machine} to look at`, '', ...(start ? [`- ${start}: where work starts on this machine, your working directory`] : []),
-        ...(settled?.folders ?? []).map(({ path, note }) => `- ${path}${note ? `: ${note}` : ''}`), '', '## What the person asks of whoever works there', '', settled?.requirements || '(nothing)'].join('\n')
-    } }]
-  }
-
-  /** A look at a machine reported what it found: that is kept with the machine, for whoever works there later. */
-  #found(ticket: Ticket, report: { state: string; summary: string }): void {
-    const machine = checkedMachine(this.#tenant.store.triggers.get(ticket.origin.triggerId))
-    if (!machine || report.state !== 'ready' || !report.summary.trim()) return
-    // Kept once the report is stored: a call that is undone found nothing.
-    this.#tenant.store.afterCommit(() => { this.#options.machines.find(machine, report.summary); this.#options.changed?.() })
-  }
-
   #activeWorkers(): string[] {
     return this.#agents.sessions.filter((session) => this.#tenant.store.tickets.get(session))
   }
@@ -345,8 +328,7 @@ export class LocalExecutor implements Executor {
   }
 
   /**
-   * A ticket's worker: of one the Router accepted, a conversation the person began with it themselves, or the check
-   * of what they wrote of a machine. It works on the ticket's machine alone, with file and shell tools there and the
+   * A ticket's worker: of one the Router accepted, or a conversation the person began with it themselves. It works on the ticket's machine alone, with file and shell tools there and the
    * toolbox, and calls a subagent for one task at a time. It is told how its run stands with every result of a tool.
    * What it ends its run with is its result (`#answered`); what it must ask the person, it asks with `ask_human`.
    *
@@ -359,7 +341,6 @@ export class LocalExecutor implements Executor {
     const { store, engine } = this.#tenant
     const execution = store.tickets.get(ticketId)?.execution
     const place = execution?.machine ? { machine: execution.machine, folder: execution.folder } : undefined
-    const checks = checkedMachine(store.triggers.get(store.tickets.get(ticketId)?.origin.triggerId ?? ''))
     const memory = this.#options.memory?.()
     const recall = memory && { call: (tool: string, args: Record<string, unknown>) => memory.call(tool, args), record: (id: string) => memory.store.record(id, true)?.record }
     const assets = memory && this.#options.assets
@@ -367,9 +348,8 @@ export class LocalExecutor implements Executor {
     let runtime: Promise<string | undefined> | undefined
     return {
       sections: [{ key: 'worker', render: () => WORKER_PROMPT }, ...(memory ? [memory.usage()] : []), 'skills', ...(memory?.sections() ?? []),
-        // A check is told what the person wrote as it is now, and not what an earlier check found of what they wrote then.
-        ...(checks ? this.#check(checks) : place && place.machine !== CLOUD ? this.#machine(place.machine) : []),
-        ...(!checks && place ? [{ key: 'runtime', render: () => runtime ??= this.#options.machines.runtimeNote(place, this.#tenant.lifetime) }] : [])],
+        ...(place && place.machine !== CLOUD ? this.#machine(place.machine) : []),
+        ...(place ? [{ key: 'runtime', render: () => runtime ??= this.#options.machines.runtimeNote(place, this.#tenant.lifetime) }] : [])],
       tools: workerTools(!!memory, assets?.sources),
       crew: subagent,
       ...(this.#options.commandDeadline ? { commandDeadline: () => this.#options.commandDeadline?.(ticketId) } : {}),
@@ -454,8 +434,9 @@ export class LocalExecutor implements Executor {
    */
   #told(ticket: Ticket, report: Pick<WorkerReport, 'state' | 'summary' | 'question' | 'answers' | 'askedBy'>): 'person' | 'internal_only' {
     // The files the worker handed over for this are read with it in the ticket's conversation: they go with no line of the chat.
-    if (direct(this.#tenant.store, ticket, report)) return (this.#options.uploads.handed(ticket.id), 'person')
-    return this.#send(ticket, report) ? 'person' : 'internal_only'
+    const replyTo = reportTarget(ticket, report)
+    if (this.#tenant.store.triggers.get(replyTo)?.channel?.address.ticket === ticket.id) return (this.#options.uploads.handed(ticket.id), 'person')
+    return this.#send(ticket, report, replyTo) ? 'person' : 'internal_only'
   }
 
   /**
@@ -466,7 +447,7 @@ export class LocalExecutor implements Executor {
    * which does not see what workers say, is left a line of it in its conversation, with the files' names: what the
    * person writes next may point at it.
    */
-  #send(ticket: Ticket, report: Pick<WorkerReport, 'state' | 'summary' | 'question' | 'answers'>): boolean {
+  #send(ticket: Ticket, report: Pick<WorkerReport, 'state' | 'summary' | 'question' | 'answers'>, replyTo: string): boolean {
     const ticketId = ticket.id, asked = report.question ? ticket.attention : undefined
     const request: ReplyRequest | undefined = asked ? { purpose: 'attention', ticketId, question: asked.question, text: asked.question }
       : report.answers ? { purpose: 'answer', ticketId, triggerId: report.answers, text: report.summary }
@@ -475,7 +456,7 @@ export class LocalExecutor implements Executor {
       : undefined
     if (!request) return false
     try {
-      const sent = this.#tenant.engine.reply(request)
+      const sent = this.#tenant.engine.reply({ ...request, replyTo })
       const kind = asked ? 'question' : report.answers ? 'answer' : report.state === 'ready' ? 'result' : report.state
       const files = this.#options.uploads.handed(ticketId, sent.id)
       if (!sent.reused) this.#tenant.effects.enqueue('notice', sent.id, { text: told(ticketId, kind, request.text, files.map((file) => file.name)) })
@@ -488,8 +469,7 @@ export class LocalExecutor implements Executor {
 
   /**
    * A ticket's worker ended its run: what it last said is the ticket's result, as it stands, and
-   * ends the ticket. The person reads it in the ticket's conversation, or is sent it; a check of a machine's
-   * description keeps it with the machine. A run that ended on a question for the person says nothing more, and one
+   * ends the ticket. The person reads it in the ticket's conversation, or is sent it. A run that ended on a question for the person says nothing more, and one
    * that ended without a word ends the ticket all the same, which the person is told.
    */
   #answered(ticketId: string, said: string): void {
@@ -501,7 +481,6 @@ export class LocalExecutor implements Executor {
     if (handedOff(ticket)) return
     const report = { state: 'ready' as const, summary: said.trim() || WORDLESS }
     const ended = engine.report(ticketId, report)
-    if (said.trim()) this.#found(ended, report)
     this.#told(ended, report)
   }
 

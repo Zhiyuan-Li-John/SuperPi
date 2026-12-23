@@ -44,10 +44,38 @@ describe('the person talks to a ticket\'s worker in the ticket\'s own conversati
     await quiet(cell)
     expect(JSON.parse(model.asked.at(-1)!.lines.at(-1)!.slice('user: '.length))).toMatchObject({ kind: 'follow_up', from: 'chat', text: 'and check it once more' })
     expect(chat(cell).slice(before.length)).toEqual(['person: and check it once more', 'acknowledgement: 已交给原任务继续处理。', 'reply: done too: and check it once more'])
+    const lines = cell.terminal.after(0)
+    expect(lines.at(-1)).toMatchObject({ replyTo: lines.at(-3)!.id })
+    expect(cell.tickets()[0]).toMatchObject({ origin: lines[0]!.id, current: lines.at(-3)!.id,
+      followUp: { count: 1, question: 'which were the largest?', answer: 'done too: which were the largest?' } })
     expect(cell.tickets()).toHaveLength(1)
     // A ticket there is not takes nothing.
     await expect(tell(cell, '0'.repeat(32), 'anyone?')).rejects.toThrow(/Unknown ticket/)
     expect(a.reported).toEqual([])
+  }, 60_000)
+
+  test('a pinned chat turn returns to chat without displacing private follow-ups or creating another ticket', async () => {
+    const { pod, tenant, model } = stage(closing)
+    const cell = await pod('pod-a').cell(tenant('local').id)
+    await say(cell, 'first')
+    await quiet(cell)
+    const ticket = cell.tickets()[0]!.id
+    for (const text of ['one', 'two']) {
+      await tell(cell, ticket, text)
+      await quiet(cell)
+    }
+    const turns = routed(model)
+    const pin = { ticket, user: 'u1', text: 'back in chat', id: 'turn', inChat: true }
+    await cell.terminal.receive(pin)
+    await cell.terminal.receive(pin)
+    await quiet(cell)
+    expect(routed(model)).toBe(turns)
+    expect(chat(cell).slice(3)).toEqual(['person: back in chat', 'reply: done too: back in chat'])
+    const [, , , question, reply] = cell.terminal.before(undefined)
+    expect(question).toMatchObject({ kind: 'user', ticket })
+    expect(reply).toMatchObject({ ticket, replyTo: question!.id })
+    expect(cell.tickets()).toMatchObject([{ id: ticket, followUp: { count: 2, question: 'two', answer: 'done too: two' } }])
+    expect(JSON.parse(model.asked.at(-1)!.lines.at(-1)!.slice('user: '.length))).toMatchObject({ from: 'chat' })
   }, 60_000)
 
   test('the person removes a conversation of their own for good: its ticket, its lines of the chat, what memory kept of it, and its folder on the cloud\'s machine', async () => {

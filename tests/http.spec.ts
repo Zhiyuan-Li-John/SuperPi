@@ -21,7 +21,7 @@ describe('what the person\'s browser talks to', () => {
   })
 
   /** Pods over one data directory with a scripted model behind their servers, and a page beside them. */
-  const setup = async (script: Script = obedient, fleet: { routerDirect?: boolean; pods?: number; capacity?: number; hibernate?: number; sweep?: number; root?: string; cloud?: boolean; budget?: number } = {}) => {
+  const setup = async (script: Script = obedient, fleet: { dynamic?: boolean; routerDirect?: boolean; pods?: number; capacity?: number; hibernate?: number; sweep?: number; root?: string; cloud?: boolean; budget?: number } = {}) => {
     const model = scripted()
     model.reply = brain(script)
     const root = fleet.root ?? mkdtempSync(join(tmpdir(), 'http-'))
@@ -42,7 +42,8 @@ describe('what the person\'s browser talks to', () => {
     // The codes that were sent to phones, the newest last: no gateway is asked.
     const sent: { phone: string; code: string; purpose: string }[] = []
     for (const name of names) {
-      const pod = new Pod({ name, routerDirect: !!fleet.routerDirect, root: data, models: model.models, minds: model.minds, connect: here, fleet: devices, peers: [...names, gone], hibernate: fleet.hibernate ?? 3_600_000,
+      const pod = new Pod({ name, routerDirect: !!fleet.routerDirect, root: data, models: model.models, minds: model.minds, connect: here, fleet: devices,
+        ...(fleet.dynamic ? { peerPrefix: `pod-${run}-` } : { peers: [...names, gone] }), hibernate: fleet.hibernate ?? 3_600_000,
         ...(fleet.capacity ? { capacity: fleet.capacity } : {}), ...(fleet.sweep ? { sweep: fleet.sweep } : {}), ...(fleet.cloud ? { cloud } : {}), ...(fleet.budget ? { budget: fleet.budget } : {}) })
       // Each pod opens the accounts for itself, as each opens the leases.
       const accounts = Accounts.open(join(data, 'accounts.sqlite'), { admins: [ADMIN] })
@@ -332,6 +333,23 @@ describe('what the person\'s browser talks to', () => {
       'person: and once more', 'acknowledgement: 已交给原任务继续处理。', 'reply: done too: and once more'])
   }, 60_000)
 
+  test('pinned chat follow-ups stay on the same ticket and require its owner', async () => {
+    const { browser } = await setup()
+    const one = browser()
+    await one.post('/api/messages', { text: 'first question' })
+    await expect.poll(() => one.lines(), { timeout: 20_000 }).toHaveLength(3)
+    const ticket = (await one.get('/api/tickets')).tickets[0].id
+    const pin = { text: 'next question', inChat: true }
+    expect((await one.post('/api/messages', pin)).status).toBe(400)
+    expect((await browser().post('/api/messages', { ...pin, ticket })).status).toBe(404)
+    expect((await one.post('/api/messages', { ...pin, ticket, machine: 'local' })).status).toBe(400)
+    expect((await one.post('/api/messages', { ...pin, ticket })).status).toBe(200)
+    await expect.poll(() => one.lines(), { timeout: 20_000 }).toHaveLength(5)
+    const { entries } = await one.get('/api/timeline')
+    expect(entries[4]).toMatchObject({ ticket, replyTo: entries[3].id, text: 'done too: next question' })
+    expect((await one.get('/api/tickets')).tickets).toHaveLength(1)
+  }, 60_000)
+
   test('the stream sends the chat from where the page is, then what happens; a ticket is written to in its own conversation, which takes up again one that was stopped or failed', async () => {
     const { browser } = await setup({ ...obedient,
       // A model that fails leaves the work without an answer.
@@ -461,17 +479,53 @@ describe('what the person\'s browser talks to', () => {
     expect([first!.loaded(tenant) !== undefined, takes!.loaded(tenant) !== undefined]).toEqual([false, true])
   }, 60_000)
 
-  test('a pod that goes down leaves its tenants\' work to the others, which go on with it without being asked', async () => {
-    const { browser, pods, held } = await setup(sleeps, { pods: 2, sweep: 100 })
+  test('a full replica discovers a third one, then stops offering it after withdrawal', async () => {
+    const { browser, pods, held } = await setup(obedient, { dynamic: true, pods: 3, capacity: 1 })
+    const users = [browser(0), browser(1), browser(0)]
+    for (const user of users) expect(await user.lines()).toEqual([])
+    expect(held(users[2]!.tenant())?.pod).toBe(pods[2]!.name)
+    await pods[2]!.close()
+    expect(await pods[0]!.spare()).toBeUndefined()
+    expect((await browser(0).call('/api/timeline')).status).toBe(503)
+  })
+
+  test.each([true, false])('a pod that goes down hands off its work (dynamic=%s)', async (dynamic) => {
+    const { browser, pods, held } = await setup(sleeps, { dynamic, pods: 2, sweep: 100 })
     const [working, resting] = [browser(0), browser(0)]
     await working.post('/api/messages', { text: 'run for a long time' })
     await expect.poll(async () => (await working.get('/api/tickets')).tickets[0]?.working, { timeout: 20_000 }).toBe(true)
     expect(await resting.lines()).toEqual([])
-    await pods[0]!.close()
+    const dying = pods[0]!.close(dynamic ? 250 : 0)
+    if (dynamic) expect(await pods[1]!.spare()).toBeUndefined()
+    await dying
     await expect.poll(() => pods[1]!.loaded(working.tenant()) !== undefined, { timeout: 20_000 }).toBe(true)
     expect(held(working.tenant())).toEqual({ pod: pods[1]!.name, epoch: 2 })
     expect(held(resting.tenant())).toEqual({ pod: null, epoch: 1 })
   }, 60_000)
+
+  test('device settings and refresh report only through machines, never the chat stream or ticket list', async () => {
+    let count = 0
+    const { browser, model } = await setup({ ...obedient, input: () => [{ text: `device description ${++count}` }] })
+    const one = browser()
+    await one.get('/api/timeline')
+    const stream = one.events()
+    await expect.poll(() => stream.got.some(event => event.event === 'tickets')).toBe(true)
+    const device = async () => (await one.get('/api/machines')).devices[0]
+    const settings = await one.post('/api/machines/local/settings', { folders: [] }, 'PUT')
+    expect(settings.status).toBe(200)
+    expect((await settings.json() as any).devices[0].check).toEqual({ working: true })
+    await expect.poll(device).toMatchObject({ found: 'device description 1', check: { working: false } })
+    const refresh = await one.post('/api/machines/local/check')
+    expect((await refresh.json() as any).devices[0].check).toEqual({ working: true })
+    await expect.poll(device).toMatchObject({ found: 'device description 2', check: { working: false } })
+    await expect.poll(() => stream.got.filter(event => event.event === 'machines')).toHaveLength(4)
+    expect(stream.got.filter(event => event.event === 'activity' || event.event === 'entry')).toEqual([])
+    expect(stream.got.filter(event => event.event === 'tickets').map(event => event.data)).toEqual([[]])
+    expect(await one.lines()).toEqual([])
+    expect(await one.get('/api/tickets')).toEqual({ tickets: [] })
+    expect(model.asked).toHaveLength(2)
+    expect((await browser().get('/api/machines')).devices).toEqual([])
+  })
 
   test('a person names devices of their own and settles them, which nobody else sees; the service reaches no machine of a person\'s by itself', async () => {
     const { browser } = await setup()
@@ -518,6 +572,23 @@ describe('what the person\'s browser talks to', () => {
     expect(await (await one.call('/api/devices/mac', { method: 'DELETE' })).json()).toEqual({ devices: [] })
   })
 
+  test('an explicit mention of the project lead survives reading the chat without changing the request', async () => {
+    const { browser } = await setup({ ...obedient, lead: given => [{ text: given.text }] }, { cloud: true })
+    const one = browser()
+    const { project } = await (await one.post('/api/projects', { name: 'mentions' })).json() as Record<string, any>
+    const at = `/api/projects/${project.id}`
+    for (const message of [{ text: 'default' }, { to: 'lead', text: 'explicit' }]) {
+      expect((await one.post(at + '/messages', message)).status).toBe(200)
+      await expect.poll(async () => (await one.get(at)).working).toBe(false)
+    }
+    const { lines } = await one.get(at + '/lines')
+    expect(lines).toMatchObject([
+      { type: 'ask', to: 'lead', text: 'default' }, { type: 'answer', from: 'lead', text: 'default' },
+      { type: 'ask', to: 'lead', text: 'explicit', mentioned: true }, { type: 'answer', from: 'lead', text: 'explicit' },
+    ])
+    expect(lines[0]).not.toHaveProperty('mentioned')
+  })
+
   test('a project is made, described, written in and removed from the page, where its team\'s chat and its research tree are read', async () => {
     const call = (name: string, args: Record<string, unknown>) => ({ calls: [{ name, args }] })
     const { browser, root } = await setup({ ...obedient,
@@ -532,15 +603,24 @@ describe('what the person\'s browser talks to', () => {
     const { project, projects } = await (await one.post('/api/projects', { name: 'paper' })).json() as Record<string, any>
     const listed = { ...project, machines: [] }
     expect(projects).toEqual([listed])
-    expect(project).toMatchObject({ id: expect.stringMatching(/^[0-9a-f]{32}$/), name: 'paper', folder: join(root, 'cloud', 'projects', 'paper'), working: false })
+    expect(project).toMatchObject({ id: expect.stringMatching(/^[0-9a-f]{32}$/), name: 'paper', folder: join(root, 'cloud', 'projects', project.id), working: false })
     expect((await one.post('/api/projects', { name: 'paper' })).status).toBe(409)
     const stream = one.events()
     await expect.poll(() => stream.got.find((item) => item.event === 'projects')?.data).toEqual([listed])
     const at = `/api/projects/${project.id}`, put = (path: string, value: unknown) => one.post(`${at}/${path}`, value, 'PUT')
 
     // Its page: what defines it, and its team, which is nobody yet.
-    expect(await one.get(at)).toEqual({ project, document: '', places: [{ machine: 'cloud', folder: project.folder }], nodes: {}, members: [], busy: [], requests: 0, limit: 60, working: false })
+    expect(await one.get(at)).toEqual({ project, review: expect.objectContaining({ seen: 0, entries: [], stages: [] }), document: '', budget: { cost: 0, calls: 0, ceiling: null }, archived: [], evidence: [], revision: expect.objectContaining({ version: 0 }), places: [{ machine: 'cloud', folder: project.folder }], nodes: {}, members: [], busy: [], requests: 0, limit: 60, working: false })
     expect((await (await put('document', { text: 'Plain words.' })).json() as Record<string, any>).document).toBe('Plain words.')
+    expect((await put('document', { text: 'stale', base: 0 })).status).toBe(409)
+    expect(await one.get(at + '/document?version=1')).toMatchObject({ text: 'Plain words.', by: 'person' })
+    expect(await one.get(at + '/export')).toMatchObject({ revisions: [{ version: 0 }, { version: 1 }], evidence: [] })
+    expect((await put('budget', { ceiling: -1 })).status).toBe(400)
+    expect((await put('budget', { ceiling: 0 })).status).toBe(200)
+    expect((await one.post(at + '/messages', { text: 'pause' })).status).toBe(429)
+    expect((await put('budget', { ceiling: null })).status).toBe(200)
+    expect((await other.call(at + '/export')).status).toBe(404)
+    expect((await one.call(at + '/results?id=unknown')).status).toBe(404)
     expect(readdirSync(project.folder)).toEqual([])
     expect((await put('document', { text: 'x'.repeat(16_001) })).status).toBe(400)
     // A project is given machines of the person's own, beside the cloud's: only ones they have, and none to begin with.
@@ -573,6 +653,26 @@ describe('what the person\'s browser talks to', () => {
     expect(view.members.map((member: { name: string }) => member.name)).toEqual(['校对', 'reader'])
     expect(view).toMatchObject({ requests: 1, busy: [], document: 'Plain words.' })
     await expect.poll(() => stream.got.findLast((item) => item.event === 'projects')?.data).toMatchObject([{ id: project.id, working: false }])
+    // A review is scoped to one tenant, cannot imply an answer or trigger work, and can be read across browsers.
+    const record = (args: Record<string, unknown>) => one.post(at + '/review', { base: view.review.base, ...args })
+    expect((await other.post(at + '/review', { kind: 'seen', base: view.review.base })).status).toBe(404)
+    expect((await record({ kind: 'claim', status: 'supported', title: 'no citation' })).status).toBe(400)
+    expect((await record({ kind: 'claim', status: 'open', title: 'missing', task: 'constructor' })).status).toBe(400)
+    expect((await record({ kind: 'claim', status: 'disputed', title: 'foreign', against: ['other'] })).status).toBe(400)
+    expect((await record({ kind: 'seen' })).status).toBe(200)
+    expect((await one.get(at)).review.seen).toBeGreaterThan(0)
+    expect((await record({ kind: 'question', title: 'Replicate?', task: 't2', options: ['more data', 'review'] })).status).toBe(200)
+    expect((await one.get('/api/projects')).projects[0].card).toMatchObject({ tasks: 2, pending: 'Replicate?' })
+    const decision = { kind: 'decision', parent: 1, choice: 'review', note: 'Check sensitivity first' }
+    expect((await record(decision)).status).toBe(409)
+    const base = (await one.get(at)).review.base
+    expect((await record({ ...decision, base, choice: 'other' })).status).toBe(400)
+    expect((await record({ ...decision, base })).status).toBe(200)
+    expect((await record({ ...decision, base: (await one.get(at)).review.base })).status).toBe(409)
+    expect((await one.get(at + '/export')).reviews).toMatchObject([{ task: 't2' }, { ...decision, task: 't2' }])
+    expect((await one.get('/api/projects')).projects[0].card.pending).toBeNull()
+    expect((await one.get(at + '/lines')).lines).toEqual(whole)
+    expect((await one.get(at)).working).toBe(false)
     // What the lead and each member did is read as a ticket's worker's is, and what a member made, by its path.
     const kinds = async (query: string) => ((await one.get(`${at}/transcript${query}`)).items as { rows: { kind: string }[] }[]).flatMap((item) => item.rows.map((row) => row.kind))
     expect(await kinds('?member=reader')).toEqual(['request', 'call', 'result', 'said'])
@@ -683,6 +783,23 @@ describe('what the person\'s browser talks to', () => {
     // What one person spent is nothing to another.
     expect(await other.get('/api/usage')).toEqual({ day: today, cost: 0, limit: 2, models: [] })
     expect(await (await other.post('/api/messages', { text: 'hello there' })).json()).toEqual({ result: 'stored' })
+  })
+
+  test('a static file can change or disappear between browser refreshes', async () => {
+    const { browser, root } = await setup()
+    const file = join(root, 'web', 'edit.js'), url = browser().base + '/edit.js'
+    writeFileSync(file, 'first')
+    const first = await fetch(url)
+    expect(await first.text()).toBe('first')
+    const headers = { 'if-none-match': first.headers.get('etag')!, 'if-modified-since': first.headers.get('last-modified')! }
+    expect((await fetch(url, { headers })).status).toBe(304)
+    writeFileSync(file, 'second')
+    expect(await (await fetch(url, { headers })).text()).toBe('second')
+    rmSync(file)
+    expect((await fetch(url, { headers })).status).toBe(404)
+    mkdirSync(file)
+    expect((await fetch(url)).status).toBe(404)
+    expect((await fetch(browser().base + '/api/health')).status).toBe(200)
   })
 
   test('what is not a request of the page is refused, and only the page\'s own files are served', async () => {

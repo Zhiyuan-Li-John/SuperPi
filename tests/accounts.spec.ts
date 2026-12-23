@@ -11,7 +11,7 @@ import { CAPTCHA_MS, picture, SIZE } from '../src/accounts/captcha.ts'
 import { CODE_MS, TRIES } from '../src/accounts/codes.ts'
 import { accountRoutes, type Asked, DRAWN, SENT, WRONG } from '../src/accounts/routes.ts'
 import { CONFIRM_MS, IDLE_MS } from '../src/accounts/sign-ins.ts'
-import { gateway } from '../src/accounts/sms.ts'
+import { gateway, logged } from '../src/accounts/sms.ts'
 
 describe('the people of a deployment: their phones, their passwords, and their sign-ins', () => {
   const closing: (() => void)[] = []
@@ -362,6 +362,20 @@ describe('the people of a deployment: their phones, their passwords, and their s
     expect(accounts.signIns.verify(accounts.signIns.issue(theirs.person.id, 'x', 'browser').token)).toBeDefined()
   })
 
+  test('the browser can distinguish log-only delivery without receiving the code or learning who has an account', async () => {
+    const accounts = setup().open(), lines: string[] = []
+    accounts.add(li)
+    const route = accountRoutes(accounts, { sms: logged((line) => lines.push(line)) })
+    const ask = (name: string, body: Record<string, unknown> = {}) => route({ route: name, body, address: '127.0.0.1', label: 'test' })
+    expect((await ask('GET /api/auth/captcha')).value).toMatchObject({ logOnly: true })
+    for (const [phone, purpose] of [[li, 'reset'], [wang, 'reset'], [admin, 'sign-in']]) {
+      const { id, text } = accounts.captchas.make()
+      const { value } = await ask('POST /api/auth/sms/send', { phone, purpose, captchaId: id, captcha: text })
+      expect(value).toEqual({ delivery: 'log' })
+    }
+    expect(lines).toHaveLength(2)
+  })
+
   test('a code goes to the phone through the gateway, which is told what it is for and let in by a token signed with the shared secret', async () => {
     const got: { path: string; token: string; body: unknown }[] = []
     let answer: [number, string] = [200, '{"ok": true, "message": "sent"}']
@@ -389,6 +403,21 @@ describe('the people of a deployment: their phones, their passwords, and their s
       expect(await status(() => send(li, '111111', 'confirm'))).toEqual([502, '短信没有发出去，请稍后再试'])
     }
     expect(reported.map((error) => (error as Error).message)).toEqual([expect.stringContaining('template rejected'), expect.stringContaining('401')])
+    answer = [200, `invalid "ok":true ${li} 111111`]
+    expect(await status(() => send(li, '111111', 'confirm'))).toEqual([502, '短信没有发出去，请稍后再试'])
+    expect((reported.at(-1) as Error).message).toContain('[phone] [code]')
+    const accounts = setup().open()
+    const routes = accountRoutes(accounts, { sms: send })
+    const request = (phone: string) => {
+      const { id, text } = accounts.captchas.make()
+      return routes({ route: 'POST /api/auth/sms/send', address: '127.0.0.1', label: 'test', body: { purpose: 'sign-in', phone, captchaId: id, captcha: text } })
+    }
+    answer = [200, '{"ok":false,"other":{"ok":true}}']
+    expect(await status(() => request(li))).toEqual([502, '短信没有发出去，请稍后再试'])
+    answer = [200, '{"ok":true}']
+    expect((await request(wang)).value).toEqual({ delivery: 'sms' })
+    const sent = got.at(-1)!.body as { code: string }
+    expect(accounts.codes.check(wang, 'sign-in', sent.code)).toBe(true)
   })
 
   test('whoever runs the deployment adds a person for a tenant there is, lists the people, and makes a token for a program', () => {

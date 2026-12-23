@@ -7,5 +7,8 @@ set -eu
 if grep -qv ' lo$' /proc/net/if_inet6 2>/dev/null; then echo "start: the pod still has IPv6 addresses" >&2; exit 1; fi
 umask 077
 mkdir -p /home/user/.sshd
+rm -f /home/user/.sshd/draining
+touch /home/user/.sshd/running
 cp /run/secrets/superpi-exec/host_key /run/secrets/superpi-exec/authorized_keys /home/user/.sshd/
+if [ -n "${METRICS_PORT:-}" ]; then node /usr/local/bin/sessions.cjs & fi
 exec /usr/sbin/sshd -D -e -f /etc/superpi/sshd_config

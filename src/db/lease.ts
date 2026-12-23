@@ -29,11 +29,30 @@ export function open(path: string): Leasing {
   const db = new DatabaseSync(path)
   db.exec(`PRAGMA busy_timeout = 5000;
     CREATE TABLE IF NOT EXISTS lease (tenant TEXT PRIMARY KEY, pod TEXT, epoch INTEGER NOT NULL, expires_at INTEGER NOT NULL) STRICT;
-    CREATE INDEX IF NOT EXISTS lease_orphaned ON lease (expires_at) WHERE pod IS NOT NULL`)
+    CREATE INDEX IF NOT EXISTS lease_orphaned ON lease (expires_at) WHERE pod IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS pod_heartbeat (pod TEXT PRIMARY KEY, expires_at INTEGER NOT NULL) STRICT`)
   return db
 }
 
 const marks = (values: readonly unknown[]) => values.map(() => '?').join(', ')
+
+/** Membership is short lived. Historical owners stay discoverable from the leases themselves. */
+export function heartbeat(db: Leasing, pod: string, ttl = TTL): void {
+  db.prepare(`INSERT INTO pod_heartbeat VALUES (?, ?)
+    ON CONFLICT(pod) DO UPDATE SET expires_at = excluded.expires_at`).run(pod, Date.now() + ttl * 1000)
+}
+
+export function withdraw(db: Leasing, pod: string): void {
+  db.prepare('DELETE FROM pod_heartbeat WHERE pod = ?').run(pod)
+}
+
+/** Only the numbered replicas of this StatefulSet, even if the volume also serves other deployments. */
+export function members(db: Leasing, prefix: string, includeFormer = false): string[] {
+  const sql = includeFormer ? 'SELECT DISTINCT pod FROM lease WHERE pod IS NOT NULL AND expires_at < ?'
+    : 'SELECT pod FROM pod_heartbeat WHERE expires_at >= ?'
+  return db.prepare(sql).all(Date.now()).map(row => String(row.pod))
+    .filter(name => name.startsWith(prefix) && /^\d+$/.test(name.slice(prefix.length)))
+}
 
 /** Takes the tenant if it is released or its holder stopped renewing. Returns the new epoch, or undefined if it is held. */
 export function acquire(db: Leasing, tenant: string, pod: string, ttl = TTL): number | undefined {

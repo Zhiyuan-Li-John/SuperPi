@@ -1,12 +1,13 @@
 /**
  * The person's projects: each a team that works on one research question until it is answered, however long that
- * takes. A project has a folder on the cloud's machine, and one by its name on each machine of the person's own that
+ * takes. A project has a folder on the cloud's machine, and a separate directory on each machine of the person's own that
  * they gave it; a document that says what it is to find out; and its team's harness, in a file of its own
  * (`project.ts`). What defines a project is a row of the tenant's state; what its team said and did is in its file.
  *
  * A team's harness is opened when someone asks for the project, and stays open while the tenant is here: a team that
  * has work under way is opened again by the pod that takes the tenant over, and goes on from its last stored step.
  */
+import { Reviews } from './review.ts'
 import { randomUUID } from 'node:crypto'
 import { rmSync } from 'node:fs'
 import type { DatabaseSync } from 'node:sqlite'
@@ -15,21 +16,21 @@ import type { TaskId } from '@earendil-works/pi-durable'
 import type { ExecutionEnv, FileError, Result } from '@earendil-works/pi-durable/env'
 import type { Activity } from '../cell/agents.ts'
 import { NoFile } from '../cell/files.ts'
-import { type Home, write, written } from '../cell/home.ts'
+import { type Home } from '../cell/home.ts'
 import { joinPath, type Place } from '../cell/locations.ts'
 import { CLOUD } from '../cell/machines.ts'
 import type { Permits } from '../cell/permits.ts'
 import type { Upload, Uploads } from '../cell/uploads.ts'
+import { Notebook } from './notebook.ts'
 import { Team, type TeamOptions } from './project.ts'
 import type { Station } from './board.ts'
 
 /** A project: `folder` is its folder on the cloud's machine, `movedAt` when its team last started or ended work, `working` whether it has work under way. */
 export type Project = { id: string; name: string; folder: string; createdAt: string; movedAt: string; working: boolean }
 
-/** The bytes a project's document may have: the team is told it whole. */
-export const DOCUMENT = { bytes: 16_000 }
+export { DOCUMENT } from './notebook.ts'
 
-/** A project's name is its folder's: no separator, nothing a machine refuses, and no name that hides it. */
+/** Display names stay compatible with existing named folders. New projects use their immutable ID. */
 const NAME = /^[^\\/:*?"<>|\u0000-\u001f.][^\\/:*?"<>|\u0000-\u001f]{0,49}$/
 
 /** The name a project's team goes by where a ticket's id would stand: for the person's word on what it writes, and for who is shown at work. */
@@ -37,7 +38,8 @@ export const session = (project: string): string => `project:${project}`
 /** The project a session of that kind is; undefined for a ticket's, or the Router's. */
 export const projectOf = (name: string): string | undefined => (name.startsWith('project:') ? name.slice('project:'.length) : undefined)
 
-export type ProjectsOptions = Pick<TeamOptions, 'models' | 'minds' | 'machines' | 'profile' | 'over' | 'toolbox' | 'skills' | 'limits' | 'spent' | 'report'> & {
+export type ProjectsOptions = Pick<TeamOptions, 'models' | 'minds' | 'machines' | 'profile' | 'over' | 'toolbox' | 'skills' | 'limits' | 'report'> & {
+  spent: (...args: [...Parameters<NonNullable<TeamOptions['spent']>>, (usd: number) => void]) => void
   /** The tenant's state. */
   db: DatabaseSync
   home: Pick<Home, 'project' | 'document' | 'team'>
@@ -53,6 +55,8 @@ export type ProjectsOptions = Pick<TeamOptions, 'models' | 'minds' | 'machines' 
 export class Projects {
   readonly #options: ProjectsOptions
   readonly #db: DatabaseSync
+  readonly notebook: Notebook
+  readonly reviews: Reviews
   /** The teams whose harness is open here. */
   readonly #teams = new Map<string, Promise<Team>>()
   #closed = false
@@ -60,8 +64,11 @@ export class Projects {
   constructor(options: ProjectsOptions) {
     this.#options = options
     this.#db = options.db
+    this.notebook = new Notebook(options.db, options.home, options.changed)
     this.#db.exec(`CREATE TABLE IF NOT EXISTS project (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, folder TEXT NOT NULL, at TEXT NOT NULL, moved TEXT NOT NULL, working INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS project_meter (project TEXT PRIMARY KEY, calls INTEGER NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT 0, ceiling REAL);
       CREATE TABLE IF NOT EXISTS project_machine (project TEXT NOT NULL, machine TEXT NOT NULL, PRIMARY KEY (project, machine))`)
+    this.reviews = new Reviews(options.db, options.changed)
     // A legacy name alone cannot identify the original computer. Keep its history, require a fresh grant.
     if (!this.#db.prepare("SELECT 1 FROM pragma_table_info('project_machine') WHERE name = 'binding'").get()) {
       this.#db.exec('BEGIN; ALTER TABLE project_machine ADD COLUMN binding TEXT; ALTER TABLE project_machine ADD COLUMN grant_id TEXT; COMMIT')
@@ -104,7 +111,8 @@ export class Projects {
     if (!NAME.test(given) || given.endsWith('.')) throw new NoFile(400, '项目名最多 50 个字，不能以 . 开头或结尾，也不能含有 / \\ : * ? " < > |')
     if (this.#db.prepare('SELECT 1 FROM project WHERE name = ?').get(given)) throw new NoFile(409, `已经有一个叫“${given}”的项目`)
     const { env, start } = this.#cloud(), at = new Date().toISOString()
-    const made: Project = { id: randomUUID().replaceAll('-', ''), name: given, folder: joinPath(start, `../projects/${given}`), createdAt: at, movedAt: at, working: false }
+    const id = randomUUID().replaceAll('-', '')
+    const made: Project = { id, name: given, folder: joinPath(start, `../projects/${id}`), createdAt: at, movedAt: at, working: false }
     await done('云端环境没有建成项目文件夹', () => env.createDir(made.folder, { recursive: true }, CONTEXT))
     this.#db.prepare('INSERT INTO project (id, name, folder, at, moved) VALUES (?, ?, ?, ?, ?)').run(made.id, made.name, made.folder, at, at)
     this.#options.changed(made.id)
@@ -126,6 +134,9 @@ export class Projects {
     this.#teams.delete(id)
     await team.close()
     this.#options.uploads.forget(files.map((file) => file.id))
+    this.reviews.remove(id)
+    this.#db.prepare('DELETE FROM project_meter WHERE project = ?').run(id)
+    this.#db.prepare('DELETE FROM research_revision WHERE project = ?').run(id)
     this.#db.prepare('DELETE FROM project WHERE id = ?').run(id)
     this.#db.prepare('DELETE FROM project_machine WHERE project = ?').run(id)
     rmSync(this.#options.home.project(id), { recursive: true, force: true })
@@ -144,7 +155,7 @@ export class Projects {
       if (place.machine === CLOUD) return [{ ...place, folder: found.folder }]
       const row = given.get(place.machine)
       if (!row?.grant_id || row.binding !== machines.binding(place.machine)) return []
-      return [{ ...place, folder: joinPath(place.folder, `projects/${found.name}`), grant: String(row.grant_id) }]
+      return [{ ...place, folder: joinPath(place.folder, `projects/${found.folder.split(/[\\/]/).at(-1)}`), grant: String(row.grant_id) }]
     })
   }
 
@@ -192,19 +203,33 @@ export class Projects {
     }))
   }
 
+  /** Model estimates across the lifetime of this project, beginning with the metered release. */
+  budget(id: string) {
+    const row = this.#db.prepare('SELECT * FROM project_meter WHERE project=?').get(id)
+    return { calls: Number(row?.calls ?? 0), cost: Number(row?.cost ?? 0), ceiling: row?.ceiling == null ? null : Number(row.ceiling) }
+  }
+
+  limit(id: string, ceiling: number | null) {
+    this.#need(id)
+    if (ceiling !== null && (!Number.isFinite(ceiling) || ceiling < 0)) throw new NoFile(400, '请输入非负金额')
+    this.#db.prepare('INSERT INTO project_meter(project,ceiling) VALUES (?,?) ON CONFLICT(project) DO UPDATE SET ceiling=excluded.ceiling').run(id, ceiling)
+    this.#options.changed(id)
+  }
+
   /** A project's document as it is now; empty before it was written. */
   document(id: string): string {
-    return written(this.#options.home.document(id))
+    return this.notebook.current(id).text
   }
 
   /**
    * Writes a project's document.
    * @throws NoFile when it is too long.
    */
-  describe(id: string, text: string): void {
-    if (Buffer.byteLength(text) > DOCUMENT.bytes) throw new NoFile(400, `项目文档最多 ${DOCUMENT.bytes} 字节（大约 ${Math.floor(DOCUMENT.bytes / 3000)} 千个汉字）`)
-    write(this.#options.home.document(id), text)
-    this.#options.changed(id)
+  describe(id: string, text: string, base = 0, protocol?: string, localOnly?: boolean): Promise<void> {
+    this.#need(id)
+    const revision = this.notebook.save(id, { text, base, ...(protocol !== undefined ? { protocol } : {}), ...(localOnly !== undefined ? { localOnly } : {}) }, 'person')
+    const open = this.#teams.get(id)
+    return open && revision.protocolVersion === revision.version ? open.then(team => team.reconsiderQueue()) : Promise.resolve()
   }
 
   /**
@@ -216,14 +241,26 @@ export class Projects {
     this.#need(id)
     let team = this.#teams.get(id)
     if (!team) {
-      const { db: _, home, uploads, permits, send: __, changed, activity, ...shared } = this.#options
+      const { db: _, home, uploads, permits, send: __, changed, activity, spent, over, ...shared } = this.#options
       const opening = team = Team.open({ ...shared, state: home.team(id),
+        spent: (message, source) => spent(message, source, usd => {
+          this.#db.prepare(`INSERT INTO project_meter(project,calls,cost) VALUES (?,1,?)
+            ON CONFLICT(project) DO UPDATE SET calls=calls+1,cost=cost+excluded.cost`).run(id, usd)
+        }),
+        over: () => {
+          const { cost, ceiling } = this.budget(id)
+          return ceiling !== null && cost >= ceiling ? '已达到项目模型预算，请调整「团队与资源」中的预算后再继续。' : over()
+        },
         project: () => { const { name, folder } = this.get(id) ?? { name: '', folder: '' }; return { id, name, folder } },
         places: () => this.places(id),
-        document: { read: () => this.document(id), write: (text) => this.describe(id, text) },
+        document: { read: version => this.notebook.current(id, version), write: update => this.notebook.save(id, update, 'lead') },
+        upload: key => uploads.file(key),
         place: (files, machine) => uploads.place(files, machine),
         permit: permits.of(session(id)),
-        changed: () => changed(id),
+        changed: (board) => {
+          if (this.#db.isOpen) this.reviews.index(id, board.count, board.nodes['t' + board.count]?.title ?? '')
+          changed(id)
+        },
         working: (working) => {
           if (!this.#db.isOpen) return
           this.#db.prepare('UPDATE project SET working = ?, moved = ? WHERE id = ?').run(working ? 1 : 0, new Date().toISOString(), id)

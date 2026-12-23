@@ -9,7 +9,8 @@ import { key, latestReport, liveTicket, type Policy, type Ticket } from '../core
 import type { Minds } from '../llm.ts'
 import { type Activity, Agents, type AgentsOptions, type Member } from './agents.ts'
 import { removed, ticketState, type TicketState } from './cards.ts'
-import { checkedMachine, isRooted, joinPath } from './locations.ts'
+import { DeviceChecks } from './checks.ts'
+import { isRooted, joinPath } from './locations.ts'
 import { CLOUD, Machines, type MachinesOptions } from './machines.ts'
 import { type Ask, DECISION, Decision, type Folder, Permits } from './permits.ts'
 import { LocalExecutor } from './executor.ts'
@@ -33,6 +34,7 @@ import { Usage } from './usage.ts'
  */
 export type Notice =
   | { type: 'changed' }
+  | { type: 'machines' }
   | { type: 'project'; project: string }
   | { type: 'moved' }
   | { type: 'activity'; session: string; working?: boolean; waiting?: boolean; agent?: string; tool?: string; detail?: string }
@@ -69,20 +71,21 @@ export type CellOptions = {
 /**
  * What is known of a machine of the person's, as their page shows it: what they ask of whoever works there, its folders
  * in one list, and since when they are as they are (`settledAt`; none before the person settled the machine); what an
- * agent found when it looked at the machine, and the ticket of the latest look with whether it is at work.
+ * agent found when it looked at the machine, and the status of the last background inspection.
  */
-export type MachineNotes = { requirements: string; folders: Folder[]; settledAt?: string; found?: string; foundAt?: string; check?: { ticket: string; working: boolean } }
+export type MachineNotes = { requirements: string; folders: Folder[]; settledAt?: string; found?: string; foundAt?: string; check?: { working: boolean; failed?: true } }
 /** What the person settles of a machine of theirs on their page: the folder work starts in, its other folders, and what they ask of whoever works there. */
 export type MachineSettings = { folder?: string; folders?: { path: string; note: string; write: boolean }[]; requirements?: string }
 
 /**
  * A ticket as the person sees it: `parents` are the earlier tickets it builds on, `team` holds its worker's
  * subagents, where each works, and which are at work. `away` is one whose machine is not
- * connected now, so that its work waits; `checks` names the machine it looks at for the person. `asks` are the steps
+ * connected now, so that its work waits. `asks` are the steps
  * of its agents that wait for the person's word before they write on a machine of theirs.
  */
-export type TicketView = { id: string; title: string; state: TicketState; summary: string; question?: string; createdAt: string; updatedAt: string; working: boolean;
-  memoryProposal?: true; memoryIssue?: 'missing' | 'stale'; machine?: string; away?: true; checks?: string; parents?: string[]; team: Member[]; asks?: Ask[] }
+export type TicketView = { id: string; title: string; origin: string; current?: string; state: TicketState; summary: string; question?: string; createdAt: string; updatedAt: string; working: boolean;
+  followUp?: { id: string; count: number; question: string; at: string; answer?: string };
+  memoryProposal?: true; memoryIssue?: 'missing' | 'stale'; machine?: string; away?: true; parents?: string[]; team: Member[]; asks?: Ask[] }
 
 /**
  * A tenant at work on this pod: its Engine, its agents (the Router, and for each ticket a worker with its subagents,
@@ -96,6 +99,7 @@ export class Cell {
   readonly agents: Agents
   readonly executor: LocalExecutor
   readonly machines: Machines
+  readonly checks: DeviceChecks
   readonly memory: Memory
   readonly skills: Skills
   /** The files of the person's machines, for the person. */
@@ -151,7 +155,7 @@ export class Cell {
       // A ticket whose work rests is read into memory; the Router's conversation is not. None of its steps waits for the person any more.
       rested: (session) => {
         permits.clear(session)
-        if (session !== ROUTER) {
+        if (session !== ROUTER && !terminal.deviceChecks.has(session)) {
           tenant.effects.kick()
           memory.rested(session)
         }
@@ -185,19 +189,27 @@ export class Cell {
         prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome),
         emit: (event) => {
           terminal.emit(event)
-          memory.emit(event)
+          if (event.type !== 'ticket.ended' || !terminal.deviceChecks.has(event.data.ticketId)) memory.emit(event)
         },
       }
     }, { report, ...(options.policy ? { policy: options.policy } : {}) })
     try {
       projects = new Projects({ db: tenant.store.db, home: options.home, models: options.models, minds, machines, uploads, permits, skills, report,
         ...(options.toolbox ? { toolbox: options.toolbox } : {}), ...(options.limits ? { limits: options.limits } : {}),
-        profile: memory.profile(), over: () => usage.over(), spent: (answer, source) => usage.add(answer, source === 'compaction' ? answer.responseId : undefined),
+        profile: memory.profile(), over: () => usage.over(), spent: (answer, source, charge) => usage.add(answer, source === 'compaction' ? answer.responseId : undefined, charge),
         send: (ids) => tenant.run(() => tenant.store.atomic(() => uploads.send(ids))),
         changed: (project) => { cell?.touch(); options.notify({ type: 'project', project }) },
         activity: (project, activity) => tell(teamSession(project))(activity) })
-      cell = new Cell(tenant, { terminal, agents, executor, machines, memory, skills, uploads, projects, usage, permits }, options.home, holds, hold, options.assets?.deleteSummary)
+      const checks = new DeviceChecks({ ...options, machines, tenant, usage, changed: () => options.notify({ type: 'machines' }) })
+      cell = new Cell(tenant, { terminal, agents, executor, machines, checks, memory, skills, uploads, projects, usage, permits }, options.home, holds, hold, options.assets?.deleteSummary)
       await memory.open()
+      // Do not restart an old inspection as an ordinary worker after upgrading.
+      for (const id of terminal.deviceChecks) {
+        const ticket = tenant.store.tickets.get(id)
+        if (ticket && liveTicket(ticket) && !ticket.inputs.some(input => input.kind === 'trigger' && input.human)) {
+          tenant.engine.stopTicket(id, 'Device inspection moved to the background')
+        }
+      }
       tenant.start()
       await executor.resume()
       // A team that was at work goes on from its last stored step, as the workers do.
@@ -215,7 +227,7 @@ export class Cell {
     }
   }
 
-  private constructor(tenant: Tenant, parts: Pick<Cell, 'terminal' | 'agents' | 'executor' | 'machines' | 'memory' | 'skills' | 'uploads' | 'projects' | 'usage' | 'permits'>, home: Home,
+  private constructor(tenant: Tenant, parts: Pick<Cell, 'terminal' | 'agents' | 'executor' | 'machines' | 'checks' | 'memory' | 'skills' | 'uploads' | 'projects' | 'usage' | 'permits'>, home: Home,
     holds: { held: number }, hold: () => () => void, deleteSummary?: Assets['deleteSummary']) {
     this.#deleteSummary = deleteSummary
     this.tenant = tenant
@@ -223,6 +235,7 @@ export class Cell {
     this.agents = parts.agents
     this.executor = parts.executor
     this.machines = parts.machines
+    this.checks = parts.checks
     this.memory = parts.memory
     this.skills = parts.skills
     this.files = new Files(parts.machines)
@@ -238,7 +251,7 @@ export class Cell {
   /** Recent tickets, newest first, plus any older ones still waiting for approval. */
   tickets(recent = 200): TicketView[] {
     const issues = this.memory.store.failures(), candidates = this.memory.store.candidates()
-    return this.tenant.store.tickets.list().filter((ticket, i) => i < recent || this.permits.waiting(ticket.id)).map((ticket) => {
+    return this.tenant.store.tickets.list().filter(ticket => !this.terminal.deviceChecks.has(ticket.id)).filter((ticket, i) => i < recent || this.permits.waiting(ticket.id)).map((ticket) => {
       const view = this.#view(ticket), issue = issues.get(ticket.id)
       if (issue && !view.working) view.memoryIssue = issue
       if (!view.working && ticket.ended?.outcome === 'completed' && (candidates.get(ticket.id) ?? '') >= ticket.ended.at) view.memoryProposal = true
@@ -254,7 +267,7 @@ export class Cell {
   async transcript(ticketId: string, query: TranscriptQuery): Promise<TranscriptPage | undefined> {
     const { tickets, triggers } = this.tenant.store
     const ticket = tickets.get(ticketId)
-    if (!ticket) return undefined
+    if (!ticket || this.terminal.deviceChecks.has(ticketId)) return undefined
     const person = (id: string) => {
       const trigger = triggers.get(id), files = attached(trigger)
       return trigger?.human ? { text: trigger.text, ...(files.length ? { files } : {}) } : undefined
@@ -278,13 +291,13 @@ export class Cell {
 
   /** What is known of each of the person's machines, one that is not connected yet too: what they settled of it, and how the look at it stands. */
   described(): Record<string, MachineNotes> {
-    const { store } = this.tenant, { machines } = this
+    const { machines } = this
     return Object.fromEntries(machines.devices().map(({ name }) => {
       const settled = machines.settled(name), found = machines.found(name)
-      const ticket = store.get(KV.machine.check(name)), checking = ticket ? store.tickets.get(ticket) : undefined
+      const check = this.checks.status(name)
       return [name, { requirements: settled?.requirements ?? '', folders: this.permits.folders(name, settled?.folders ?? []), ...(settled ? { settledAt: settled.at } : {}),
         ...(found ? { found: found.text, foundAt: found.at } : {}),
-        ...(checking ? { check: { ticket: checking.id, working: liveTicket(checking) && (this.agents.working(checking.id) || ticketState(checking).startsWith('working')) } } : {}) }]
+        ...(check ? { check } : {}) }]
     }))
   }
 
@@ -295,7 +308,7 @@ export class Cell {
    * machine's folders are other than an agent last saw them, one looks at the machine again.
    * @throws Refused for what a machine does not take: a folder that is no full path, or one to start in while it is not connected.
    */
-  async settle(name: string, settings: MachineSettings, user: string): Promise<void> {
+  async settle(name: string, settings: MachineSettings): Promise<void> {
     const { machines, permits } = this, device = machines.devices().find((one) => one.name === name)
     if (!device) throw new Refused(`没有叫 ${name} 的设备`)
     const { folders, requirements } = settings, moved = settings.folder !== undefined && settings.folder.trim() !== device.folder && await machines.move(name, settings.folder) !== device.folder
@@ -303,50 +316,18 @@ export class Cell {
     if (folders || requirements !== undefined || (moved && machines.settled(name))) {
       machines.settle(name, { ...(folders ? { folders: folders.map(({ path, note }) => ({ path, note })) } : {}), ...(requirements === undefined ? {} : { requirements }) }, moved)
     }
-    await this.verify(user)
-    this.terminal.touch()
-  }
-
-  /**
-   * Begins a look at a machine of the person's: a conversation of their own on that machine, whose worker finds out
-   * what the machine is and what is in the folders the person pointed out, and reports it, which is kept with the
-   * machine. One that is at work already is the look.
-   * @returns the look's ticket.
-   * @throws NoFile when there is no such machine, or it is not connected now.
-   */
-  async check(name: string, user: string): Promise<string> {
-    const { store } = this.tenant
-    if (name === CLOUD || !this.machines.places().some((place) => place.machine === name)) throw new NoFile(404, `没有叫 ${name} 的已接入设备`)
-    const before = store.tickets.get(store.get(KV.machine.check(name)) ?? '')
-    if (before && liveTicket(before) && ticketState(before).startsWith('working')) return before.id
-    if (!(await this.machines.reachable(name))) throw new NoFile(409, `设备“${name}”现在没有连接，连上后再查看`)
-    const ticket = await this.terminal.check({ id: `check:${name}:${Date.now()}`, user, machine: name,
-      text: `查看设备 ${name}：这台电脑是什么配置、装了哪些能用的软件，以及我指出的目录里各有什么。` })
-    await this.tenant.run(() => store.atomic(() => store.set(KV.machine.check(name), ticket)))
-    this.tenant.passes.request()
-    return ticket
-  }
-
-  /**
-   * Begins the looks that are due: at each machine that is connected and was settled by the person, where no look
-   * began since its folders became what they are. One look for each time they change: one that found nothing is not
-   * begun again until the person asks.
-   */
-  async verify(user: string): Promise<void> {
-    const { store } = this.tenant
-    for (const place of this.machines.places()) {
-      const settled = place.machine === CLOUD ? undefined : this.machines.settled(place.machine)
-      if (!settled || !this.machines.connected(place.machine)) continue
-      const last = store.tickets.get(store.get(KV.machine.check(place.machine)) ?? '')
-      if (!last || last.createdAt < settled.at) await this.check(place.machine, user).catch(() => {})
-    }
+    this.checks.verify()
   }
 
   /** Removes a machine of the person's, with what was written of it and what its check found. */
   async removeMachine(name: string): Promise<void> {
     this.machines.remove(name)
-    await this.projects.removeDevice(name)
-    await this.tenant.run(() => this.tenant.store.atomic(() => { this.tenant.store.delete(KV.machine.check(name)); this.permits.forget(name) }))
+    this.checks.cancel(name)
+    try {
+      await this.projects.removeDevice(name)
+    } finally {
+      await this.tenant.run(() => this.tenant.store.atomic(() => { this.tenant.store.delete(KV.machine.check(name)); this.permits.forget(name) }))
+    }
   }
 
   /**
@@ -423,12 +404,13 @@ export class Cell {
   /** Whether the tenant has something under way: an agent or a subagent at work or waiting to try again, a project's team at work, an Eval, an effect that waits, memory's too, or something held for the person. */
   get busy(): boolean {
     const { store, effects } = this.tenant
-    return this.#holds.held > 0 || this.agents.sessions.length > 0 || this.projects.working || store.threads.active().length > 0
+    return this.#holds.held > 0 || this.checks.busy || this.agents.sessions.length > 0 || this.projects.working || store.threads.active().length > 0
       || (['assessment', 'notice', 'launch', 'delivery', 'reply', 'memorize', 'consolidate'] as const).some((kind) => effects.pending(kind))
   }
 
   /** Closes the tenant: what its agents had under way stays as it is stored, for the pod that opens it next. */
   async close(): Promise<void> {
+    await this.checks.close()
     await this.projects.close()
     await this.agents.close()
     this.machines.close()
@@ -437,12 +419,15 @@ export class Cell {
   }
 
   #view(ticket: Ticket): TicketView {
-    const checks = checkedMachine(this.tenant.store.triggers.get(ticket.origin.triggerId))
     const machine = ticket.execution?.machine, asks = this.permits.asks(ticket.id)
-    return { id: ticket.id, title: ticket.title, state: ticketState(ticket), summary: latestReport(ticket)?.summary ?? '',
+    const inputs = ticket.inputs.filter(input => input.kind === 'trigger').filter(input => input.human && !input.context)
+    const current = inputs.at(-1)?.triggerId
+    const followUp = this.terminal.followUp(ticket, inputs)
+    return { id: ticket.id, title: ticket.title, origin: ticket.origin.triggerId, ...(current ? { current } : {}), ...(followUp ? { followUp } : {}),
+      state: ticketState(ticket), summary: latestReport(ticket)?.summary ?? '',
       ...(ticket.attention ? { question: ticket.attention.question } : {}), createdAt: ticket.createdAt, updatedAt: ticket.updatedAt,
       working: this.agents.working(ticket.id), ...(machine ? { machine } : {}),
-      ...(machine && machine !== CLOUD && liveTicket(ticket) && !this.machines.connected(machine) ? { away: true as const } : {}), ...(checks ? { checks } : {}),
+      ...(machine && machine !== CLOUD && liveTicket(ticket) && !this.machines.connected(machine) ? { away: true as const } : {}),
       ...(ticket.execution?.references?.length ? { parents: ticket.execution.references } : {}), team: this.executor.team(ticket.id), ...(asks.length ? { asks } : {}) }
   }
 }

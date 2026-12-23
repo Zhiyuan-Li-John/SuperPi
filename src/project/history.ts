@@ -72,6 +72,15 @@ async function readEntries(tx: Tx, conversation: ConversationId, args: Read, lea
   }
   if (mode === 'task') {
     const task = args.task ?? ''
+    if (conversation === lead && /^t[1-9]\d*$/.test(task)) {
+      const board = await tx.doc(Board), node = board.nodes[task]
+      if (node?.from === LEAD && (node.state === 'failed' || node.state === 'stopped')) {
+        const { state, title, reason, checkpoint, machine, protocol, inputs } = node
+        const outputs = Object.values(board.evidence ?? {}).filter(e => e.task === task).map(e => e.id)
+        return { entries: [], interrupted: { task, state, title, reason, machine, protocol, inputs: inputs?.slice(), outputs,
+          ...(checkpoint ? { checkpoint: { ...checkpoint }, externalStatus: 'unknown' } : {}) } }
+      }
+    }
     const key = await taskEntry(tx, conversation, task, lead)
     const entry = key && (await scan(key, key, 1))[0]
     if (!entry || (conversation === lead && (entry.kind !== 'project.report' || render(entry)?.task !== task)) ||
@@ -145,7 +154,7 @@ export function historyTools(lead: () => ConversationId, search: HistorySearch):
     }),
     defineTool({
       name: 'history_read',
-      description: 'Read original text in your own project history, including before compaction. task: completed assignment ID (e.g. t2) for its delivered report or your own answer. items: entry IDs, optional around. range: from entry ID, optional to and limit. tail: count before last boundary. Continue a long entry with items [entry] and its next_offset as offset. Continue a range with next_from. No tool results.',
+      description: 'Read original text in your own project history, including before compaction. task: assignment ID (e.g. t2) for its delivered report or your own answer. Leads can also inspect interrupted assignments and job references. items: entry IDs, optional around. range: from entry ID, optional to and limit. tail: count before last boundary. Continue a long entry with items [entry] and its next_offset as offset. Continue a range with next_from. No tool results.',
       parameters: readSchema,
       replay: 'safe',
       execute: async (args, api, context) => {

@@ -1,0 +1,90 @@
+/* Use the welcome screen's canvas, materials and interactive mark. */
+body.signing { height: auto; min-height: 100svh; padding: 30px 18px; }
+.signing .silk { position: fixed; }
+.sign { width: min(416px, 100%); margin: auto; padding-bottom: 5svh; }
+.sign header { display: grid; justify-items: center; gap: 16px; margin-bottom: clamp(23px, 4svh, 38px); }
+.sign .knot { width: clamp(82px, 12.8svh, 116px); aspect-ratio: 1; }
+.sign h1 { margin: 0; font-size: clamp(30px, 4svh, 35px); line-height: 1.1; font-weight: 600; letter-spacing: -.052em; }
+.sign:has([data-mode="profile"], [data-mode="reset"]) { padding-bottom: 0; }
+.sign:has([data-mode="profile"], [data-mode="reset"]) header {
+  display: flex; gap: 11px; align-items: center; justify-content: center; margin-bottom: 24px;
+}
+.sign:has([data-mode="profile"], [data-mode="reset"]) h1 { font-size: 25px; }
+.sign:has([data-mode="profile"], [data-mode="reset"]) .knot { width: 50px; }
+
+#sign {
+  --glass: light-dark(#ffffffb5, #2f303caa);
+  --rim: light-dark(#ffffffc9, #ffffff18);
+  display: grid; gap: 18px; position: relative;
+  padding: 26px 28px 20px; border: 1px solid color-mix(in srgb, var(--edge) 85%, transparent); border-radius: 27px;
+  background: linear-gradient(150deg, var(--veil), var(--glass)); backdrop-filter: blur(30px) saturate(115%);
+  box-shadow: 0 0 0 4px var(--glass), inset 0 1px 1px var(--rim), 0 22px 58px -19px var(--blur), 0 4px 12px var(--haze);
+}
+/* Reserve the form height while checking the session so the mark stays in place. */
+.sign:has(#sign[hidden])::after { content: ""; display: block; height: 330px; }
+#sign p, #sign h2 { margin: 0; }
+#sign p { color: var(--muted); font-size: 13px; }
+#sign p:empty { display: none; }
+#sign h2 { font-size: 21px; font-weight: 600; margin-bottom: 4px; }
+#sign-refresh { gap: 9px; padding: 0 13px 0 0; }
+#sign-refresh svg { width: 15px; }
+#sign-captcha { width: 108px; height: 36px; border-radius: 8px; background: var(--bubble); line-height: 36px; }
+#sign-refresh:disabled svg { animation: spin 1s infinite linear; }
+#sign-change, #sign-resend { color: var(--run); }
+#sign #sign-username { margin: -8px 2px 0; font-size: 12px; }
+#sign #sign-username.ok { color: var(--ok); }
+#sign #sign-username.bad, #sign #sign-error { color: var(--bad); }
+#sign #sign-error, #sign #sign-delivery { margin: -6px 2px; overflow-wrap: anywhere; }
+#sign #sign-delivery:has(+ #sign-error:not(:empty)) { display: none; }
+#sign-referral { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }
+#sign-referral span { grid-column: 1 / -1; color: var(--muted); font-size: 13px; }
+#sign-referral button { padding: 6px 2px; font-size: 13px; border: 1px solid var(--edge); border-radius: 20px; color: var(--muted); }
+#sign-referral button:hover, #sign-referral button[aria-pressed="true"] { background: var(--tint); color: var(--run); border-color: var(--run); }
+#sign-go {
+  display: flex; align-items: center; justify-content: center; gap: 9px; margin-top: 3px;
+  min-height: 47px; border-radius: 14px; font-weight: 550; color: var(--inverse); background: var(--accent);
+  background-image: linear-gradient(115deg, #aaa7db24, transparent 62%, #8480b812);
+  box-shadow: inset 0 1px 1px #ffffff29, 0 3px 7px var(--haze);
+}
+#sign-go:enabled:hover { background-color: light-dark(#37364d, #f2f2ff); box-shadow: 0 5px 14px var(--blur); }
+#sign-go:enabled:hover svg { transform: translateX(3px); }
+#sign-go:active { transform: scale(.99); }
+#sign-go:disabled { opacity: .72; }
+#sign-go:disabled svg { display: none; }
+#sign[aria-busy] #sign-go svg { display: none; }
+#sign[aria-busy] #sign-go::after {
+  content: ""; width: 13px; height: 13px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin 1s infinite linear;
+}
+#sign footer { display: flex; justify-content: space-between; align-items: center; color: var(--muted); gap: 4px; margin: -7px 2px -5px; font-size: 13px; }
+#sign footer > :only-child, #sign footer:has(button[hidden]) { justify-content: center; margin-inline: auto; }
+#sign footer :is(a, button) { color: var(--run); text-decoration: none; padding: 7px 0; white-space: nowrap; }
+#sign footer :is(a, button):hover { text-decoration: underline; text-underline-offset: 4px; }
+#sign footer:has(button[hidden]) span { padding: 7px 0; }
+@media (prefers-reduced-motion: no-preference) {
+  #sign-go svg { transition: transform .2s; }
+}
+@media (min-width: 570px) {
+  .sign:has([data-mode="profile"]) { width: min(546px, 100%); }
+  #sign[data-mode="profile"] .sign-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #sign-username { grid-column: 1 / -1; grid-row: 2; }
+  #sign-referral, .sign-field:has(input:is([name="email"], [name="organization"])) { grid-column: 1 / -1; }
+  #sign-referral { grid-template-columns: repeat(6, minmax(0, 1fr)); }
+}
+@media (max-width: 520px) {
+  body.signing { padding-inline: 16px; }
+  #sign { padding: 20px 18px 16px; border-radius: 23px; }
+  #sign-refresh { gap: 6px; padding-right: 9px; }
+  #sign-refresh img { width: 96px; height: 32px; }
+  #sign footer { flex-wrap: wrap; }
+}
+@media (max-width: 360px) {
+  #sign-refresh svg, .sign-field[data-in="captcha"] > svg { display: none; }
+  #sign footer { font-size: 12px; }
+}
+@media (max-height: 650px) {
+  body.signing { padding-block: 16px; }
+  .sign { padding-bottom: 0; }
+  .sign header { gap: 8px; margin-bottom: 18px; }
+  .sign .knot { width: 68px; }
+  .sign h1 { font-size: 26px; }
+}

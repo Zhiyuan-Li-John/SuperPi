@@ -20,7 +20,7 @@ export const WORKER_PROMPT = text('worker')
 /** The instructions of a project's lead, and of a member of its team. */
 export const LEAD_PROMPT = text('lead')
 export const MEMBER_PROMPT = text('member')
-/** What the worker that looks at a machine of the person's for them is told beside its instructions. */
+/** The isolated background request that updates a device description. */
 export const CHECK_PROMPT = text('device-check')
 
 /** What the agents are told about memory, and what the memory's own model calls are told. */

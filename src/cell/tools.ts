@@ -125,7 +125,7 @@ export const routerTools = (memory: boolean, direct = false): readonly ToolSpec[
 export type RouterHost = {
   pending?: () => readonly string[]
   direct?: boolean
-  history?: Pick<Terminal, 'before'>
+  history?: Pick<Terminal, 'before' | 'deviceChecks'>
   engine: Pick<Engine, 'decide' | 'attach' | 'reply' | 'note' | 'retryTicket' | 'candidate'>
   remember?: (triggerId: string, text: string) => void
   repo: Repositories
@@ -140,7 +140,7 @@ function references(host: RouterHost, item: Args): string[] {
   const named = item.references ?? []
   if (!Array.isArray(named) || named.length > 8 || named.some((id) => typeof id !== 'string')) throw new Refused('references must be a list of at most 8 ticket ids')
   const ids = [...new Set(named as string[])]
-  const unknown = ids.find((id) => !host.repo.tickets.get(id))
+  const unknown = ids.find((id) => host.history?.deviceChecks.has(id) || !host.repo.tickets.get(id))
   if (unknown !== undefined) throw new Refused(`references: there is no ticket ${unknown}`)
   return ids
 }
@@ -163,6 +163,9 @@ function route(host: RouterHost, item: Args): unknown {
     if (kind === 'answer' || kind === 'ignore') throw new Refused('Only a worker can reply. Route this message to a ticket.')
     const receipt = { accept: '已开始处理。', attach: '已交给原任务继续处理。', stop: '已停止。', retry: '已重新开始。' }
     item = { ...item, acknowledgement: receipt[kind] }
+  }
+  if ((kind === 'attach' || kind === 'retry' || kind === 'stop') && host.history?.deviceChecks.has(text(item, 'ticket_id'))) {
+    throw new Refused('That device inspection is not a personal ticket. Route the message independently.')
   }
   const note = optional(item, 'note', 300)
   switch (kind) {
@@ -244,7 +247,7 @@ export function routerCall(host: RouterHost, tool: string, args: Args): unknown 
         if (!Number.isSafeInteger(limit) || limit <= 0 || offset > row.text.length) throw new Refused('Invalid chat range')
         return { kind: row.kind, ticket_id: row.kind === 'agent' ? row.ticket : undefined, ...page(args.resource, row.text, offset, Math.min(PAGE, limit)) }
       }
-      return read(host.repo, args, undefined, host.recall)
+      return read(host.repo, args, undefined, host.recall, ticket => !host.history?.deviceChecks.has(ticket.id))
     case 'memory_search':
       if (!host.recall) throw new Refused(`There is no tool ${tool}`)
       return host.recall.call(tool, args)
@@ -277,6 +280,7 @@ export function routerCall(host: RouterHost, tool: string, args: Args): unknown 
     }
     case 'orchestrator_ticket_note': {
       const ticketId = text(args, 'ticket_id')
+      if (host.history?.deviceChecks.has(ticketId)) throw new Refused(`There is no ticket ${ticketId}`)
       host.engine.note(ticketId, text(args, 'text', 1000))
       const ticket = host.repo.tickets.get(ticketId)
       return { reason: 'Noted for the worker', ...(ticket ? { ticket: ticketCard(ticket) } : {}) }

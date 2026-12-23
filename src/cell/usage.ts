@@ -34,17 +34,21 @@ export class Usage {
   }
 
   /** A model answered a call: what that used is today's. An answer that comes as the tenant closes is not counted. */
-  add(message: Pick<AssistantMessage, 'provider' | 'model' | 'usage'>, compactionResponseId?: string): void {
+  add(message: Pick<AssistantMessage, 'provider' | 'model' | 'usage'>, compactionResponseId?: string, onCharge?: (usd: number) => void): void {
     const { db } = this.#store, { usage } = message, model = `${message.provider}/${message.model}`
     if (!db.isOpen) return
-    const record = () => db.prepare(`INSERT INTO usage VALUES (?, ?, 1, ?, ?, ?, ?) ON CONFLICT (day, model) DO UPDATE SET calls = calls + 1, input = input + excluded.input,
+    const record = () => {
+      db.prepare(`INSERT INTO usage VALUES (?, ?, 1, ?, ?, ?, ?) ON CONFLICT (day, model) DO UPDATE SET calls = calls + 1, input = input + excluded.input,
       cached = cached + excluded.cached, output = output + excluded.output, cost = cost + excluded.cost`)
-      .run(today(), model, usage.input + usage.cacheWrite, usage.cacheRead, usage.output, usage.cost.total)
+        .run(today(), model, usage.input + usage.cacheWrite, usage.cacheRead, usage.output, usage.cost.total)
+      onCharge?.(usage.cost.total)
+    }
     // A retry can produce a new billable answer. Deduplicate only a repeated provider receipt, even
     // across a restart or midnight. Commit the receipt and its charge together.
     if (compactionResponseId) this.#store.atomic(() => {
       if (db.prepare('INSERT INTO usage_compaction VALUES (?, ?) ON CONFLICT DO NOTHING').run(model, compactionResponseId).changes) record()
     })
+    else if (onCharge) this.#store.atomic(record)
     else record()
   }
 

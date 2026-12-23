@@ -61,7 +61,7 @@ export function accountRoutes(accounts: Accounts, options: { sms: Sms; daily?: n
     if (route === 'GET /api/auth/captcha') {
       if (!limits.take(`captcha:from:${address}`, DRAWN, MINUTE)) throw new NoAccount('操作太频繁，请稍后再试', 429)
       const { id, text } = accounts.captchas.make()
-      return { value: { id, image: `data:image/png;base64,${picture(text).toString('base64')}` } }
+      return { value: { id, image: `data:image/png;base64,${picture(text).toString('base64')}`, ...(options.sms.logOnly ? { logOnly: true } : {}) } }
     }
     // A code to a phone: to sign in, for a new password, or, to the phone of whoever is signed in, to confirm that it is them.
     if (route === 'POST /api/auth/sms/send') {
@@ -71,7 +71,8 @@ export function accountRoutes(accounts: Accounts, options: { sms: Sms; daily?: n
       const phone = purpose === 'confirm' ? signedIn!.person.phone : phoneOf(body.phone)
       if (purpose !== 'confirm' && !accounts.captchas.check(text(body.captchaId), text(body.captcha))) throw new NoAccount('图形验证码不正确或已过期', 400, { captcha: true })
       await send(phone, purpose, address)
-      return { value: {} }
+      // Describe the delivery channel, never whether a password-reset account exists.
+      return { value: { delivery: options.sms.logOnly ? 'log' : 'sms' } }
     }
     // Signing in with the code: a phone number that is new is a new person, whose profile their page asks for next.
     if (route === 'POST /api/auth/sms/verify') {

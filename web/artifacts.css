@@ -1,0 +1,90 @@
+/* Delivered files sit with their answer. The same compact list works in a narrow research-tree column. */
+.artifacts {
+  container-type: inline-size; width: 100%; min-width: 0; padding: 0; border-radius: 16px;
+  border: 1px solid var(--line); background: var(--panel); color: var(--ink);
+  box-shadow: 0 2px 5px -3px var(--haze); font-size: 14px; line-height: 1.45; overflow: hidden;
+}
+.row.agent > .artifacts { margin-top: 8px; }
+.artifacts a { text-decoration: none; color: inherit; }
+.artifacts a.artifact-action { gap: 6px; }
+.artifact-more, .artifact-row { scroll-margin-block: 20px; }
+.artifacts button { padding: 0; text-align: left; }
+.artifacts :focus-visible, #preview summary:focus-visible { outline-offset: -3px; }
+.artifact-head, .artifact-row, .artifact-open, .artifact-name, .artifact-tools, .artifact-more { display: flex; align-items: center; min-width: 0; }
+.artifact-head { gap: 12px; padding: 13px 15px; }
+.artifact-icon { flex: none; display: grid; place-items: center; color: var(--muted); }
+.artifact-icon svg { width: 17px; height: 17px; }
+.artifact-icon.text { color: light-dark(#5e709b,#abbde6); }
+.artifact-icon.web { color: light-dark(#277c9f,#92d5ef); }
+.artifact-icon.table { color: var(--ok); }
+.artifact-icon.image, .artifact-icon.code { color: light-dark(#7168a6,#c0b8f0); }
+.artifact-icon.slides { color: var(--warn); }
+.artifact-head .artifact-icon:not(.down) {
+  width: 39px; height: 39px; border: 1px solid color-mix(in srgb,currentColor 7%,transparent); border-radius: 12px;
+  background: linear-gradient(145deg, var(--panel), color-mix(in srgb,currentColor 10%,var(--panel)));
+}
+.artifact-head .stack { color: var(--run); }
+.artifact-head .artifact-icon:not(.down) svg { width: 21px; height: 21px; }
+.artifact-copy { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.artifact-copy strong, .artifact-head .artifact-name { font-size: 14px; font-weight: 550; }
+.artifact-detail { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.artifact-name { white-space: nowrap; overflow: hidden; flex: 1; }
+.artifact-name small { margin-left: 7px; color: var(--muted); font-size: 12px; }
+.artifact-stem, .artifact-path { overflow: hidden; text-overflow: ellipsis; }
+.artifact-path { flex: 0 4 auto; max-width: 52%; color: var(--muted); direction: rtl; text-align: left; unicode-bidi: isolate; }
+.artifacts .artifact-action, .artifact-tools {
+  display: flex; align-items: center; flex: none; border-radius: 9px; border: 1px solid var(--line);
+  background: var(--panel); font-size: 13px; font-weight: 500; box-shadow: 0 1px 3px var(--haze);
+}
+.artifacts .artifact-action { min-height: 30px; padding: 4px 11px; justify-content: center; }
+.artifact-tools .artifact-action { border: none; box-shadow: none; border-radius: 8px 0 0 8px; }
+.artifact-tools::before { content: ''; order: 1; height: 15px; width: 1px; background: var(--line); }
+.artifact-save { display: grid; place-items: center; height: 30px; width: 32px; flex: none; border-radius: 8px; }
+.artifact-save .artifact-icon { color: var(--muted); }
+.artifact-tools .artifact-save { order: 2; border-radius: 0 8px 8px 0; }
+.artifact-save:hover .artifact-icon { color: var(--ink); }
+.artifacts .artifact-action:hover, .artifact-save:hover { background: var(--tint); }
+.artifact-list { border-top: 1px solid var(--line); padding: 5px 7px; }
+.artifact-list.short .artifact-row:nth-child(n+4) { display: none; }
+.artifact-row { padding: 0 1px 0 9px; gap: 8px; border-radius: 9px; }
+.artifact-row:has(button,a):hover, .artifact-row:focus-within { background: var(--rail); }
+.artifact-open { gap: 11px; flex: 1; border-radius: 8px; }
+.artifact-row .artifact-open { min-height: 38px; font-size: 13.5px; }
+.artifact-row .artifact-detail { flex: none; }
+.single :is(button,a).artifact-open:hover .artifact-name { color: var(--run); }
+.artifacts .artifact-more { margin: 0 8px 7px; padding: 6px 9px; gap: 4px; border-radius: 8px; color: var(--run); font-size: 13px; font-weight: 500; }
+.artifact-more:hover { background: var(--bubble); }
+.artifact-more svg { width: 14px; height: 14px; transition: rotate .15s; }
+.artifact-more[aria-expanded=true] svg { rotate: -90deg; }
+
+#preview-count { margin: 1px auto 0 9px; color: var(--muted); font-size: 12px; }
+#preview .file-view { background: var(--panel); border-radius: 14px; }
+#preview .file-view > summary { background: var(--panel); gap: 9px; padding: 11px 13px; }
+#preview .file-view > summary > span { flex: 1; align-items: center; }
+#preview .file-view[open] { scroll-margin-bottom: 32dvh; }
+#preview .file-view > summary em { flex: none; }
+#preview .file-view > summary a { padding: 4px 9px; border-radius: 8px; background: var(--bubble); color: var(--run); }
+#preview .file-view > summary a:hover { background: var(--tint); }
+#preview .file-image { max-height: 72dvh; object-fit: contain; }
+.file-table { overflow: auto; max-height: 63dvh; }
+.file-table table { border-collapse: separate; border-spacing: 0; width: 100%; font-size: 13px; line-height: 1.6; font-variant-numeric: tabular-nums; }
+.file-table :is(th,td) { padding: 7px 12px; border-bottom: 1px solid var(--line); text-align: left; white-space: pre; max-width: 330px; overflow: hidden; text-overflow: ellipsis; }
+.file-table th { background: var(--rail); position: sticky; top: 0; font-weight: 550; }
+@container (max-width: 400px) {
+  .artifact-head { padding: 11px; gap: 8px; }
+  .artifact-head .artifact-icon:not(.down) { width: 33px; height: 35px; border-radius: 10px; }
+  .artifact-head .artifact-icon:not(.down) svg { width: 18px; height: 18px; }
+  .artifacts .artifact-action { padding-inline: 8px; }
+  .artifact-open, .artifact-row { gap: 7px; }
+  .artifact-row { padding-left: 5px; }
+  .artifact-row .artifact-open { min-height: 42px; }
+  .artifact-path { display: none; }
+}
+@container (max-width: 270px) {
+  .artifact-head .artifact-icon:not(.down) { display: none; }
+  .artifact-copy strong { font-size: 13px; }
+}
+@media (pointer: coarse) {
+  .artifact-save { width: 38px; height: 38px; }
+  .artifacts .artifact-action { min-height: 38px; }
+}

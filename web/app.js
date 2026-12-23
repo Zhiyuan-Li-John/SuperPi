@@ -5,8 +5,20 @@
 // takes the chat's place, in one of two forms: the team's chat, where every request and every answer stands, whoever
 // made it; or the research tree, the same requests each under the one it is a part of, with the chat beside it. What
 // the lead or a member did is its own conversation, which takes the chat's place in turn.
+import { messageInput } from './composer.js'
+import { chatTurns } from './chat-turns.js'
+import { escape, userMessage } from './message-format.js'
+import { authFields } from './auth-fields.js'
+import { showSilk } from './brand.js'
+import { devicePanel } from './devices.js'
+import { researchWorkspace, projectCards } from './research.js'
+import { turnGuide } from './turn-guide.js'
+import { artifactCard, downloadOnly, fileMark, tablePreview } from './artifacts.js'
+
 const $ = (id) => document.getElementById(id)
-const timeline = $('timeline'), scroller = $('scroll'), session = $('session'), input = $('input')
+const timeline = $('timeline'), scroller = $('scroll'), session = $('session')
+const input = messageInput($('input'), inputChanged)
+const updateGuide = turnGuide($('turn-guide'), scroller, timeline, older)
 /** What is shown in the chat's place: a ticket's conversation by its id, or `@<name>` for that of one of the shown project's team; undefined while a chat is. */
 let view
 /** In `view`'s place while the conversation shown is one the person is about to begin: it has no ticket until their first message starts one. */
@@ -20,31 +32,6 @@ const whose = () => (scope && view?.startsWith('@') ? view.slice(1) : undefined)
 /** Whether a box that scrolls is at its end, or near enough to follow what comes. */
 const near = (box) => box.scrollHeight - box.scrollTop - box.clientHeight < 80
 
-// The robot of each logo wears its everyday face, and now and then another one for a moment, as a child pulls faces.
-// While the pointer is over the logo's square it wears the everyday face and looks where the pointer is.
-for (const logo of document.querySelectorAll('.logo')) {
-  logo.append($('bot').content.cloneNode(true))
-  const [everyday, ...others] = logo.querySelectorAll('.bot-face > g')
-  const wear = (face) => [everyday, ...others].forEach((each) => each.classList.toggle('on', each === face))
-  let timer
-  const play = () => {
-    timer = setTimeout(() => {
-      wear(others[Math.floor(Math.random() * others.length)])
-      timer = setTimeout(() => { wear(everyday); play() }, 4000)
-    }, 30000 + Math.random() * 30000)
-  }
-  const look = (event) => {
-    const box = logo.getBoundingClientRect()
-    const x = (event.clientX - box.left) / box.width * 2 - 1, y = (event.clientY - box.top) / box.height * 2 - 1, far = Math.max(1, Math.hypot(x, y))
-    logo.style.setProperty('--x', x / far)
-    logo.style.setProperty('--y', y / far)
-  }
-  logo.addEventListener('pointerenter', (event) => { clearTimeout(timer); wear(everyday); look(event); logo.classList.add('awake') })
-  logo.addEventListener('pointermove', look)
-  logo.addEventListener('pointerleave', () => { logo.classList.remove('awake'); clearTimeout(timer); play() })
-  play()
-}
-
 const STATES = {
   'working': ['进行中', 'run'], 'working/queued': ['排队中', 'run'], 'idle': ['等待中', ''], 'person/answer': ['等你回答', 'warn'],
   'person/review': ['待确认', 'ok'], 'person/blocked': ['受阻', 'bad'], 'person/failed': ['失败', 'bad'], 'person/delivery': ['消息未送达', 'bad'],
@@ -54,7 +41,7 @@ const STATES = {
 const ENDED = ['completed', 'merged', 'closed', 'dropped', 'stopped']
 const TOOLS = { bash: '执行命令', read: '读取文件', write: '写入文件', edit: '修改文件', orchestrator_report: '汇报', orchestrator_ack: '确认', orchestrator_read: '查阅',
   subagent: '子代理', ask_human: '询问', deliver: '交付文件', read_ticket: '查阅任务', machines: '查看机器', memory_search: '检索记忆', memory_note: '记住', web_search: '搜索网页', web_fetch: '读取网页', ocr: '识别文档', skills_read: '读取技能',
-  member: '安排成员', assign: '分派任务', stop: '停止任务', document: '写项目文档', list: '查看目录', ask: '向同事提问', answer: '回答提问', wait: '等待', copy: '拷贝文件' }
+  member: '安排成员', assign: '分派任务', stop: '停止任务', document: '写项目文档', list: '查看目录', ask: '向同事提问', answer: '回答提问', wait: '等待', copy: '拷贝文件', deliver: '登记成果', evidence: '核对证据' }
 /** What an agent does right now, in a line. */
 const doingText = (doing) => (doing?.waiting ? '等待回应…' : doing?.tool ? `${TOOLS[doing.tool] ?? doing.tool}${doing.detail ? `：${doing.detail}` : ''}` : '正在处理…')
 
@@ -70,14 +57,15 @@ const state = { entries: new Map(), tickets: new Map(), known: false, projects: 
  * the lines of its chat that were read, by id, whether they were read to the first, and the person's messages on
  * their way. One read at a time (`run`); of what came since, at most one more waits to start (`next`).
  */
+// Only links rendered from actual replies are offered as sources. Never interpret a link as a verified finding.
+const sourceLinks = new Map()
 const team = { id: undefined, data: undefined, lines: new Map(), whole: false, sending: [], run: Promise.resolve(), next: undefined }
 
 // Markdown, as far as a chat needs it. Everything is escaped first, so nothing a message holds becomes markup.
 // Where the text is of someone who works on a machine, `file` leads to the files it names there: it gives the
 // address of a path, of any a link or a picture names, and of one named in passing when it is in the project's folder.
-const escape = (text) => text.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
 /** A text as one line of plain words: without the marks of Markdown, and the brackets of a formula. */
-const flat = (text) => text.replace(/[*`#]|\\[()[\]]/g, '').replace(/\s+/g, ' ')
+const flat = (text) => text.replace(/!?\[([^\]]*)\]\([^)]+\)/g, '$1').replace(/[*`#]|\\[()[\]]/g, '').replace(/\s+/g, ' ').trim()
 const plain = (text) => text.replace(/&(amp|lt|gt|quot|#39);/g, (_, c) => ({ amp: '&', lt: '<', gt: '>', quot: '"', '#39': "'" })[c])
 function inline(text, file) {
   const to = (path, named) => { const href = file?.(plain(path), named); return href && escape(href) }
@@ -148,8 +136,9 @@ function markdown(source, file) {
 
 const day = (at) => new Date(at).toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'short' })
 const clock = (at) => new Date(at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
-/** When something was said, as it stands above it: the date and the time. */
+/** When something was said, including its date. */
 const moment = (at) => `${new Date(at).toLocaleDateString('zh-CN', { month: 'long', day: 'numeric' })} ${clock(at)}`
+const icon = (shape) => `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${shape}</svg>`
 const el = (tag, className, html) => {
   const node = document.createElement(tag)
   if (className) node.className = className
@@ -157,24 +146,68 @@ const el = (tag, className, html) => {
   return node
 }
 
-/** A ticket's card: how its task stands. On its own it leads to the task's conversation; `within` a line of the chat that does, it is a part of that line. */
-function card(ticket, within) {
+const expandedUpdates = new Set(), readUpdates = new Map()
+const readKey = id => `chat:${account.person.id}:read:${id}`
+function unread(ticket) {
+  const update = ticket.followUp
+  if (!update) return false
+  if (!readUpdates.has(ticket.id)) {
+    let seen
+    try { seen = localStorage.getItem(readKey(ticket.id)) } catch {}
+    readUpdates.set(ticket.id, seen)
+  }
+  return readUpdates.get(ticket.id) !== update.id + update.at
+}
+function markRead(ticket) {
+  if (!unread(ticket)) return
+  const stamp = ticket.followUp.id + ticket.followUp.at
+  readUpdates.set(ticket.id, stamp)
+  try { localStorage.setItem(readKey(ticket.id), stamp) } catch {}
+  renderSessions()
+}
+/** One stable entry to the conversation. Its separate discussion stays out of the chat log. */
+function card(ticket) {
   const [label, tone] = STATES[ticket.state] ?? [ticket.state, '']
   const doing = state.activity.get(ticket.id)
   const live = ticket.working || doing?.working
   const team = (ticket.team ?? []).filter((member) => member.working), asks = ticket.asks ?? []
-  const line = asks.length ? `等你授权：${asks[0].detail.replace(/\s+/g, ' ')}` : awaits(ticket) ? `等待设备 ${ticket.machine} 上线，连上后自动开始` : live ? (team.length ? `子代理工作中：${team.map((member) => `${member.name}（${member.machine}）`).join('、')}` : doingText(doing))
-    : ticket.question ? `问题：${ticket.question}` : flat(ticket.summary).slice(0, 200)
-  const node = el(within ? 'div' : 'button', 'card', `<div class="card-head"><span class="card-title">${escape(ticket.title)}</span><span class="chip ${asks.length || awaits(ticket) ? 'warn' : live ? 'run' : tone}">${asks.length ? '等你授权' : awaits(ticket) ? '等待设备' : live ? '进行中' : label}</span></div>${line ? `<div class="card-line ${asks.length || awaits(ticket) ? '' : live ? 'live' : ticket.question ? 'asks' : ''}">${escape(line)}</div>` : ''}`)
-  if (within) return node
-  node.type = 'button'
-  // A ticket's card leads to its conversation, where the person talks to its worker.
-  node.onclick = () => go(ticket.id)
-  return node
+  const [status, color] = asks.length ? ['等你授权', 'warn'] : awaits(ticket) ? ['等待设备', 'warn'] : live ? ['进行中', 'run'] : [label, tone]
+  const holder = el('div', 'card')
+  const node = el('button', 'ticket-open', `<span class="card-head"><span class="card-title">${escape(ticket.title)}</span><span class="chip ${color}">${escape(status)}</span></span>`)
+  if (awaits(ticket)) node.append(el('div', 'card-line', `等待设备 ${escape(ticket.machine)} 上线，连上后自动开始`))
+  else if (live && !asks.length) {
+    const line = team.length ? team.map((member) => `${member.name}（${member.machine}）`).join('、') : doingText(doing)
+    node.append(el('div', 'card-line live', escape(line)))
+  }
+  const open = () => go(ticket.id)
+  holder.append(Object.assign(node, { type: 'button', title: ticket.title, onclick: open }))
+  const update = ticket.followUp
+  if (!update) return holder
+  const area = el('div', 'ticket-update')
+  const toggle = el('button', 'update-toggle', `<span>最新进展 · 会话内追问 ${update.count} 轮</span><time>${moment(update.at)}</time>${MARKS.next}`)
+  const preview = el('div', 'update-preview')
+  const waiting = ticket.current === update.id && ticket.state.startsWith('working')
+  preview.append(el('div', 'update-question', escape(flat(update.question))),
+    el('div', 'update-answer', escape(update.answer ? flat(update.answer) : waiting ? '正在处理…' : '请在会话中查看详情')),
+    Object.assign(el('button', 'update-open', '查看完整会话' + MARKS.next), { type: 'button', onclick: open }))
+  const display = expanded => {
+    toggle.setAttribute('aria-expanded', String(expanded))
+    preview.hidden = !expanded
+  }
+  toggle.onclick = () => {
+    if (preview.hidden) { expandedUpdates.add(ticket.id); markRead(ticket) }
+    else expandedUpdates.delete(ticket.id)
+    display(expandedUpdates.has(ticket.id))
+  }
+  display(expandedUpdates.has(ticket.id))
+  area.append(toggle, preview)
+  holder.append(area)
+  return holder
 }
 
 /** The nodes of the steps that wait for the person's word, by ticket and step: one that is drawn stays as it is while the page is drawn again. */
 const permits = new Map()
+let pendingPermit
 /** Paths of a step that are listed before the rest is counted. */
 const PATHS = 6
 /**
@@ -184,22 +217,41 @@ const PATHS = 6
  * tells the service the person's answer.
  */
 function permitNodes(owner, asks, who, decide) {
-  const keys = new Set(asks.map((ask) => `${owner}/${ask.id}`))
-  for (const key of permits.keys()) if (key.startsWith(`${owner}/`) && !keys.has(key)) permits.delete(key)
   return asks.map((ask) => {
-    const key = `${owner}/${ask.id}`, had = permits.get(key)
+    const key = JSON.stringify([owner, ask]), had = permits.get(key)
     if (had) return had
-    const what = ask.tool === 'bash' ? '执行这条命令' : `${TOOLS[ask.tool] ?? ask.tool}`
-    const why = [ask.system ? `它会改动这台电脑的系统（${escape(ask.system)}）。` : '', ask.paths.length
-      ? `它要写到免授权目录之外：${ask.paths.slice(0, PATHS).map((path) => `<code>${escape(path)}</code>`).join('、')}${ask.paths.length > PATHS ? ` 等 ${ask.paths.length} 处` : ''}` : ''].filter(Boolean).join('')
-    const node = el('div', 'permit', `<div class="permit-head"><b>需要你的授权</b><span class="chip">${ICONS.device}${escape(ask.machine)}</span>${ask.agent ? `<span class="chip">${escape(ask.agent)}</span>` : ''}</div>`
-      + `<p>${escape(who(ask))}要在 ${escape(ask.machine)} 上${what}：</p><pre>${escape(ask.detail)}</pre><p>${why}</p>`)
+    const what = TOOLS[ask.tool] ?? ask.tool
+    const singlePath = ask.paths.length === 1 && ask.paths[0] === ask.detail
+    const why = [ask.system ? `这项操作会改动系统（${escape(ask.system)}）。` : '', ask.paths.length
+      ? singlePath ? '这个位置在免授权目录之外。' : `以下位置在免授权目录之外　${ask.paths.slice(0, PATHS).map((path) => `<code>${escape(path)}</code>`).join('、')}${ask.paths.length > PATHS ? ` 等 ${ask.paths.length} 处` : ''}` : ''].filter(Boolean).join('')
+    const shield = icon('<path d="M12 3 4 6v5c0 5 4 8 8 10 4-2 8-5 8-10V6z"/><path d="m9 12 2 2 4-4"/>')
+    const request = el('button', 'permission-request', `${shield}<span><b>允许${escape(what)}？</b><small>${escape(who(ask))} · ${escape(ask.machine)}</small></span><em>查看请求</em>`)
+    request.type = 'button'
+    request.setAttribute('aria-haspopup', 'dialog')
+    const node = el('dialog', 'permit', `<div class="permit-head"><b>${shield}需要你的授权</b><span class="chip">${ICONS.device}${escape(ask.machine)}</span>${ask.agent ? `<span class="chip">${escape(ask.agent)}</span>` : ''}</div>`
+      + `<p>${escape(who(ask))} · ${escape(what)}</p><pre>${escape(ask.detail)}</pre><p>${why}</p>`
+      + (ask.until ? `<p>请在 ${escape(new Date(ask.until).toLocaleString())} 前决定。超时后这一步不会执行。</p>` : ''))
+    node.setAttribute('aria-label', '操作授权')
+    const dismiss = el('button', 'dismiss', '×')
+    dismiss.setAttribute('aria-label', '稍后处理')
+    dismiss.onclick = () => node.close()
+    node.querySelector('.permit-head').append(dismiss)
+    node.onclose = () => {
+      node.remove()
+      if (pendingPermit?.node === node) pendingPermit = undefined
+    }
+    request.onclick = () => {
+      pendingPermit = { request, node }
+      document.body.append(node)
+      node.showModal()
+    }
     const acts = el('div', 'acts'), error = el('div', 'machine-error')
     error.hidden = true
     const answer = (choice) => async () => {
       for (const button of acts.children) button.disabled = true
       try {
         await decide(ask, choice)
+        node.close()
         render()
       } catch (problem) {
         Object.assign(error, { textContent: problem.message, hidden: false })
@@ -209,34 +261,33 @@ function permitNodes(owner, asks, who, decide) {
     const button = (text, choice, className = '') => Object.assign(el('button', className, text), { type: 'button', onclick: answer(choice) })
     acts.append(button('允许这一次', 'once', 'primary'), ...(ask.folders.length ? [Object.assign(button('以后都允许这个目录', 'always'), { title: ask.folders.join('\n') })] : []), button('拒绝', 'deny', 'danger'))
     node.append(acts, error, el('p', 'hint-text', ask.folders.length
-      ? `“以后都允许这个目录”会把 ${ask.folders.map((folder) => `<code>${escape(folder)}</code>`).join('、')} 加入 ${escape(ask.machine)} 的免授权目录，之后写这里不再询问；可以在「设备」里收回。`
+      ? `选择「以后都允许这个目录」后，写入 ${ask.folders.map((folder) => `<code>${escape(folder)}</code>`).join('、')} 将无需再次确认。可在「设备」中撤销。`
       : ask.system ? '改动系统的步骤只能逐次授权。' : '这一步写入的位置太多，或者是整块磁盘，只能逐次授权。'))
-    permits.set(key, node)
-    return node
+    permits.set(key, request)
+    return request
   })
 }
 
 /** The steps of a ticket's agents that wait for the person's word. */
-const ticketPermits = (ticket) => (ticket ? permitNodes(ticket.id, ticket.asks ?? [], (ask) => (ask.agent ? '子代理' : '智能体'), async (ask, choice) => {
+const ticketPermits = (ticket) => (ticket ? permitNodes(ticket.id, ticket.asks ?? [], () => ticket.title, async (ask, choice) => {
   state.tickets = new Map((await api(`/api/tickets/${ticket.id}/asks/${encodeURIComponent(ask.id)}`, 'POST', { choice })).tickets.map((each) => [each.id, each]))
 }) : [])
 
-/**
- * The files a message came with, each opening: an image is its own mark. One still on its way to the service only has
- * its name. With `look`, those a task handed the person, each is shown over the page first, where it can be saved.
- */
-function sentFiles(files, look = false) {
+/** The person's own attachments keep their compact appearance. */
+function sentFiles(files) {
   const sent = el('div', 'sent-files')
   for (const file of files) {
     const link = el('a', 'sent-file', `<span>${escape(file.name)}</span>`)
     link.title = `${file.name} · ${sizeText(file.size)}`
     if (file.id) Object.assign(link, { href: `/api/uploads/${file.id}`, target: '_blank', rel: 'noopener' })
-    // Not when the person asks for it in a tab of its own.
-    if (file.id && look) link.onclick = (event) => { if (!event.metaKey && !event.ctrlKey && !event.shiftKey) { event.preventDefault(); peek({ href: link.href, name: file.name, size: file.size }) } }
     link.prepend(thumb(file.name, file.id && IMAGE.test(file.name) && file.size <= PREVIEW ? link.href : undefined))
     sent.append(link)
   }
   return sent
+}
+function deliveries(files) {
+  return [...new Map(files.map(file => [file.id, file])).values()].map(({ id, name, size }) =>
+    ({ key: id, name, size, note: sizeText(size), title: name, href: `/api/uploads/${id}` }))
 }
 
 // A project's chat is its team's. In it stands what was asked and what was answered, whoever it was: the person and
@@ -244,26 +295,29 @@ function sentFiles(files, look = false) {
 // what the person wrote to a member by name; who joined the team or left it; and what was stopped.
 /** By what name the assistant speaks in its own chat. */
 const ASSISTANT = 'ScienceLab'
-const TONES = ['#2563eb', '#059669', '#d97706', '#7c3aed', '#db2777', '#0891b2', '#65a30d', '#dc2626']
+const TONES = ['#60658b', '#427370', '#936752', '#786592', '#925d77', '#456d85', '#66744d', '#975950']
 /** One of the shown project's team as the page shows them: the lead, a member as it is now, or one that left (`gone`). A member keeps its colour whoever else comes or goes. */
 function face(name) {
-  if (name === LEAD) return { id: LEAD, name: '负责人', mark: '负', tone: 'var(--accent)', machine: 'cloud' }
+  if (name === LEAD) return { id: LEAD, name: '负责人', mark: '负', tone: '#474666', machine: 'cloud' }
+  const archived = name.startsWith('@') && team.data?.nodes[name.slice(1)]
+  if (archived) return { id: name, name: (archived.to === LEAD ? '负责人' : archived.to) + ' · ' + name.slice(1), mark: [...archived.to][0], machine: archived.machine, tone: '#777996', gone: true }
   const member = team.data?.members.find((each) => each.name === name)
   return { id: name, name, mark: [...name][0].toUpperCase(), tone: member ? TONES[[...name].reduce((sum, letter) => sum + letter.codePointAt(0), 0) % TONES.length] : '#a1a1aa', gone: !member, ...member }
 }
 /** Whose a member is, as the person reads it. */
 const BY = { person: '你定义的', lead: '负责人定义的' }
-const avatar = (member, mini) => `<span class="face${mini ? ' mini' : ''}" style="background:${member.tone}">${escape(member.mark)}</span>`
+const avatar = (member, mini) => `<span class="face${mini ? ' mini' : ''}" style="--face:${member.tone}">${escape(member.mark)}</span>`
 const at = (name, title) => `<span class="at"${title ? ` title="${escape(title)}"` : ''}>@${escape(name)}</span>`
 /** Puts a box over the page: a click beside it, or Escape, closes it. Gives the way to close it. */
 function overlay(box) {
-  const over = el('div', 'peek')
-  const close = () => { over.remove(); document.removeEventListener('keydown', key, true) }
-  const key = (event) => { if (event.key === 'Escape') { event.stopPropagation(); close() } }
+  const over = el('dialog', 'peek')
+  over.setAttribute('aria-label', box.querySelector('header b')?.textContent || '详情')
+  const close = () => { over.close(); over.remove() }
   over.onclick = (event) => { if (event.target === over) close() }
-  document.addEventListener('keydown', key, true)
+  over.oncancel = close
   over.append(box)
   document.body.append(over)
+  over.showModal()
   return close
 }
 /**
@@ -288,13 +342,13 @@ function showMember(name) {
     for (const node of shown) node.hidden = editing
     brief.hidden = machine.parentNode.hidden = save.hidden = !editing
     remove.hidden = process.hidden = write.hidden = editing
-    edit.hidden = !member
+    edit.hidden = !member || !!member.once
     edit.textContent = editing ? '取消' : '编辑'
     save.textContent = member ? '保存' : '添加'
-    write.disabled = !!member?.unavailable
-    hint.textContent = !editing ? (member.by === 'person' ? '这个成员由你定义，负责人不会改动。' : '负责人按任务定义的成员。你改过之后它就归你，负责人不再改动。')
+    write.disabled = !!member?.unavailable || !!member?.once
+    hint.textContent = member?.once ? '临时会话只接一次派工，结束后自动归档。' : !editing ? (member.by === 'person' ? '这个成员由你定义，负责人不会改动。' : '负责人按任务定义的成员。你改过之后它就归你，负责人不再改动。')
       : member ? '仅你可以在成员空闲时换设备。当前项目的会话会保留，文件不会自动迁移。'
-      : places.length === 1 ? '成员只在本项目工作。可在「项目文档与设备」中勾选其他设备。' : '成员只在本项目工作，负责人不能更换它的设备。'
+      : places.length === 1 ? '成员只在本项目工作。可在「团队与资源」中勾选其他设备。' : '成员只在本项目工作，负责人不能更换它的设备。'
   }
   const fail = (problem) => Object.assign(error, { textContent: problem.message, hidden: false })
   const took = (data) => { if (team.id === project) team.data = data; close(); frame(); render() }
@@ -337,15 +391,9 @@ function spreader(entry, bubble, long = LONG) {
   bubble.classList.toggle('clamp', !open)
   return [Object.assign(el('button', '', open ? '收起' : '展开全文'), { type: 'button', onclick: () => { open ? spread.delete(entry.id) : spread.add(entry.id); render() } })]
 }
-/** What a task's line in the assistant's chat is said to, at its head: the person's message by its beginning, which leads back to it, or the task, where that message is not among the lines shown. */
-function quoted(to, ticket) {
-  const said = (to?.text || (to?.files?.length ? '[文件]' : '')).replace(/\s+/g, ' '), text = said.length > 40 ? `${said.slice(0, 40)}…` : said
-  return Object.assign(el('button', 'quote', to ? `回复 ${escape(account.person?.name ?? '')}：${escape(text)}` : `回复任务：${escape(ticket.title)}`), { type: 'button', title: to ? '查看这个消息' : '查看这个任务的完整过程', onclick: () => {
-    if (!to) return go(ticket.id)
-    const line = timeline.querySelector(`.said[data-id="${CSS.escape(to.id)}"]`)
-    line?.scrollIntoView({ block: 'center', behavior: 'smooth' })
-    line?.animate([{ opacity: .3 }, { opacity: 1 }], { duration: 900 })
-  } })
+/** The question may be on an older page or removed. Never invent a quote. */
+function conversationLink(ticket) {
+  return Object.assign(el('button', 'quote', escape(ticket.title) + MARKS.next), { type: 'button', onclick: () => go(ticket.id) })
 }
 /** A task that waits for its machine to connect: nothing is at work on it until then. */
 const awaits = (ticket) => !!ticket?.away && ticket.state.startsWith('working') && !ticket.working
@@ -364,7 +412,7 @@ const fileOf = (name) => {
 function groupLine(line) {
   // Someone joined the team, was written anew, or left: the line leads to the member.
   if (line.type === 'member') {
-    const by = line.by === PERSON ? '你' : '负责人', text = { joined: `${by}新增了成员`, changed: `${by}改写了成员`, left: `${by}把成员移出了团队：` }[line.change]
+    const by = line.by === PERSON ? '你' : '负责人', text = { joined: `${by}新增了成员`, changed: `${by}改写了成员`, archived: '你归档了成员', restored: '你恢复了成员', left: `${by}把成员移出了团队：` }[line.change]
     return { row: Object.assign(el('button', 'join', `${avatar(face(line.name), true)}<span>${text} <b>${escape(line.name)}</b>${line.change !== 'left' && line.machine !== 'cloud' ? ` · 在 ${escape(line.machine)} 上工作` : ''}</span>`),
       { type: 'button', title: '查看成员', onclick: () => showMember(line.name) }) }
   }
@@ -373,13 +421,19 @@ function groupLine(line) {
   const row = el('div', `row ${line.from === PERSON ? 'user' : 'agent'}`)
   // The person: to the lead, or by name to a member.
   if (line.from === PERSON) {
-    row.append(el('div', 'bubble', `${line.to === LEAD ? '' : `${at(line.to)} `}${escape(line.text)}`))
+    row.append(el('div', 'bubble', `${line.to === LEAD && !line.mentioned ? '' : `${at(mentionName(line.to))} `}${userMessage(line.text)}`))
     if (line.files?.length) row.append(sentFiles(line.files))
     return { row }
   }
   const who = face(line.from), foot = el('div', 'said-foot')
   // The request a line is of leads to it: what was asked, what was answered, and what was done for it.
-  const ref = (id) => Object.assign(el('button', 'node-ref', escape(id)), { type: 'button', title: '查看这个任务', onclick: () => showNode(id) })
+  const ref = (id) => {
+    const action = line.type === 'fail' ? '查看异常' : line.type === 'ask' ? (line.from === LEAD ? '分派' : '提问') : '答复'
+    const button = el('button', 'node-ref', action + icon('<path d="M6 18 18 6M7 6h11v11"/>'))
+    button.title = team.data?.nodes[id]?.title ?? '查看研究节点'
+    button.onclick = () => showNode(id)
+    return button
+  }
   if (line.type === 'fail') {
     const bubble = el('div', 'bubble report bad', `<p>${escape(failed(line.reason))}</p>`)
     if (line.node) foot.append(ref(line.node))
@@ -394,47 +448,126 @@ function groupLine(line) {
     return { row, who }
   }
   // Within the team: a task or a question, or the answer to one.
-  const asks = line.type === 'ask', bubble = el('div', `bubble md ${asks ? 'assign' : 'report'}`, `<div class="assign-head">${asks ? '' : '回复 '}${at(face(line.to).name)}</div>${markdown(line.text, fileOf(line.from))}`)
-  foot.append(ref(line.node), ...spreader(line, bubble))
+  const bubble = el('div', 'bubble md collaboration', markdown(line.text, fileOf(line.from)))
+  foot.append(ref(line.node), ...spreader(line, bubble, line.type === 'answer' ? LONG_RESULT : LONG))
   row.append(bubble, foot)
   return { row, who }
 }
 /** The shown project's chat as rows: who speaks is named where they begin to, and what they go on to say stands under it. */
 function groupNodes() {
   const nodes = []
-  let lastDay, speaker
+  sourceLinks.clear()
+  // A project's result belongs to its task's answer, with the original version and access rules.
+  const outputs = new Map()
+  for (const result of team.data?.evidence ?? []) {
+    if (result.author === PERSON) continue
+    if (!outputs.has(result.task)) outputs.set(result.task, [])
+    outputs.get(result.task).push({
+      key: result.id, name: result.name, title: result.name, version: result.version,
+      size: result.size, note: sizeText(result.size),
+      ...(result.available ? { href: `/api/projects/${scope}/results?id=${encodeURIComponent(result.id)}` }
+        : { status: result.sha256 ? '访问受限' : '仅原机' }),
+    })
+  }
+  let lastDay, speaker, activity, continued = false
+  const seen = team.data?.review?.seen
+  const expanded = new Set([...timeline.querySelectorAll('.team-events[open]')].map(e => e.dataset.line))
   for (const line of [...team.lines.values()].sort((a, b) => a.id - b.id)) {
+    if (!continued && seen && line.at > seen) {
+      if (lastDay) nodes.push(el('div', 'team-unread', '上次查看到这里'))
+      continued = true
+    }
     if (day(line.at) !== lastDay) {
       nodes.push(el('div', 'day', `${(lastDay = day(line.at))} ${clock(line.at)}`))
-      speaker = undefined
+      speaker = activity = undefined
     }
     const { row, who } = groupLine(line)
-    if (who && who.id !== speaker) {
-      row.classList.add('named')
-      row.prepend(Object.assign(el('button', 'who', `${avatar(who)}<b>${escape(who.name)}</b><time>${clock(line.at)}</time>`), { type: 'button', title: `查看${who.name}的工作过程`, onclick: () => go(`@${who.id}`, team.id) }))
+    row.dataset.line = String(line.id)
+    // Give the floor to the people replying. Keep the exact handoffs available in context.
+    if (line.type === 'member' || (line.type === 'ask' && line.from !== PERSON)) {
+      if (!activity) {
+        activity = el('details', 'team-events')
+        activity.dataset.line = row.dataset.line
+        activity.open = expanded.has(activity.dataset.line)
+        activity.append(el('summary'))
+        nodes.push(activity)
+      }
+      const item = el('div', 'event-line')
+      if (who) item.append(el('small', '', escape(who.name + ' → ' + face(line.to).name + ' · ' + clock(line.at))))
+      item.append(row)
+      activity.append(item)
+      activity.firstChild.textContent = '团队动态 · ' + (activity.childElementCount - 1)
+      continue
     }
-    speaker = who?.id
+    activity = undefined
+    if (line.type === 'answer' && outputs.has(line.node)) row.append(artifactCard(outputs.get(line.node), preview, sizeText))
+    const n = team.data?.nodes[line.node]
+    const subject = n && n.to === who?.id && n.state !== 'working' && (n.once || who.gone || who.at > n.at) ? '@' + line.node : who?.id
+    if (who) {
+      const heading = el('div', 'speaker')
+      row.classList.add('named')
+      if (line.node) row.dataset.ref = line.node
+      heading.append(Object.assign(el('button', 'who', `${subject !== speaker ? avatar(who) : ''}<b>${escape(who.name)}</b>`),
+        { type: 'button', title: `查看 ${who.name} 的工作过程`, onclick: () => go(`@${subject}`, team.id) }))
+      if (line.to && line.to !== PERSON && line.type !== 'say') {
+        heading.append(el('span', 'recipient', `→　${escape(face(line.to).name)}`))
+      }
+      heading.append(el('time', '', clock(line.at)))
+      if (line.type === 'answer' || line.type === 'say') {
+        const links = [...row.querySelectorAll('.md a[href^="https://"],.md a[href^="http://"]')]
+        for (const anchor of links) {
+          const link = { url: anchor.href, title: anchor.textContent, at: line.at, task: line.node,
+            excerpt: anchor.closest('p,li')?.textContent }
+          sourceLinks.set(line.id + ':' + link.url, link)
+          anchor.onclick = event => {
+            if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+            event.preventDefault()
+            if (treeShown && workspace.source(link)) return
+            const prior = row.querySelector('.chat-source')
+            if (prior) prior.remove()
+            const source = workspace.sourceRow(link)
+            source.classList.add('chat-source')
+            source.open = true
+            row.querySelector('.bubble').after(source)
+            source.scrollIntoView({ block: 'nearest' })
+          }
+        }
+        const tools = replyActions(line)
+        tools.querySelector('time')?.remove()
+        const quote = studyLink('引用追问', () => {
+          const selected = window.getSelection()
+          const excerpt = selected?.rangeCount && row.contains(selected.getRangeAt(0).commonAncestorContainer) && selected.toString().trim()
+          citeProject(`${who.name} · ${moment(line.at)}${line.node ? ' · ' + line.node : ''}`, excerpt || line.text)
+        }, 'ask-again')
+        tools.querySelector('[aria-disabled]').replaceWith(quote)
+        row.append(tools)
+      }
+      const action = row.querySelector('.node-ref')
+      if (action && line.type === 'answer') {
+        action.firstChild.textContent = '研究节点'
+        action.onclick = () => treeShown ? workspace.locate(line.node) : showNode(line.node)
+      }
+      if (action) {
+        const foot = action.parentElement
+        heading.append(action)
+        if (!foot.childElementCount) foot.remove()
+      }
+      row.prepend(heading)
+    }
+    speaker = subject
     nodes.push(row)
   }
-  for (const { text, to } of team.sending) nodes.push(el('div', 'row user pending', `<div class="bubble">${to ? `${at(to)} ` : ''}${escape(text)}</div>`))
+  for (const { text, to } of team.sending) nodes.push(el('div', 'row user pending', `<div class="bubble">${to ? `${at(mentionName(to))} ` : ''}${userMessage(text)}</div>`))
   return nodes
 }
-/** Who is in the team of the project shown, above its chat: the lead and the members, one at work marked, each leading to what it is; the way to add one; and how many requests the team made on its own since the person last wrote. */
 function renderMembers() {
   const data = !view && scope === team.id ? team.data : undefined
-  $('members').hidden = !data
-  const now = JSON.stringify([scope, data?.members, data?.busy, data?.requests])
-  if (now === renderMembers.shown) return
-  renderMembers.shown = now
+  $('project-at').hidden = !data
+  $('project-pill').title = data
+    ? `研究概览 · ${data.revision.finding ? '结论与依据' : outcomes[data.revision.status]} · 成果 ${data.evidence.length}`
+    : '研究概览与项目资源'
   if (!data) return
-  const busy = new Set(data.busy), chip = (name, title, run) => {
-    const member = face(name)
-    const device = member.unavailable ? '待授权' : member.machine !== 'cloud' ? member.machine : ''
-    return Object.assign(el('button', `member${busy.has(name) ? ' live' : ''}`, `${avatar(member, true)}${escape(member.name)}${device ? `<i>${escape(device)}</i>` : ''}`), { type: 'button', title, onclick: run })
-  }
-  $('members').replaceChildren(chip(LEAD, '负责人：查看它的工作过程', () => go(`@${LEAD}`, scope)), ...data.members.map((member) => chip(member.name, `${member.name}：查看职责`, () => showMember(member.name))),
-    Object.assign(el('button', 'member add', `${MARKS.plus}成员`), { type: 'button', title: '自己定义一名成员', onclick: () => showMember() }),
-    Object.assign(el('span', `member-count${data.requests >= data.limit ? ' bad' : ''}`, `自主请求 ${data.requests} / ${data.limit}`), { title: '你上一次发话之后，团队自己发起的任务和提问的数量。到了上限团队会停下，等你再发话。' }))
+  $('project-at').title = `自主请求 ${data.requests} / ${data.limit}`
 }
 /** Under the chat: who of the team is at work right now and on what, each leading to its conversation; the steps that wait for the person's word; and that the team stopped at its limit. */
 function renderLive() {
@@ -443,7 +576,17 @@ function renderLive() {
     const member = face(name), doing = state.activity.get(`project:${scope}/${name}`)
     rows.push(Object.assign(el('button', 'live-row', `${avatar(member, true)}<b>${escape(member.name)}</b><span>${escape(doingText(doing))}</span>`), { type: 'button', title: `查看${member.name}的工作过程`, onclick: () => go(`@${name}`, scope) }))
   }
-  if (data) rows.push(...teamPermits(data.asks))
+  // Decisions stay at the live edge, even if the request has scrolled out of the loaded history.
+  if (!view && !scope) {
+    for (const ticket of state.tickets.values()) if (ticket.asks?.length) rows.push(...ticketPermits(ticket))
+  }
+  if (data) {
+    rows.push(...teamPermits(data.asks))
+    const reviews = data.review?.entries ?? []
+    const resolved = new Set(reviews.map(entry => entry.parent))
+    const pending = reviews.findLast(entry => entry.kind === 'question' && !resolved.has(entry.id))
+    if (pending) rows.push(studyLink('待你决定 · ' + pending.title, () => workspace.question(pending), 'team-question'))
+  }
   if (data && !data.working && data.requests >= data.limit) rows.push(el('div', 'note warn', `团队已经用完这一轮的 ${data.limit} 次自主请求，停下来了。看看进展，再发一条消息让它继续。`))
   $('live').hidden = !rows.length
   $('live').replaceChildren(...rows)
@@ -507,20 +650,111 @@ function rest(id) {
   point()
   if (id) hover.timer = setTimeout(() => point(id), DWELL)
 }
-timeline.addEventListener('mouseover', (event) => rest(event.target.closest('.said')?.dataset.id))
+timeline.addEventListener('mouseover', (event) => rest(event.target.closest('.said:has(> .meta)')?.dataset.id))
 timeline.addEventListener('mouseleave', () => rest())
 
-/** Puts a text on the clipboard: also where the page is not served over HTTPS, and the browser keeps its clipboard to itself. */
-async function copy(text) {
+// Feedback and branching are still visual only. Copy uses the message source, including any folded text.
+const thumbUp = '<path d="M7.4 10 11 4.1c.9-1.5 3.2-.9 3.2 1v4H19c1.7 0 2.5 1.1 2.1 2.8l-1.7 7c-.3 1.2-1 1.8-2.2 1.8H10l-2.6-1.3zM4 10H3v9h1"/>'
+const thumbDown = `<g transform="rotate(180 12 12)">${thumbUp}</g>`
+const replyTools = el('div', 'reply-actions', `
+  <button type="button" aria-label="复制" data-copy>${icon('<rect x="3.5" y="8.5" width="12" height="12" rx="2.7"/><path d="M8.5 8.5V6.2a2.7 2.7 0 0 1 2.7-2.7h6.6a2.7 2.7 0 0 1 2.7 2.7v6.6a2.7 2.7 0 0 1-2.7 2.7h-2.3"/>')}</button>
+  <button type="button" aria-label="反馈" data-menu="feedback">${icon(`<g transform="scale(.65)" stroke-width="2.15">${thumbUp}</g><g transform="translate(8.4 8.4) scale(.65)" stroke-width="2.15">${thumbDown}</g>`)}</button>
+  <button type="button" aria-label="分支到新聊天" aria-disabled="true">${icon('<path d="M6 3v18m0-5c0-7 12-2 12-10V3m-4 4 4-4 4 4"/>')}</button>`)
+replyTools.setAttribute('role', 'group')
+replyTools.setAttribute('aria-label', '回复操作')
+const feedbackItems = `<button type="button" aria-disabled="true">${icon(thumbUp)}有帮助</button>
+  <button type="button" aria-disabled="true">${icon(thumbDown)}没有帮助</button>`
+function replyActions({ at, text, question }, ticket) {
+  const bar = replyTools.cloneNode(true)
+  if (ticket) {
+    const ask = el('button', 'ask-again', replyIcon + '接着问')
+    ask.setAttribute('aria-label', '接着问')
+    ask.onclick = () => { more.follow = ticket.id; more.level = undefined; renderMore(); input.focus() }
+    bar.querySelector('[aria-disabled]').replaceWith(ask)
+  }
+  const copier = bar.querySelector('[data-copy]')
+  const source = question ? [text, question].filter(Boolean).join('\n\n') : text
+  copier.hidden = !source
+  const original = copier.firstElementChild
+  let reset
+  copier.onclick = async () => {
+    if (copier.ariaBusy === 'true') return
+    copier.ariaBusy = 'true'
+    clearTimeout(reset)
+    try {
+      await copy(source)
+      copier.dataset.copy = 'done'
+      copier.ariaLabel = '已复制'
+      copier.innerHTML = icon('<path d="m5 12.5 4.5 4.5L19 7"/>')
+    } catch {
+      copier.dataset.copy = 'failed'
+      copier.ariaLabel = '复制失败，请手动复制'
+      copier.replaceChildren(original)
+    } finally {
+      copier.ariaBusy = 'false'
+      reset = setTimeout(() => {
+        copier.dataset.copy = ''
+        copier.ariaLabel = '复制'
+        copier.replaceChildren(original)
+      }, copier.dataset.copy === 'done' ? 1600 : 3000)
+    }
+  }
+  const date = new Date(at)
+  if (at != null && Number.isFinite(date.getTime())) {
+    const time = el('time', '', clock(at))
+    time.dateTime = date.toISOString()
+    time.title = moment(at)
+    bar.append(time)
+  }
+  // A mouse click should not leave a keyboard focus ring and a visible bar after Escape.
+  bar.onmousedown = event => { if (event.button === 0 && event.target.closest('button')) event.preventDefault() }
+  const button = bar.querySelector('[data-menu=feedback]')
+  const menu = el('div', 'reply-menu')
+  menu.popover = 'auto'
+  button.popoverTargetElement = menu
+  menu.onbeforetoggle = event => {
+    const open = event.newState === 'open'
+    button.setAttribute('aria-expanded', String(open))
+    if (!open) return
+    if (!menu.childElementCount) menu.innerHTML = feedbackItems
+    const rect = button.getBoundingClientRect()
+    const above = rect.top > 104 && rect.bottom + 104 > bar.closest('.scroll').getBoundingClientRect().bottom
+    menu.style.left = `${Math.max(8, Math.min(rect.left - 4, innerWidth - 192))}px`
+    menu.style.top = above ? 'auto' : `${rect.bottom + 5}px`
+    menu.style.bottom = above ? `${innerHeight - rect.top + 5}px` : 'auto'
+  }
+  menu.onclick = event => { if (event.target.closest('button')) menu.hidePopover() }
+  bar.append(menu)
+  return bar
+}
+const hideReplyMenu = () => document.querySelector('.reply-menu:popover-open')?.hidePopover()
+for (const box of [scroller, session]) box.addEventListener('scroll', hideReplyMenu)
+addEventListener('resize', hideReplyMenu)
+
+/** The HTTP deployment may lack the Clipboard API. Keep the user's draft and selection intact. */
+async function copy(text, parent = document.body) {
   try {
     await navigator.clipboard.writeText(text)
-  } catch {
-    const field = Object.assign(document.createElement('textarea'), { value: text })
-    Object.assign(field.style, { position: 'fixed', opacity: 0 })
-    document.body.append(field)
+    return
+  } catch { /* Try copying a temporary selection in the active document or dialog. */ }
+  const focus = document.activeElement, selection = getSelection()
+  const range = selection?.rangeCount ? selection.getRangeAt(0).cloneRange() : undefined
+  const field = Object.assign(document.createElement('textarea'), { value: text, readOnly: true })
+  Object.assign(field.style, { position: 'fixed', top: '0', left: '0', opacity: 0 })
+  parent.append(field)
+  try {
+    field.focus({ preventScroll: true })
     field.select()
-    document.execCommand('copy')
+    if (!document.execCommand('copy')) throw new Error()
+  } catch {
+    throw new Error(parent === document.body ? '复制失败，请手动复制' : '请选中安装命令，手动复制')
+  } finally {
     field.remove()
+    focus?.focus({ preventScroll: true })
+    if (range && !focus?.matches('textarea, input')) {
+      selection.removeAllRanges()
+      selection.addRange(range)
+    }
   }
 }
 // The menu of a line of the chat, under the right button of the mouse: copy what it says, go to the task it is of,
@@ -567,65 +801,119 @@ scroller.addEventListener('scroll', closeLineMenu)
 addEventListener('blur', closeLineMenu)
 addEventListener('resize', closeLineMenu)
 
-/** The chat with the assistant as rows: what was said, and the tickets that came of it. */
+const replyIcon = icon('<path d="M9 5 4 10l5 5M4 10h9a6 6 0 0 1 6 6v3"/>')
+function followLink(ticket) {
+  const label = el('button', 'follow-link', `${replyIcon}<span>接着问 · ${escape(ticket.title)}</span>${MARKS.next}`)
+  return Object.assign(label, { type: 'button', title: ticket.title, onclick: () => go(ticket.id) })
+}
+
 function chatNodes() {
-  const nodes = []
+  const nodes = [], attention = new Map()
   let lastDay
-  const entries = [...state.entries.values()].sort((a, b) => a.seq - b.seq)
-  const byId = new Map(entries.map((entry) => [entry.id, entry]))
-  const shown = new Set()
-  for (const entry of entries) {
-    // The time is each line's own, above it.
-    if (day(entry.at) !== lastDay) nodes.push(el('div', 'day', (lastDay = day(entry.at))))
-    if (entry.kind === 'unhandled') {
-      // A message that got no decision, as when the model could not be reached: the person is told to send it again.
-      const about = byId.get(entry.replyTo)
-      nodes.push(el('div', 'note', `这条消息没有被处理${about ? `：“${escape(about.text.replace(/\s+/g, ' ').slice(0, 40))}”` : ''}。助手暂时不可用，请稍后再发一次。`))
-      continue
+  const turns = chatTurns(state.entries.values(), state.tickets)
+  for (const turn of turns) for (const line of turn.lines) {
+    if (line.purpose === 'reply' && state.tickets.get(line.ticket)?.question === line.text) attention.set(line.ticket, line.id)
+  }
+  for (const turn of turns) {
+    const { question, lines } = turn
+    const ticket = state.tickets.get(turn.ticket)
+    const date = day((question ?? lines[0]).at)
+    if (date !== lastDay) nodes.push(el('div', 'day', (lastDay = date)))
+    if (question) {
+      const row = el('div', 'row user')
+      row.dataset.line = question.id
+      if (turn.link) row.append(followLink(ticket))
+      const said = el('div', `said${question.id === pointed ? ' shown' : ''}`)
+      said.dataset.id = question.id
+      said.append(el('div', 'meta', `<span><b>${escape(account.person?.name ?? '')}</b>${moment(question.at)}</span>`),
+        el('div', 'bubble', userMessage(question.text)))
+      row.append(said)
+      if (question.machine) row.append(el('div', 'step-tag', `指定设备：${escape(placeTitle(question.machine))}`))
+      if (question.files?.length) row.append(sentFiles(question.files))
+      nodes.push(row)
+      if (turn.card) {
+        const holder = el('div', 'row agent')
+        holder.append(card(ticket))
+        nodes.push(holder)
+      }
+      if (turn.waiting) {
+        const status = el('button', 'follow-status card-line live', escape(awaits(ticket) ? '等待设备上线' : '正在处理 · ' + ticket.title))
+        status.onclick = () => go(ticket.id)
+        nodes.push(status)
+      }
     }
-    const row = el('div', `row ${entry.kind}`)
-    row.dataset.line = entry.id
-    const bubble = el('div', entry.kind === 'user' ? 'bubble' : 'bubble md', entry.kind === 'user' ? escape(entry.text) : markdown(entry.text))
-    // Who said it and when stands above it, folded away until the pointer is on it.
-    const said = el('div', `said${entry.id === pointed ? ' shown' : ''}`)
-    said.dataset.id = entry.id
-    said.append(el('div', 'meta', `<span><b>${escape(entry.kind === 'user' ? account.person?.name ?? '' : ASSISTANT)}</b>${moment(entry.at)}</span>`), bubble)
-    row.append(said)
-    // The machine the person chose for what they asked.
-    if (entry.machine) row.append(el('div', 'step-tag', `指定设备：${escape(placeTitle(entry.machine))}`))
-    // The files it came with: each opens, an image in place. Those a task handed the person are looked at here.
-    if (entry.files?.length) row.append(sentFiles(entry.files, entry.kind === 'agent'))
-    // A ticket's card stands between what was asked and what came of it: in the ticket's acknowledgement, the whole of
-    // which leads to the task's conversation, or, where it was begun without one, ahead of the first thing the chat tells of it.
-    const ticket = entry.kind === 'agent' && entry.ticket && state.tickets.get(entry.ticket)
-    if (ticket && !shown.has(ticket.id)) {
-      shown.add(ticket.id)
-      if (entry.purpose === 'acknowledgement') {
-        said.classList.add('opens')
-        bubble.className = 'bubble'
-        bubble.replaceChildren(el('div', 'md', markdown(entry.text)), card(ticket, true))
-        // Not where the person picked a link of it, or marked some of its text.
-        const open = (event) => { if (!event.target.closest('a') && !String(getSelection())) go(ticket.id) }
-        Object.assign(bubble, { tabIndex: 0, title: '查看这个任务的完整过程', onclick: open, onkeydown: (event) => { if (event.key === 'Enter' && event.target === bubble) go(ticket.id) } })
-        bubble.setAttribute('role', 'button')
-      } else nodes[nodes.push(el('div', 'row agent')) - 1].append(card(ticket))
-      // The steps of its agents that wait for the person's word are answered right here.
-      if (!view) row.append(...ticketPermits(ticket))
+    for (const entry of lines) {
+      if (entry.kind === 'unhandled') {
+        nodes.push(el('div', 'note', '这条消息没有被处理。助手暂时不可用，请稍后再发一次。'))
+        continue
+      }
+      const task = state.tickets.get(entry.ticket)
+      const row = el('div', 'row agent'), said = el('div', `said${entry.id === pointed ? ' shown' : ''}`)
+      row.dataset.line = entry.id
+      said.dataset.id = entry.id
+      const bubble = el('div', 'bubble md', markdown(entry.text))
+      if (task && !question) bubble.prepend(conversationLink(task))
+      said.append(bubble)
+      row.append(said)
+      if (entry.files?.length) row.append(artifactCard(deliveries(entry.files), preview, sizeText))
+      if (task && attention.get(task.id) === entry.id) {
+        said.classList.add('clarify')
+        bubble.prepend(el('strong', '', '等你确认 · ' + escape(task.title)))
+        const respond = el('button', '', '回答这个问题')
+        respond.onclick = () => ask({ title: task.title, text: entry.text, draft: '', label: '发送回答', inputLabel: '你的回答',
+          run: async (text) => {
+            if (!text) throw new Error('请填写回答')
+            if (state.tickets.get(task.id)?.question !== entry.text) throw new Error('这个问题已更新，请查看最新消息。')
+            await api('/api/messages', 'POST', { id: uuid(), text, ticket: task.id, inChat: true })
+          } })
+        const detail = el('button', 'open-question', '查看过程')
+        detail.onclick = () => go(task.id)
+        const actions = el('div', 'clarify-actions')
+        actions.append(respond, detail)
+        said.append(actions)
+      } else if (entry.purpose !== 'acknowledgement') {
+        const more = spreader(entry, bubble, LONG_RESULT)
+        if (more.length) { const foot = el('div', 'said-foot'); foot.append(...more); said.append(foot) }
+        row.append(replyActions(entry, task))
+      }
+      nodes.push(row)
     }
-    // What a task says after its acknowledgement leads with the message it is said to, which tells the lines of several tasks at work apart.
-    if (ticket && entry.purpose !== 'acknowledgement') bubble.prepend(quoted(byId.get(entry.replyTo), ticket))
-    // What a worker reports is told as it wrote it, however long: a very long one is shown by its beginning.
-    if (entry.kind === 'agent' && entry.purpose !== 'acknowledgement') {
-      const more = spreader(entry, bubble, LONG_RESULT)
-      if (more.length) { const foot = el('div', 'said-foot'); foot.append(...more); said.append(foot) }
-    }
+  }
+  for (const { text, follow } of state.pending) {
+    const row = el('div', 'row user pending', `<div class="bubble">${userMessage(text)}</div>`)
+    if (state.tickets.has(follow)) row.prepend(followLink(state.tickets.get(follow)))
     nodes.push(row)
   }
-  for (const { text } of state.pending) nodes.push(el('div', 'row user pending', `<div class="bubble">${escape(text)}</div>`))
   return nodes
 }
-function render() {
+const newReplies = new Set()
+const replyJump = Object.assign(el('button', 'reply-jump'), { type: 'button', hidden: true })
+$('composer').append(replyJump)
+const lineAt = id => timeline.querySelector(`[data-line="${CSS.escape(id)}"]`)
+function showNewReplies() {
+  if (scope || view) { replyJump.hidden = true; return }
+  const bounds = scroller.getBoundingClientRect()
+  for (const id of newReplies) {
+    const rect = lineAt(id)?.getBoundingClientRect()
+    if (!rect || (rect.top >= bounds.top && rect.top < bounds.bottom - 32)) newReplies.delete(id)
+  }
+  replyJump.hidden = !newReplies.size
+  if (newReplies.size) replyJump.textContent = `${newReplies.size} 条新回复 · 查看`
+}
+replyJump.onclick = () => {
+  const id = newReplies.values().next().value
+  if (!id) return
+  const row = lineAt(id)
+  row?.scrollIntoView({ block: 'center' })
+  row?.animate([{ opacity: .4 }, { opacity: 1 }], { duration: 500 })
+  newReplies.delete(id)
+  showNewReplies()
+}
+function render(paging = false) {
   const stick = near(scroller)
+  const edge = scroller.getBoundingClientRect().top
+  const anchor = !paging && !view && !stick && [...timeline.querySelectorAll('[data-line]')].find(node => node.getBoundingClientRect().bottom > edge)
+  const top = anchor && anchor.getBoundingClientRect().top
   // A conversation of the person's own is theirs to remove.
   const retry = $('memory-retry'), issue = state.tickets.get(view)?.memoryIssue
   $('memory-review').hidden = !!issue || !state.tickets.get(view)?.memoryProposal
@@ -637,25 +925,34 @@ function render() {
   timeline.classList.toggle('group', !!project)
   const empty = $('empty')
   // An empty chat says what it is for: the assistant's own, or a project's once it was read.
-  empty.hidden = nodes.length > 0 || (!!project && !team.data)
-  const about = project ? '把研究任务告诉负责人，它会直接开始：按需要组建团队、把问题拆开分派给成员、核对他们的结果。谁在做什么、各自的结论都在这个群里；只有到了上限，或者有必须由你决定的事，它才会停下来问你。' : ''
+  empty.hidden = nodes.length > 0 || (!!project && !team.data) || (!scope && [...state.tickets.values()].some((ticket) => ticket.asks?.length))
+  const about = project ? '把研究问题发给团队。随时展开研究树，查看进展和依据。' : ''
   empty.querySelector('h1').textContent = project ? project.name : BEGINNING
   Object.assign(empty.querySelector('p'), { textContent: about, hidden: !about })
   timeline.replaceChildren(empty, ...nodes)
+  updateGuide(!scope && !view)
   settle(!view && !scope && !empty.hidden)
   // Who the chat is with is at work: the assistant. Who of a project's team is at work stands under its chat by name.
   $('typing').hidden = !!project || !state.activity.get('router')?.working
   renderMembers()
   renderLive()
-  // How many are at work, on the buttons that list them: the tasks on the robot, the projects on theirs.
-  const open = [...state.tickets.values()].filter((ticket) => ticket.working || ['working', 'working/queued', 'person/answer'].includes(ticket.state)).length
+  const focus = $('focus-title')
+  focus.hidden = !view || !!scope
+  focus.textContent = view === NEW ? '单独讨论' : state.tickets.get(view)?.title ?? ''
+  updateRail()
+  const open = [...state.tickets.values()].filter((ticket) => ticket.asks?.length || ticket.working || ['working', 'working/queued', 'person/answer'].includes(ticket.state)).length
   for (const [id, count] of [['tasks-count', open], ['projects-count', [...state.projects.values()].filter((each) => each.working).length]]) Object.assign($(id), { hidden: !count, textContent: String(count) })
   renderSessions()
   if (panel === 'projects') renderBoard()
   renderTree()
-  if (view) return renderTalk()
+  if (view) renderTalk()
+  if (pendingPermit && !pendingPermit.request.isConnected) pendingPermit.node.close()
+  for (const [key, request] of permits) if (!request.isConnected) permits.delete(key)
+  if (view) { replyJump.hidden = true; return }
   if (stick) scroller.scrollTop = scroller.scrollHeight
+  else if (anchor) scroller.scrollTop += (lineAt(anchor.dataset.line)?.getBoundingClientRect().top ?? top) - top
   $('jump').hidden = stick
+  showNewReplies()
 }
 
 /** What the chat with the assistant says before anything was said in it, as the page came. */
@@ -665,23 +962,38 @@ const BEGINNING = $('empty').querySelector('h1').textContent
  * assistant, and below what was said otherwise. With the first message it glides down from the middle.
  */
 function settle(blank) {
+  const agent = whose()
+  $('composer').hidden = !!agent && (agent.startsWith('@') || !!team.data?.archived.includes(agent) || !!face(agent).once)
   const talk = $('talk'), box = $('composer'), began = !blank && !view && !scope && talk.classList.contains('blank'), from = box.getBoundingClientRect().top
   talk.classList.toggle('blank', blank)
-  if (began) box.animate([{ transform: `translateY(${from - box.getBoundingClientRect().top}px)` }, { transform: 'none' }], { duration: 280, easing: 'cubic-bezier(.2, .7, .2, 1)' })
+  if (blank) showSilk(talk)
+  if (began && !matchMedia('(prefers-reduced-motion: reduce)').matches) box.animate([{ transform: `translateY(${from - box.getBoundingClientRect().top}px)` }, { transform: 'none' }], { duration: 280, easing: 'cubic-bezier(.2, .7, .2, 1)' })
 }
-/** The tasks' conversations, in the list beside the rail: each by its title alone, the one that last moved first, the one shown marked. Above them the way to a new one. */
+function updateRail() {
+  const home = !view && !scope && !panel
+  $('turn-guide').inert = panel === 'projects' || panel === 'machines'
+  $('to-router').title = home ? 'ScienceLab · 近期工作' : '回到 ScienceLab 主对话'
+  $('to-router').classList.toggle('on', !scope && !['projects', 'machines'].includes(panel))
+  document.querySelector('[data-panel="projects"]').classList.toggle('on', panel === 'projects' || (!!scope && panel !== 'machines'))
+}
+function recent(open) {
+  $('recent').hidden = !open
+  $('to-router').setAttribute('aria-expanded', String(open))
+  if (open) renderSessions()
+}
 function renderSessions() {
-  $('new-session').classList.toggle('on', view === NEW)
-  const rows = [...state.tickets.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((ticket) => ({ id: ticket.id, title: ticket.title, on: ticket.id === view }))
-  // Drawn only when it changed: a row is not taken from under the pointer by what the agents do meanwhile.
+  if ($('recent').hidden) return
+  const rows = [...state.tickets.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((ticket) => {
+    const [status, tone] = ticket.asks?.length ? ['待授权', 'warn'] : awaits(ticket) ? ['等待设备', 'warn'] : STATES[ticket.state] ?? [ticket.state, '']
+    return { id: ticket.id, title: ticket.title, status, tone, unread: unread(ticket) }
+  })
   const now = JSON.stringify(rows)
   if (now === renderSessions.shown) return
   renderSessions.shown = now
   $('sessions').replaceChildren(...(rows.length ? rows.map((row) => {
-    const button = el('button', `side-row ${row.on ? 'on' : ''}`, `<span>${escape(row.title)}</span>`)
-    // The list goes once something is picked from it, and is back the next time the pointer comes.
-    return Object.assign(button, { type: 'button', title: row.title, onclick: () => { button.closest('.nav').classList.add('shut'); go(row.id) } })
-  }) : [el('p', '', '还没有会话')]))
+    const button = el('button', 'side-row', `${row.unread ? '<i class="new-update" aria-label="会话有新进展"></i>' : ''}<span>${escape(row.title)}</span><small class="chip ${row.tone}">${escape(row.status)}</small>`)
+    return Object.assign(button, { type: 'button', title: row.title, onclick: () => go(row.id) })
+  }) : [el('p', '', '还没有需要跟进的工作')]))
 }
 /** How long ago something was, in words. */
 function ago(at) {
@@ -695,36 +1007,32 @@ function ago(at) {
 const board = { query: '' }
 /** Draws the cards: the project that last moved first, and of those the person looks for only the ones whose name has it. */
 function renderBoard() {
-  const query = board.query.trim().toLowerCase()
-  const rows = [...state.projects.values()].sort((a, b) => b.movedAt.localeCompare(a.movedAt))
-    .map((project) => ({ id: project.id, name: project.name, places: ['cloud', ...project.machines].map(placeTitle).join(' + '), moved: ago(project.movedAt), working: project.working }))
-    .filter((row) => !query || row.name.toLowerCase().includes(query))
-  // Drawn only when it changed: a card is not taken from under the pointer by what the agents do meanwhile.
-  const now = JSON.stringify([query, rows])
-  if (now === renderBoard.shown) return
-  renderBoard.shown = now
-  const add = el('button', 'board-card add', `<span class="board-plus">${MARKS.plus}</span><b>创建项目</b><span>让每一次探索，都成为可累积、可复用的科研资产</span>`)
-  Object.assign(add, { type: 'button', onclick: newProject })
-  $('project-cards').replaceChildren(add, ...rows.map((row) => {
-    const card = el('button', 'board-card', `<span class="board-name">${MARKS.folder}<b>${escape(row.name)}</b>${row.working ? '<span class="chip run">进行中</span>' : ''}</span>`
-      + `<span class="board-foot"><span>${ICONS.device}${escape(row.places)}</span><i></i><span>${MARKS.clock}${row.moved}更新</span></span>`)
-    return Object.assign(card, { type: 'button', title: row.name, onclick: () => go(undefined, row.id) })
-  }), ...(query && !rows.length ? [el('p', 'board-none', '没有找到匹配的项目')] : []))
+  projectCards([...state.projects.values()], board.query, {
+    create: newProject, open: id => go(undefined, id),
+    place: placeTitle, ago, flat, folder: MARKS.folder,
+  })
 }
 $('project-search').oninput = (event) => { board.query = event.target.value; renderBoard() }
-// The list beside the robot, which went once something was picked from it, is back the next time the pointer comes.
-document.querySelector('.nav').addEventListener('pointerleave', (event) => event.currentTarget.classList.remove('shut'))
 // The panels beside the chat, and the pages in its place: one is open at a time, and each is drawn when it opens.
 const PANELS = { account: loadAccount, projects: renderBoard, machines: loadMachines, preview: () => loadPreview(), project: () => loadProject() }
 let panel
 function show(name) {
   // A panel takes its width from what is beside it: what was read to its end stays at its end.
   const box = view ? session : scroller, end = near(box)
+  if (panel === 'preview' && name !== 'preview') {
+    $('preview').replaceChildren()
+    if (!name && made.opener?.isConnected) made.opener.focus({ preventScroll: true })
+    made.opener = undefined
+    made.files = []
+  }
   panel = name
+  $('tree-tip').hidden = true
+  recent(false)
   for (const key of Object.keys(PANELS)) {
     $(`panel-${key}`).hidden = key !== name
     document.querySelector(`[data-panel="${key}"]`)?.classList.toggle('on', key === name)
   }
+  updateRail()
   if (end) box.scrollTop = box.scrollHeight
   if (name) void PANELS[name]()
 }
@@ -756,13 +1064,14 @@ function take(entry) {
   state.last = Math.max(state.last, entry.seq)
   // A line that was taken out of the chat, here or from another browser: it is no longer shown.
   if (entry.kind === 'gone') {
+    newReplies.delete(entry.id)
     for (const [seq, line] of state.entries) if (line.id === entry.id) state.entries.delete(seq)
     return
   }
   state.entries.set(entry.seq, entry)
   state.first = Math.min(state.first ?? entry.seq, entry.seq)
   if (entry.kind === 'user') {
-    const at = state.pending.findIndex((message) => message.text === entry.text)
+    const at = state.pending.findIndex((message) => message.text === entry.text && message.follow === entry.ticket)
     if (at >= 0) state.pending.splice(at, 1)
   }
 }
@@ -791,10 +1100,14 @@ async function send(text) {
   const here = view, project = scope, member = whose(), named = project && !member ? addressed(text) : undefined
   const to = project ? member ?? named?.to ?? LEAD : undefined, ticket = project || here === NEW ? undefined : here
   // The message takes along what was added, and to the assistant the machine chosen: the menu's 添加 is empty for the next one.
-  const { machine, files } = more, sending = { text: named?.text ?? text, files, ...(to && to !== LEAD ? { to } : {}) }
+  const { machine, files, follow } = more
+  const citation = project && !here ? projectQuote : undefined
+  if (citation) setProjectQuote()
+  const sending = { text: (named?.text ?? text) + (citation ? '\n\n' + citation : ''), files, follow, ...(to && (to !== LEAD || named) ? { to } : {}) }
   // It shows at once as one on its way, where it was written: in a chat until the chat has it, in a conversation until the service does.
   const list = here ? transcript.sending : project ? team.sending : state.pending
   more.files = []
+  more.follow = undefined
   renderMore()
   list.push(sending)
   const box = here ? session : scroller
@@ -808,7 +1121,7 @@ async function send(text) {
     if (lost) throw new Error(`“${lost.name}”没有传上去${lost.failed ? `（${lost.failed}）` : ''}`)
     const message = { id: uuid(), text: sending.text, ...(files.length ? { files: files.map((file) => file.id) } : {}) }
     const sent = project ? await api(`/api/projects/${project}/messages`, 'POST', { ...message, ...(sending.to ? { to } : {}) })
-      : await api('/api/messages', 'POST', { ...message, ...(ticket ? { ticket } : { ...(here === NEW ? { session: true } : {}), ...(machine ? { machine } : {}) }) })
+      : await api('/api/messages', 'POST', { ...message, ...(follow ? { ticket: follow, inChat: true } : ticket ? { ticket } : { ...(here === NEW ? { session: true } : {}), ...(machine ? { machine } : {}) }) })
     for (const file of files) if (file.url) URL.revokeObjectURL(file.url)
     // The first message of a conversation began its task: the page goes on in that task's conversation, where the message waits for its worker.
     if (here === NEW && view === NEW) go(sent.ticket)
@@ -827,41 +1140,74 @@ async function send(text) {
     const kept = files.filter((file) => file.id)
     if (here === view && project === scope) {
       input.value = text
+      more.follow = follow
+      if (citation) setProjectQuote(citation)
       more.files = [...kept, ...more.files].slice(0, FILES)
       renderMore()
-      input.dispatchEvent(new Event('input'))
-    } else drafts.set(keyOf(here, project), { text, files: kept })
+    } else drafts.set(keyOf(here, project), { text, files: kept, follow, citation })
   }
   render()
 }
-/** Whom of the shown project's team a message is for that begins with an @ and a member's name: the member, and the message without the name. Nothing for a message to the lead, which is one without a name, or with one of no member. */
-function addressed(text) {
-  const to = (team.data?.members ?? []).map((member) => member.name).filter((name) => text.startsWith(`@${name}`)).sort((a, b) => b.length - a.length)[0]
-  const rest = to && /^[\s,，:：]+([\s\S]*)$/.exec(text.slice(to.length + 1))?.[1].trim()
-  return rest ? { to, text: rest } : undefined
+// A member may also be called 负责人. A slash cannot occur in a member name.
+function mentionName(name) {
+  const lead = face(LEAD).name
+  return name === LEAD ? lead : name === lead ? lead + '/成员' : name
 }
-/** Begins a message to a member of the project's team. */
-function mention(name) {
-  input.value = `@${name} ${input.value.replace(/^@\S*\s*/, '')}`
-  input.dispatchEvent(new Event('input'))
+function recipients() {
+  return [{ name: LEAD, brief: '统筹项目与团队' }, ...(team.data?.members ?? [])]
+}
+/** Only a leading mention addresses the message. Keep the recipient out of the request text. */
+function addressed(text) {
+  if (!text.startsWith('@')) return
+  const match = recipients().map(({ name }) => ({ to: name, prefix: '@' + mentionName(name) }))
+    .filter(({ prefix }) => text.startsWith(prefix) && (text.length === prefix.length || /[\s,，:：]/.test(text[prefix.length])))
+    .sort((a, b) => b.prefix.length - a.prefix.length)[0]
+  if (match) return { to: match.to, text: text.slice(match.prefix.length).replace(/^[\s,，:：]+/, '').trim() }
+}
+// The reference travels as readable text only after the user sends the draft.
+let projectQuote
+function setProjectQuote(text) {
+  projectQuote = text
+  const bar = $('project-quote')
+  bar.hidden = !text
+  bar.title = text || ''
+  bar.firstChild.textContent = bar.title.replace(/ · 成果 [a-f0-9]{32,}/, '')
+}
+function citeProject(source, excerpt = '') {
+  const text = flat(excerpt)
+  const clipped = Array.from(text).slice(0, 600).join('')
+  setProjectQuote(`引用「${source}」${text ? ' ' + clipped + (text !== clipped ? '…' : '') : ''}`)
   input.focus()
 }
-/** The members to pick from while a message in a project's chat is an @ and the beginning of a name; Tab or Enter takes the first. */
-function renderMention() {
-  const begun = scope && !view ? /^@(\S*)$/.exec(input.value)?.[1] : undefined
-  const members = begun === undefined ? [] : (team.data?.members ?? []).filter((member) => member.name.startsWith(begun))
-  $('mention').hidden = !members.length
-  $('mention').replaceChildren(...members.map((member, index) => Object.assign(el('button', index ? '' : 'on', `${avatar(face(member.name), true)}<span>${escape(member.name)}</span><i>${escape(member.brief.replace(/\s+/g, ' ').slice(0, 40))}</i>`),
+$('project-quote').lastChild.onclick = () => { setProjectQuote(); input.focus() }
+function mention(name) {
+  const prefix = `@${mentionName(name)} `
+  input.value = prefix + (addressed(input.value)?.text ?? input.value.replace(/^@\S*\s*$/, ''))
+  renderMention()
+  input.focus()
+}
+function renderMention(all = false) {
+  const begun = scope && !view ? all ? '' : /^@(\S*)$/.exec(input.value)?.[1] : undefined
+  const members = begun === undefined ? [] : recipients().filter(m => !m.once && !m.unavailable && mentionName(m.name).startsWith(begun))
+  const menu = $('mention')
+  menu.hidden = !all && !members.length
+  $('project-at').setAttribute('aria-expanded', String(!menu.hidden))
+  menu.replaceChildren(...members.map((member, index) => Object.assign(el('button', index ? '' : 'on', `${avatar(face(member.name), true)}<span>${escape(mentionName(member.name))}</span><i>${escape(member.brief.replace(/\s+/g, ' ').slice(0, 40))}</i>`),
     { type: 'button', onclick: () => mention(member.name) })))
+  if (all) menu.append(studyLink('管理团队', () => { dismissMention(); researchView('team') }))
   return members[0]?.name
 }
-input.addEventListener('input', renderMention)
-input.addEventListener('keydown', (event) => {
-  const first = (event.key === 'Tab' || event.key === 'Enter') && !event.isComposing && renderMention()
-  if (!first) return
-  event.preventDefault()
-  event.stopImmediatePropagation()
-  mention(first)
+$('project-at').onclick = () => {
+  if ($('mention').hidden) renderMention(true)
+  else dismissMention()
+}
+function dismissMention() {
+  $('mention').hidden = true
+  $('project-at').setAttribute('aria-expanded', 'false')
+}
+document.addEventListener('pointerdown', e => { if (!e.target.closest('#mention,#project-at,#input')) dismissMention() })
+$('composer').addEventListener('keydown', e => {
+  if (e.key === 'Escape' && !$('mention').hidden) { dismissMention(); input.focus() }
 })
 function problem(text) {
   $('status').textContent = text ?? ''
@@ -870,18 +1216,23 @@ function problem(text) {
 
 function listen() {
   const events = new EventSource(`/api/events?after=${state.last}`)
-  events.addEventListener('entry', (event) => { take(JSON.parse(event.data)); render() })
+  events.addEventListener('entry', (event) => {
+    const entry = JSON.parse(event.data)
+    if (entry.purpose === 'reply' && entry.seq > state.last && (!view || view !== entry.ticket)) newReplies.add(entry.id)
+    take(entry)
+    render()
+  })
   events.addEventListener('tickets', (event) => {
     const had = state.tickets.has(view)
     state.tickets = new Map(JSON.parse(event.data).map((ticket) => [ticket.id, ticket]))
     state.known = true
+    if (more.follow) renderMore()
     // A task that was removed, here or from another browser, leaves no conversation to show.
     if (had && !state.tickets.has(view)) return go()
     render()
-    // What a look at a machine found changes with the tickets.
-    if (panel === 'machines') void loadMachines()
     if (had) void loadTranscript('after')
   })
+  events.addEventListener('machines', () => { void loadMachines() })
   events.addEventListener('projects', (event) => {
     state.projects = new Map(JSON.parse(event.data).map((project) => [project.id, project]))
     // A project that was removed, here or from another browser, leaves nothing to show.
@@ -919,9 +1270,8 @@ function listen() {
 /** Reads what was said before the earliest line read of the chat shown, the assistant's or a project's, and stays where the person reads. */
 async function older() {
   const first = scope ? Math.min(...team.lines.keys()) : state.first, id = scope
-  if (!Number.isFinite(first) || (scope ? team.whole : state.whole) || older.busy) return
+  if (view || !Number.isFinite(first) || (scope ? team.whole : state.whole) || older.busy) return
   older.busy = true
-  const height = scroller.scrollHeight
   try {
     if (!id) await page(first)
     else {
@@ -931,82 +1281,56 @@ async function older() {
   } catch (error) {
     problem(error.message)
   }
-  render()
-  scroller.scrollTop += scroller.scrollHeight - height
   older.busy = false
+  if (view || id !== scope) return
+  const height = scroller.scrollHeight
+  render(true)
+  scroller.scrollTop += scroller.scrollHeight - height
 }
 
-/** A box to write in: it grows with what is written, Enter sends, and what is sent is given to `send`. */
-function composer(form, box, send) {
-  const button = form.querySelector('button[type=submit]')
-  box.addEventListener('input', () => {
-    box.style.height = 'auto'
-    // Its lines are a fraction of a pixel taller than the height it reports: it scrolls only once it is as tall as it gets.
-    box.style.overflowY = box.scrollHeight > 180 ? 'auto' : 'hidden'
-    box.style.height = `${Math.min(box.scrollHeight, 180)}px`
-    button.disabled = !box.value.trim()
-  })
-  box.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
-      event.preventDefault()
-      form.requestSubmit()
-    }
-  })
-  form.addEventListener('submit', (event) => {
-    event.preventDefault()
-    const text = box.value.trim()
-    if (!text) return
-    box.value = ''
-    box.dispatchEvent(new Event('input'))
-    void send(text)
-  })
+function inputChanged() {
+  $('input').toggleAttribute('data-empty', !input.value)
+  $('send').disabled = !input.value.trim()
+  renderMention()
+  if (!$('more-menu').hidden) openMore(false)
 }
-composer($('composer'), input, send)
+// Pick a project member before sending. Leave composing keys and Shift+Enter to the editor.
+$('input').addEventListener('keydown', event => {
+  if (event.isComposing || event.keyCode === 229 || (event.key !== 'Tab' && event.key !== 'Enter')) return
+  const first = renderMention()
+  if (!first && (event.key !== 'Enter' || event.shiftKey)) return
+  event.preventDefault()
+  event.stopPropagation()
+  if (first) mention(first)
+  else $('composer').requestSubmit()
+}, true)
+$('composer').addEventListener('submit', event => {
+  event.preventDefault()
+  const text = input.value.trim()
+  if (!text) return
+  if (scope && !view && addressed(text)?.text === '') {
+    problem('请在成员名后输入消息。')
+    return
+  }
+  input.value = ''
+  void send(text)
+})
 scroller.addEventListener('scroll', () => {
   $('jump').hidden = near(scroller)
+  if (newReplies.size) showNewReplies()
   if (scroller.scrollTop < 40) void older()
 })
-session.addEventListener('scroll', () => { $('jump').hidden = near(session) })
+session.addEventListener('scroll', () => {
+  $('jump').hidden = near(session)
+  if (near(session) && state.tickets.has(view)) markRead(state.tickets.get(view))
+})
 $('jump').onclick = () => { const box = view ? session : scroller; box.scrollTop = box.scrollHeight }
 
-// The person's devices: the machines their agents work on. On the left of their page is what there is: adding one, the ones that are in and
-// the ones on their way in. On the right is what is chosen: the steps of adding a device, which one that is not settled yet is still on, or what
-// is known of a machine.
-// `system` is the kind of machine the one being added is: it only chooses what the person is shown to do there. `editor` is what the person
-// settles of a device and has not saved. `access` is what agents write on the devices without asking: the one switch for all of them, and each device's own.
-const KINDS = { darwin: 'macOS', windows: 'Windows', linux: 'Linux' }
-const machines = { devices: [], systems: [], cloud: false, notes: new Map(), chosen: undefined, limits: { requirements: 4000, folders: 50, note: 200 }, editor: undefined, access: { auto: false, devices: {} },
-  system: sessionStorage.getItem('superpi.system') ?? (/Windows/i.test(navigator.userAgent) ? 'windows' : /Mac/i.test(navigator.userAgent) ? 'darwin' : 'linux') }
-const machine = (path, method = 'POST', body) => api(`/api/machines${path}`, method, body)
-const SYSTEMS = { 'linux-x64': 'Linux x64', 'linux-arm64': 'Linux ARM64', 'darwin-arm64': 'macOS（Apple 芯片）', 'darwin-x64': 'macOS（Intel）', 'windows-x64': 'Windows x64', 'windows-arm64': 'Windows ARM64' }
-const icon = (shape) => `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${shape}</svg>`
+// The page, the project picker and the composer share the server's list.
+let machines = { devices: [], cloud: false }
 const ICONS = {
   cloud: icon('<path d="M7 18a4 4 0 0 1-.6-7.96A6 6 0 0 1 18 9.6a4.2 4.2 0 0 1-.5 8.4z"/>'),
   device: icon('<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>'),
-}
-/** The machines as the service tells them. */
-function takeMachines(loaded) {
-  Object.assign(machines, { devices: loaded.devices ?? [], systems: loaded.systems ?? [], cloud: !!loaded.cloud, limits: loaded.limits ?? machines.limits, access: loaded.access ?? { auto: false, devices: {} } })
-}
-/** Does something to a machine, then shows them all again. What it has to say takes the place of the machine's note; what is refused is the note. */
-async function attempt(name, run) {
-  machines.notes.delete(name)
-  try { await run() } catch (error) { machines.notes.set(name, { text: error.message, bad: true }) }
-  // What was done shows, also where it left everything as it was.
-  delete $('device-info').dataset.shown
-  await loadMachines()
-}
-const action = (name, text, run) => {
-  const button = el('button', '', text)
-  button.onclick = () => { button.disabled = true; void attempt(name, run) }
-  return button
-}
-const test = async (name) => { const { info } = await machine(`/${name}/test`); machines.notes.set(name, { text: `连接正常：${info.platform} ${info.arch}，主目录 ${info.home}` }) }
-function choose(name) {
-  machines.chosen = name
-  machines.editor = undefined
-  renderMachines()
-  void loadMachines()
 }
 /** A machine as the person reads it: the cloud's by what it is, theirs by the name they gave it. */
 const placeTitle = (name) => (name === 'cloud' ? '云端环境' : name)
@@ -1022,99 +1346,6 @@ const everyMachine = () => [
 /** What an agent that looked at the machine says it is, in a line; nothing before one looked. */
 const aboutLine = (item) => item?.found?.split('\n').find((line) => line.trim())
 
-// A machine becomes a device by what it takes from an address the service makes for it: the address carries a code that binds the first
-// machine that comes with it, within a day. It is asked for once and kept for this tab; the one before stops working as another is made.
-const offerKey = (name) => `superpi.install.${name}`
-async function offer(name, anew = false) {
-  if (anew || !sessionStorage.getItem(offerKey(name))) sessionStorage.setItem(offerKey(name), (await api(`/api/devices/${name}/offer`, 'POST')).install)
-  return sessionStorage.getItem(offerKey(name))
-}
-/** The kinds of machine, to choose one of. */
-function kinds(chosen, turn) {
-  return Object.entries(KINDS).map(([kind, title]) => {
-    const button = Object.assign(el('button', kind === chosen ? 'on' : '', title), { type: 'button', onclick: () => turn(kind) })
-    button.setAttribute('role', 'radio')
-    button.setAttribute('aria-checked', String(kind === chosen))
-    return button
-  })
-}
-function setSystem(kind) {
-  machines.system = kind
-  sessionStorage.setItem('superpi.system', kind)
-  renderMachines()
-}
-/** A button that puts a text on the clipboard, and says so for a moment. */
-function copier(text, label) {
-  const button = Object.assign(el('button', '', label), { type: 'button' })
-  button.onclick = async () => {
-    await copy(text)
-    button.textContent = '已复制'
-    setTimeout(() => { button.textContent = label }, 1600)
-  }
-  return button
-}
-/** What the person does on a machine of a kind for it to become the device: one line in its terminal, or on Windows a package to unpack. */
-function installBox(install, kind) {
-  const box = el('div', 'install')
-  if (kind === 'windows') {
-    const line = `irm ${install}/install.ps1 | iex`, command = el('div', 'command', `<code>${escape(line)}</code>`)
-    command.append(copier(line, '复制'))
-    const acts = el('div', 'acts'), link = Object.assign(el('a', 'primary', '下载备用安装包 (.zip)'), { href: `${install}/windows.zip` })
-    acts.append(link, copier(link.href, '复制下载链接'))
-    box.append(el('p', '', '在那台 Windows 电脑上打开 PowerShell，粘贴下面这一行并回车：'), command,
-      el('p', 'hint-text', '或者下载安装包，解压后双击里面的 install.cmd：'), acts,
-      el('p', 'hint-text', '那台电脑要先装好 Git for Windows：命令通过它的 Git Bash 执行。'))
-  } else {
-    const line = `curl -fsSL ${install} | sh`, command = el('div', 'command', `<code>${escape(line)}</code>`)
-    command.append(copier(line, '复制'))
-    const hint = el('p', 'hint-text', kind === 'darwin' ? '不需要管理员密码。第一次运行时 macOS 会询问是否允许 superpi-device 访问本地网络，请点“允许”。' : '不需要 sudo：装在当前用户下，开机后自己启动。那台电脑没有 curl 的话，')
-    // A Linux machine may come without curl: the same is taken with wget.
-    if (kind === 'linux') hint.append(Object.assign(copier(`wget -qO- ${install} | sh`, '复制 wget 的写法'), { className: 'link' }))
-    box.append(el('p', '', kind === 'darwin' ? '在那台 Mac 上打开“终端”（按 ⌘ 和空格，输入“终端”），粘贴下面这一行并回车：' : '在那台电脑上打开终端，粘贴下面这一行并回车：'), command, hint)
-  }
-  box.append(el('p', 'hint-text', `只能用在一台电脑上，24 小时内有效。装好后连接程序在后台运行，自己连到这里，不需要开放端口。`))
-  return box
-}
-/** The second step of adding a device: what to do on the machine, while it is waited for. */
-function renderInstall(device) {
-  const box = $('device-install'), install = device && !device.bound ? sessionStorage.getItem(offerKey(device.name)) : undefined, note = machines.notes.get(device?.name)
-  // What is shown stays as it is while nothing of it changed: the line can be selected while the device is waited for.
-  const key = JSON.stringify([device?.name, device?.bound, machines.system, install, note])
-  if (box.dataset.key === key) return
-  box.dataset.key = key
-  if (!device) return box.replaceChildren(el('p', '', '起好名字后，这里给出一行安装命令：在那台电脑上运行一次，它就装好并自己连上来。'))
-  if (device.bound) {
-    sessionStorage.removeItem(offerKey(device.name))
-    return box.replaceChildren(el('p', '', `已经连上：${escape([device.host, SYSTEMS[device.system] ?? device.system].filter(Boolean).join(' · '))}`))
-  }
-  const seg = el('div', 'seg')
-  seg.setAttribute('role', 'radiogroup')
-  seg.setAttribute('aria-label', '那台电脑的系统')
-  seg.append(...kinds(machines.system, setSystem))
-  const again = el('div', 'acts')
-  if (install) again.append(el('span', 'live', `正在等待 ${escape(device.name)} 连上来…`), Object.assign(el('button', 'link', '命令失效了？重新生成'), { type: 'button', onclick: () => attempt(device.name, () => offer(device.name, true)) }))
-  else again.append(Object.assign(el('button', 'primary', '生成安装命令'), { type: 'button', onclick: () => attempt(device.name, () => offer(device.name)) }), el('span', 'hint-text', '安装命令只显示在生成它的页面里；重新生成后，之前的那一条失效。'))
-  box.replaceChildren(seg, ...(install ? [installBox(install, machines.system)] : []), again, ...(note ? [el('div', `task-question ${note.bad ? 'bad' : ''}`, escape(note.text))] : []))
-}
-/** Shows what to do on a device's machine for it to be installed anew: with a new address, which ends the one before. */
-async function reinstall(item) {
-  const install = await offer(item.name, true)
-  const over = el('div', 'peek'), box = el('div', 'peek-box ask')
-  box.innerHTML = `<header><b>重新安装 ${escape(item.name)}</b><button type="button" aria-label="关闭">×</button></header><div class="ask-body"><p>在这台电脑上再装一次：换了系统、连接程序坏了、或者要把这个名字换给另一台电脑时用。工作目录和设置都保留。</p></div>`
-  const close = () => { over.remove(); document.removeEventListener('keydown', key, true) }
-  const key = (event) => { if (event.key === 'Escape') { event.stopPropagation(); close() } }
-  let kind = item.system?.split('-')[0] ?? machines.system
-  const seg = el('div', 'seg'), body = box.querySelector('.ask-body'), slot = el('div')
-  const draw = () => { seg.replaceChildren(...kinds(kind, (next) => { kind = next; draw() })); slot.replaceChildren(installBox(install, kind)) }
-  draw()
-  body.append(seg, slot)
-  box.querySelector('header button').onclick = close
-  over.onclick = (event) => { if (event.target === over) close() }
-  document.addEventListener('keydown', key, true)
-  over.append(box)
-  document.body.append(over)
-}
-
 /**
  * Lets the person choose a folder of a device among those the machine has: the machine is asked for each folder they open. They go up and
  * in, write a path, or make a folder where they are.
@@ -1123,7 +1354,7 @@ async function reinstall(item) {
 function pickFolder(item, { title, start }) {
   const { promise, resolve } = Promise.withResolvers()
   const windows = item.system?.startsWith('windows'), sep = windows ? '\\' : '/'
-  const over = el('div', 'peek'), box = el('div', 'peek-box picker')
+  const over = el('dialog', 'peek'), box = el('div', 'peek-box picker')
   box.innerHTML = `<header><b>${escape(title)}</b><em>${escape(item.name)}</em><button type="button" aria-label="关闭">×</button></header>`
     + `<div class="picker-bar"><button type="button" title="上一级" aria-label="上一级">${MARKS.up}</button><button type="button" title="主目录" aria-label="主目录">${MARKS.home}</button>`
     + `<input name="path" autocomplete="off" spellcheck="false" aria-label="路径" placeholder="这台电脑上的完整路径，回车打开"></div>`
@@ -1132,8 +1363,8 @@ function pickFolder(item, { title, start }) {
   const field = box.querySelector('.picker-bar input'), [shut, up, home, make, cancel, pick] = box.querySelectorAll('button'), list = box.querySelector('.picker-list'), error = box.querySelector('.machine-error')
   // The folder that is open, as the machine told it; `asked` counts what was asked, for the answer to the last to be the one shown.
   let at, asked = 0
-  const close = (chosen) => { over.remove(); document.removeEventListener('keydown', key, true); resolve(chosen) }
-  const key = (event) => { if (event.key === 'Escape') { event.stopPropagation(); close() } }
+  const close = (chosen) => { over.close(); over.remove(); resolve(chosen) }
+  over.oncancel = (event) => { event.preventDefault(); close() }
   const fail = (text) => { error.textContent = text ?? ''; error.hidden = !text }
   const draw = () => {
     field.value = at.path
@@ -1145,10 +1376,11 @@ function pickFolder(item, { title, start }) {
     list.scrollTop = 0
   }
   /** Opens a folder of the machine; one it does not open leaves the one before open, and says why. */
-  const open = async (path, run = () => machine(`/${item.name}/folders${path ? `?path=${encodeURIComponent(path)}` : ''}`, 'GET')) => {
+  const open = async (path, run = () => api(`/api/machines/${item.name}/folders${path ? `?path=${encodeURIComponent(path)}` : ''}`, 'GET')) => {
     const mine = ++asked
     fail()
     box.classList.add('busy')
+    pick.disabled = true
     try {
       const told = await run()
       if (mine !== asked) return false
@@ -1161,7 +1393,7 @@ function pickFolder(item, { title, start }) {
       if (!at) list.replaceChildren()
       return false
     } finally {
-      if (mine === asked) box.classList.remove('busy')
+      if (mine === asked) { box.classList.remove('busy'); pick.disabled = !at }
     }
   }
   up.onclick = () => at?.parent && open(at.parent)
@@ -1171,7 +1403,7 @@ function pickFolder(item, { title, start }) {
   make.onclick = () => {
     if (!at || list.querySelector('form')) return list.querySelector('input')?.focus()
     const form = el('form', 'picker-row new', `${MARKS.folder}<input name="name" placeholder="新文件夹的名字" maxlength="80" autocomplete="off" required><button type="submit">创建</button>`)
-    form.onsubmit = (event) => { event.preventDefault(); void open(undefined, () => machine(`/${item.name}/folders`, 'POST', { within: at.path, name: form.elements.name.value.trim() })) }
+    form.onsubmit = (event) => { event.preventDefault(); void open(undefined, () => api(`/api/machines/${item.name}/folders`, 'POST', { within: at.path, name: form.elements.name.value.trim() })) }
     list.prepend(form)
     list.scrollTop = 0
     form.elements.name.focus()
@@ -1184,176 +1416,30 @@ function pickFolder(item, { title, start }) {
   pick.disabled = true
   shut.onclick = cancel.onclick = () => close()
   over.onclick = (event) => { if (event.target === over) close() }
-  document.addEventListener('keydown', key, true)
   over.append(box)
   document.body.append(over)
+  over.showModal()
   list.replaceChildren(el('div', 'none', '正在读取…'))
   // Where it starts is the folder there is now; one the machine does not have gives way to the home.
   void open(start).then((opened) => opened || !start || open())
   return promise
 }
 
-/**
- * What the person settles of a device: the folder work starts in, the other folders they point out there, each with what they say of it and
- * whether agents write in it without asking, and what they ask of whoever works there. `first` is the one of a device that just connected:
- * settling it ends its adding. What is written stays as it is while the machines are read again, and goes to the service as a whole.
- */
-function settingsEditor(item, first) {
-  const kept = machines.editor
-  if (kept?.name === item.name && kept.first === first && (first || kept.dirty || kept.node.contains(document.activeElement))) return kept.refresh(item)
-  const windows = item.system?.startsWith('windows'), sep = windows ? '\\' : '/'
-  const draft = { folder: item.folder ?? '', folders: (item.folders ?? []).map(({ path, note, write }) => ({ path, note, write })), requirements: item.requirements ?? '' }
-  const node = el('div', first ? 'settle' : 'settle about'), editor = { name: item.name, first, node, dirty: false, item }
-  const plain = (path) => (windows ? path.toLowerCase().replaceAll('/', '\\') : path).replace(/(.)[\\/]+$/, '$1')
-  const inside = (path, folder) => !!folder && (plain(path) === plain(folder) || plain(path).startsWith(plain(folder).endsWith(sep) ? plain(folder) : plain(folder) + sep))
-  /** The folder a row lies in where agents write anyway: the one work starts in, the system's own for a while, or another row that is free. */
-  const free = (row) => [draft.folder, ...(windows ? [] : ['/tmp']), ...draft.folders.filter((other) => other !== row && other.write).map((other) => other.path)].find((folder) => inside(row.path, folder))
-  const error = el('div', 'machine-error'), foot = el('div', 'settle-foot'), parts = el('div', 'settle-parts')
-  const fail = (text) => { error.textContent = text ?? ''; error.hidden = !text }
-  const touch = (redraw = true) => { editor.dirty = true; fail(); if (redraw) draw(); else foot.hidden = false }
-  const choosing = (text, run) => Object.assign(el('button', 'plain', text), { type: 'button', disabled: !editor.item.online, title: editor.item.online ? '' : '设备现在没有连接，连上后才能选它的文件夹', onclick: run })
-  const draw = () => {
-    const online = editor.item.online
-    const work = el('div', 'folder-row', `${MARKS.folder}<code>${escape(draft.folder)}</code>`)
-    work.append(choosing('更改', async () => {
-      const picked = await pickFolder(editor.item, { title: '选择工作目录', start: draft.folder })
-      if (!picked || picked === draft.folder) return
-      draft.folder = picked
-      draft.folders = draft.folders.filter((row) => plain(row.path) !== plain(picked))
-      touch()
-    }))
-    const rows = draft.folders.map((row) => {
-      const line = el('li'), head = el('div', 'folder-row', `${MARKS.folder}<code>${escape(row.path)}</code>`), within = free(row)
-      const write = el('label', 'write', '<span>可直接写</span>')
-      write.title = within ? `在 ${within} 里面，智能体本来就可以直接写` : row.write ? '智能体写这个目录不用问你' : '智能体要写这个目录时会先问你'
-      write.append(toggle(!!within || row.write, `${row.path} 可直接写`, (on) => { row.write = on; touch() }, !!within))
-      const note = Object.assign(el('input'), { value: row.note, maxLength: machines.limits.note, placeholder: '这里放着什么、要注意什么，例如：质谱原始数据，按日期分目录，只读不改', autocomplete: 'off' })
-      note.setAttribute('aria-label', `${row.path} 的说明`)
-      note.oninput = () => { row.note = note.value; touch(false) }
-      head.append(write, Object.assign(el('button', 'link', '移除'), { type: 'button', onclick: () => { draft.folders = draft.folders.filter((other) => other !== row); touch() } }))
-      line.append(head, note)
-      return line
-    })
-    const add = choosing(`${MARKS.plus}添加目录`, async () => {
-      const picked = await pickFolder(editor.item, { title: '添加一个目录', start: draft.folders.at(-1)?.path.replace(/[\\/][^\\/]+[\\/]?$/, '') || undefined })
-      if (!picked) return
-      if (plain(picked) === plain(draft.folder)) return fail('这就是工作目录，不用再指出')
-      if (draft.folders.some((row) => plain(row.path) === plain(picked))) return fail('这个目录已经在列表里了')
-      if (draft.folders.length >= machines.limits.folders) return fail(`一台设备最多指出 ${machines.limits.folders} 个目录`)
-      draft.folders.push({ path: picked, note: '', write: false })
-      touch()
-      node.querySelector('.folder-list li:last-child input')?.focus()
-    })
-    add.classList.add('add')
-    const asks = Object.assign(el('textarea'), { value: draft.requirements, maxLength: machines.limits.requirements, placeholder: '例如：\n不要启动采集软件\n原始数据只读不改\n计算用 conda 环境 ms' })
-    asks.setAttribute('aria-label', '你的要求')
-    asks.oninput = () => { draft.requirements = asks.value; touch(false) }
-    const list = el('ul', 'folder-list')
-    list.append(...rows)
-    parts.replaceChildren(
-      el('div', 'settle-label', '<b>工作目录</b><em>任务默认从这里开始，智能体在里面写文件不用问你</em>'), work,
-      ...(draft.folder !== (editor.item.folder ?? '') ? [el('p', 'hint-text', '更改工作目录不会搬动原来那个目录里的文件。')] : []),
-      el('div', 'settle-label', '<b>其他目录</b><em>这台电脑上还有哪些地方要让智能体知道。读取不受限制；要写，没打开“可直接写”的会先问你</em>'), list, add,
-      ...(online ? [] : [el('p', 'hint-text warn', '设备现在没有连接：连上后才能选它的文件夹。')]),
-      el('div', 'settle-label', '<b>你的要求</b><em>在这台电脑上工作的智能体都照这个做</em>'), asks)
-    const save = Object.assign(el('button', 'primary', first ? '完成' : '保存'), { type: 'button' })
-    save.onclick = async () => {
-      save.disabled = true
-      try {
-        const settled = await machine(`/${item.name}/settings`, 'PUT', { ...(draft.folder !== (editor.item.folder ?? '') ? { folder: draft.folder } : {}),
-          folders: draft.folders.map(({ path, note, write }) => ({ path, note: note.trim(), write })), requirements: draft.requirements })
-        machines.editor = undefined
-        machines.notes.delete(item.name)
-        takeMachines(settled)
-        renderMachines()
-      } catch (problem) {
-        fail(problem.message)
-        save.disabled = false
-      }
-    }
-    foot.replaceChildren(el('span', 'hint-text', first ? '完成后，智能体会到这台电脑上看一遍：什么配置、装了哪些软件、这些目录里各有什么。只看不改。' : '目录有变化时，智能体会到这台电脑上重新看一遍。'),
-      ...(first ? [] : [Object.assign(el('button', 'plain', '放弃修改'), { type: 'button', onclick: () => { machines.editor = undefined; renderMachines() } })]), save)
-    foot.hidden = !first && !editor.dirty
-  }
-  /** The machines were read again: what of the device changed meanwhile shows, unless the person is writing. */
-  editor.refresh = (now) => {
-    const changed = now.online !== editor.item.online
-    editor.item = now
-    if (changed && !node.contains(document.activeElement)) draw()
-    return node
-  }
-  fail()
-  if (!first) node.append(el('div', 'about-head', '<span>目录和要求</span>'))
-  node.append(parts, error, foot)
-  draw()
-  machines.editor = editor
-  return node
-}
 /** How the look at a machine by an agent stands, as the person reads it. */
 function looked(item) {
-  if (item.check?.working) return ['查看中…', 'run']
-  if (!item.found) return ['尚未查看', '']
-  return item.settledAt > item.foundAt ? ['目录改过，尚未重新查看', 'warn'] : ['已查看', 'ok']
-}
-/**
- * What an agent found when it looked at a machine of the person's: what it is, what is installed there, and what is in the folders they
- * pointed out. The lead of a project the machine is given to, and whoever works there, are told it. The person may have it looked at again.
- */
-function foundCard(item) {
-  const [label, tone] = looked(item), working = !!item.check?.working
-  const card = el('div', 'about'), head = el('div', 'about-head', `<span>机器概况</span>${item.found ? `<em>${day(item.foundAt)} ${clock(item.foundAt)}</em>` : ''}<span class="chip ${tone}">${label}</span>`)
-  if (item.check) head.append(Object.assign(el('button', '', '查看过程'), { type: 'button', onclick: () => { show(); go(item.check.ticket) } }))
-  head.append(Object.assign(el('button', '', item.found ? '重新查看' : '查看'), { type: 'button', disabled: !item.online || working,
-    title: item.online ? '让智能体到这台电脑上再看一遍' : '设备现在没有连接，连上后才能查看', onclick: (event) => { event.currentTarget.disabled = true; void attempt(item.name, async () => takeMachines(await machine(`/${item.name}/check`))) } }))
-  card.append(head, item.found ? el('div', 'about-text md', markdown(item.found))
-    : el('p', 'about-text none', working ? '智能体正在这台电脑上查看：什么配置、装了哪些软件、你指出的目录里各有什么。只看不改，结果出来后显示在这里。'
-      : item.check ? '上一次查看没有得出结果，可以点“查看”再来一次。' : '还没有智能体看过这台电脑。设备连着的时候点“查看”。'))
-  if (item.found && working) card.append(el('p', 'about-text none', '智能体正在重新查看，结果出来后替换上面的内容。'))
-  return card
-}
-/** A switch: on or off, turned by `turn`. */
-function toggle(on, label, turn, disabled = false) {
-  const node = Object.assign(el('button', `switch${on ? ' on' : ''}`), { type: 'button', disabled, onclick: () => turn(!on) })
-  node.setAttribute('role', 'switch')
-  node.setAttribute('aria-checked', String(on))
-  node.setAttribute('aria-label', label)
-  return node
-}
-/**
- * Turns the switch that takes the question away before agents write on the person's devices: the one for all of them, or with a `name` that
- * device's own. What is refused is told on the device, or over the page.
- */
-async function allow(name, on) {
-  try {
-    machines.access = (await machine(`${name ? `/${name}` : ''}/access`, 'PUT', { auto: on })).access
-    machines.notes.delete(name)
-  } catch (problem) {
-    if (name) machines.notes.set(name, { text: problem.message, bad: true })
-    else window.alert(problem.message)
-  }
-  renderMachines()
-}
-/** Turns a switch that takes the question away: turning it on is asked about first, for it lets agents do anything there unasked. */
-const auto = (name) => (on) => (on ? ask({ title: name ? `打开 ${name} 的 Auto` : '打开所有设备的 Auto', label: '打开', danger: true,
-  text: `打开后，智能体在${name ? `设备 ${name} ` : '你的所有设备'}上写任何位置、安装软件、改动系统，都不再停下来问你。读取本来就不受限制。可以随时关掉。`, run: () => allow(name, true) })
-  : void allow(name, false))
-/** When agents ask before they write on a device, and the device's own switch, which takes the question away for everything on it. */
-function accessCard(item) {
-  const own = machines.access.devices[item.name] ?? { auto: false }, all = machines.access.auto, free = all || own.auto
-  const card = el('div', 'about access'), head = el('div', 'about-head', `<span>写入授权</span><span class="chip ${free ? 'warn' : 'ok'}">${free ? 'Auto：不再询问' : '超出范围先问你'}</span>`)
-  const line = el('div', 'access-auto', `<span><b>Auto</b><em>${all ? '所有设备的 Auto 已打开，这台设备上的步骤不再询问' : '打开后，这台设备上写任何位置、改动系统都不再询问'}</em></span>`)
-  line.append(toggle(free, `${item.name} 的 Auto`, auto(item.name), all))
-  card.append(head, el('p', 'about-text', `智能体在这台设备上可以读取任何内容。写工作目录、${item.system?.startsWith('windows') ? '' : '系统临时目录 /tmp、'}和上面打开了“可直接写”的目录，不需要你同意；要写到别处，或者改动系统（安装软件、改服务、sudo 等），它会停下来等你选择：允许这一次、以后都允许这个目录，或者拒绝。`), line)
-  return card
+  if (item.check?.working) return ['后台更新中', 'run']
+  if (item.check?.failed) return ['更新失败', 'warn']
+  if (!item.found) return ['暂无概况', '']
+  return item.settledAt > item.foundAt ? ['目录已变更', 'warn'] : ['已更新', 'ok']
 }
 /** The machines a project works on, for the person to tick: the cloud's, which it always has, and their own. */
 function placesPicker(project) {
   const own = everyMachine().filter((item) => item.kind !== 'cloud' && item.ready), given = new Set(project.machines)
-  const cloud = el('div', 'place fixed', `<input type="checkbox" checked disabled><span><b>${ICONS.cloud}云端环境</b><em>项目文件夹在这里，负责人和成员默认在这里工作</em></span>`)
+  const cloud = el('div', 'place fixed', `<input type="checkbox" checked disabled><span><b>${ICONS.cloud}云端环境</b><em>项目默认工作位置</em></span>`)
   const rows = own.map((item) => {
     const first = aboutLine(item), [label] = looked(item)
     const row = el('label', `place${given.has(item.name) ? ' on' : ''}`, `<input type="checkbox" ${given.has(item.name) ? 'checked' : ''}><span><b>${ICONS[item.kind]}${escape(item.name)}<i class="dot ${item.tone}" title="${item.state}"></i></b>`
-      + `<em class="${first ? '' : 'warn'}" title="${escape(first ?? '')}">${first ? `${escape(first)} · ${label}` : item.set ? '还没有智能体看过这台电脑：负责人只知道你指出的目录和要求' : '这台设备还没有设置完：先到「设备」里选好目录'}</em></span>`)
+      + `<em class="${first ? '' : 'warn'}" title="${escape(first ?? '')}">${first ? `${escape(first)} · ${label}` : item.set ? '已设置目录，暂无设备概况' : '请先在「设备」中设置工作目录'}</em></span>`)
     row.querySelector('input').onchange = async (event) => {
       try {
         const { projects, ...data } = await api(`/api/projects/${project.id}/machines`, 'PUT', { machines: event.target.checked ? [...given, item.name] : [...given].filter((name) => name !== item.name) })
@@ -1361,7 +1447,10 @@ function placesPicker(project) {
         if (team.id === project.id) team.data = data
       } catch (problem) {
         event.target.checked = !event.target.checked
-        window.alert(problem.message)
+        const note = el('p', 'machine-error')
+        note.textContent = problem.message
+        $('panel-project').querySelector('header').after(note)
+        setTimeout(() => note.remove(), 6000)
       }
       render()
       renderProject()
@@ -1369,84 +1458,20 @@ function placesPicker(project) {
     return row
   })
   return [cloud, ...rows, el('p', 'hint-text', own.length
-    ? '勾选的电脑，负责人可以让成员在上面工作：在那里读数据、就地计算，需要时把结果或数据拷回云端的项目文件夹。在免授权目录之外写入时会先问你。这一版不操控仪器。'
+    ? '勾选后，项目成员可使用该设备。写入审批在「设备」中设置。交付快照会上传文件，仅登记原机引用则不会上传。撤销授权不会删除已交付的副本。'
     : '还没有接入自己的电脑。在左侧「设备」里添加后，可以在这里勾选给这个项目用。')]
 }
-function renderMachines() {
-  // With the cloud's machine, work has a place before any machine is added.
-  $('machines-count').hidden = machines.cloud || machines.devices.some((item) => item.bound)
-  const all = everyMachine()
-  const chosen = all.find((item) => item.name === machines.chosen), set = all.filter((item) => item.set), coming = all.filter((item) => !item.set)
-  const row = (item) => {
-    const button = el('button', `side-row ${item === chosen ? 'on' : ''}`, `${ICONS[item.kind]}<span>${escape(item.title ?? item.name)}</span><i class="dot ${item.tone}" title="${item.state}"></i>`)
-    button.onclick = () => choose(item.name)
-    return button
-  }
-  $('device-add').classList.toggle('on', !chosen)
-  $('device-groups').replaceChildren(el('div', 'side-title', '已接入'), ...(set.length ? set.map(row) : [el('p', 'side-none', '还没有设备')]),
-    ...(coming.length ? [el('div', 'side-title', '待接入'), ...coming.map(row)] : []))
-  // The one switch for all devices stands under them, once there is a device to work on.
-  const every = el('div', 'access-auto', '<span><b>Auto</b><em>所有设备都不再询问授权</em></span>')
-  every.append(toggle(machines.access.auto, '所有设备的 Auto', auto()))
-  $('device-auto').hidden = !machines.devices.some((item) => item.bound)
-  $('device-auto').replaceChildren(el('div', 'side-title', '写入授权'), every)
-  // A device that is not settled is still on the steps of adding one: named, then installed, then settled.
-  const adding = !chosen || !chosen.set
-  $('device-flow').hidden = !adding
-  $('device-info').hidden = adding
-  if (adding) renderSteps(chosen)
-  else renderInfo(chosen)
-}
-/** Puts a node in a place of the page, unless it is there: what the person is writing in it is not taken from under them. */
-const seat = (slot, node) => { if (slot.firstChild !== node || slot.childNodes.length !== 1) slot.replaceChildren(node) }
-/** The steps of adding a device: before it has a name, for the one named and not yet installed, and for the one installed and not yet settled. */
-function renderSteps(device) {
-  const at = !device ? 0 : !device.bound ? 1 : 2
-  for (const [index, step] of [...$('device-steps').children].entries()) step.className = index < at ? 'done' : index > at ? 'todo' : ''
-  $('device-form').hidden = !!device
-  $('device-named').hidden = !device
-  if (!device) $('device-system').replaceChildren(...kinds(machines.system, setSystem))
-  else $('device-named').replaceChildren(el('b', '', escape(device.name)), action(device.name, device.bound ? '删除' : '取消', () => api(`/api/devices/${device.name}`, 'DELETE')))
-  renderInstall(device)
-  seat($('device-settle'), device?.bound ? settingsEditor(device, true) : el('p', '', '连上以后，在这里选工作目录、指出其他要让智能体知道的目录、写下你的要求。'))
-}
-/** What is known of a machine, and what can be done with it. */
-function renderInfo(item) {
-  const page = $('device-info'), note = machines.notes.get(item.name)
-  // The page of a machine has three parts, of which the middle one is what the person settles of it: it stays while the others are made anew.
-  if (page.dataset.name !== item.name || page.childNodes.length !== 3) {
-    Object.assign(page.dataset, { name: item.name, shown: '' })
-    page.replaceChildren(el('div'), el('div'), el('div'))
-  }
-  const [top, middle, bottom] = page.children, device = item.kind === 'device'
-  if (device) seat(middle, settingsEditor(item, false))
-  // What is shown of it stays as it is while nothing of it changed: what the person selected there stays selected.
-  const shown = JSON.stringify([item, note, machines.access])
-  if (page.dataset.shown === shown) return
-  page.dataset.shown = shown
-  const facts = device ? [['电脑', item.host], ['系统', SYSTEMS[item.system] ?? item.system], ['连接程序版本', item.version], ['上次在线', !item.online && item.seen && `${day(item.seen)} ${clock(item.seen)}`]] : []
-  top.replaceChildren(el('h1', '', `${escape(item.title ?? item.name)}<span class="chip ${item.tone}">${item.state}</span>`),
-    el('p', 'lead', device ? escape(aboutLine(item) ?? '装了连接程序的电脑，任务可以在它上面执行。') : '没有指定设备的任务在云端环境里执行：一台随时可用的 Linux 机器，只有你的任务能看到你在上面的文件。'),
-    el('dl', 'facts', facts.filter(([, value]) => value).map(([name, value]) => `<dt>${name}</dt><dd>${escape(String(value))}</dd>`).join('')))
-  if (!device) {
-    middle.replaceChildren()
-    bottom.replaceChildren()
-    return
-  }
-  const acts = el('div', 'acts')
-  acts.append(action(item.name, '测试连接', () => test(item.name)), Object.assign(el('button', '', '重新安装'), { type: 'button', onclick: () => attempt(item.name, () => reinstall(item)) }),
-    Object.assign(el('button', 'danger', '删除'), { type: 'button', onclick: () => ask({ title: `删除设备 ${item.name}`, label: '删除', danger: true,
-      text: '删除后，智能体不能再到这台电脑上工作，这里记下的目录、要求和机器概况也一起删掉。电脑上的文件和连接程序不会被动：连接程序可以在那台电脑上运行 superpi-device uninstall 卸载。',
-      run: async () => { await api(`/api/devices/${item.name}`, 'DELETE'); machines.chosen = undefined; await loadMachines() } }) }))
-  bottom.replaceChildren(foundCard(item), accessCard(item), acts, ...(note ? [el('div', `task-question ${note.bad ? 'bad' : ''}`, escape(note.text))] : []))
-}
-async function loadMachines() {
-  takeMachines(await (await fetch('/api/machines')).json())
-  renderMachines()
-  renderMore()
-  // The machines a project may be given show on its page.
-  renderProject()
-}
+const devicePage = devicePanel($('panel-machines'), {
+  api, pickFolder, copyText: copy, markdown, looked, escape,
+  time: (at) => at ? `${day(at)} ${clock(at)}` : '',
+  changed(data) {
+    machines = data
+    $('machines-count').hidden = data.cloud || data.devices.some((item) => item.bound)
+    renderMore()
+    renderProject()
+  },
+})
+function loadMachines() { return devicePage.load() }
 
 // What a message comes with, chosen from the menu at the box's left: each row opens what there is to choose of its kind.
 // 设备 is where the message's work is done: Auto leaves it to the assistant, which works in the cloud unless the request
@@ -1455,7 +1480,7 @@ async function loadMachines() {
 // is given along with the next message: files of the computer the page is open on, picked one at a time and sent to the
 // service as they are picked. Each shows after 添加 as a round mark, and in the box, above what is written, as a square
 // one that opens the file to be looked at; either has a cross at its corner that takes the file back.
-const more = { machine: undefined, level: undefined, files: [] }
+const more = { machine: undefined, level: undefined, files: [], follow: undefined }
 /** Files a message comes with at most, bytes one of them has at most, and bytes of an image that is shown as its own mark in the chat. */
 const FILES = 5, BYTES = 100 * 1024 * 1024, PREVIEW = 5 * 1024 * 1024
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i
@@ -1505,25 +1530,24 @@ $('file-pick').onchange = (event) => {
 const MARKS = { next: icon('<path d="m9 6 6 6-6 6"/>'), back: icon('<path d="m15 6-6 6 6 6"/>'), chosen: icon('<path d="m5 12.5 4.5 4.5L19 7.5"/>'),
   auto: icon('<path d="m12 4 1.9 5.1L19 11l-5.1 1.9L12 18l-1.9-5.1L5 11l5.1-1.9z"/><path d="M18.5 16v4M16.5 18h4"/>'),
   files: icon('<path d="m20 11.5-7.8 7.8a5 5 0 0 1-7.1-7.1l8.1-8.1a3.4 3.4 0 0 1 4.8 4.8l-8 8a1.7 1.7 0 0 1-2.5-2.4l7.4-7.4"/>'),
-  file: icon('<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>'),
   folder: icon('<path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'), plus: icon('<path d="M12 5v14M5 12h14"/>'),
   up: icon('<path d="M12 19V5M6 11l6-6 6 6"/>'), home: icon('<path d="M4 11.5 12 4l8 7.5"/><path d="M6 10v9h12v-9"/>'),
   clock: icon('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>') }
 function renderMore() {
   const ready = everyMachine().filter((item) => item.ready), chosen = ready.find((item) => item.name === more.machine)
   // A task works where it began: in its conversation the machine is told, and is not to choose. Nor in a project: its lead works on the cloud's machine, and each member where it was put.
-  const member = whose(), place = view === NEW ? undefined : member ? face(member).machine ?? 'cloud' : view ? state.tickets.get(view)?.machine ?? '' : scope ? 'cloud' : undefined
+  const member = whose(), place = view === NEW ? undefined : member ? face(member).machine ?? 'cloud' : view || more.follow ? state.tickets.get(view ?? more.follow)?.machine ?? '' : scope ? 'cloud' : undefined
   const row = (className, html, run, off = false) => { const button = el('button', `menu-row ${className}`, html); button.type = 'button'; button.disabled = off; button.onclick = run; return button }
   const level = (name) => () => { more.level = name; renderMore() }
   // What is picked shows at once, in the row the menu starts with; the menu goes as the person writes.
   const pick = (name) => () => { more.machine = name; level()(); input.focus() }
   const levels = {
     devices: () => [row('up', `${MARKS.back}<span>设备</span>`, level()),
-      row('', `${MARKS.auto}<span>Auto</span>${more.machine ? '<em>由助手判断</em>' : MARKS.chosen}`, pick()),
+      row('', `${MARKS.auto}<span>自动选择</span>${more.machine ? '<em>由助手判断</em>' : MARKS.chosen}`, pick()),
       ...ready.map((item) => Object.assign(row('', `${ICONS[item.kind]}<span>${escape(item.title ?? item.name)}</span>${item.away ? '<em>离线</em>' : item === chosen ? MARKS.chosen : ''}`, pick(item.name), !!item.away), { title: aboutLine(item) ?? '' }))],
   }
   // 添加 opens the computer's own file picker. The files picked follow it in the row.
-  const add = row('add', `${MARKS.files}<span>添加</span>`, () => (more.files.length < FILES ? $('file-pick').click() : problem(`一条消息最多带 ${FILES} 个文件`)))
+  const add = row('add', `${MARKS.files}<span>添加文件</span>`, () => (more.files.length < FILES ? $('file-pick').click() : problem(`一条消息最多带 ${FILES} 个文件`)))
   const marks = el('span', 'thumbs')
   marks.append(...more.files.map((file) => {
     const mark = thumb(file.name, file.url), cross = el('b', 'thumb-x', '×')
@@ -1550,23 +1574,32 @@ function renderMore() {
     return tile
   }))
   // A project works on the cloud's machine and on those the person gave it: its lead says where each member works.
+  const destination = $('destination')
+  destination.classList.toggle('reply-target', !!more.follow)
+  destination.hidden = !more.follow && (place !== undefined || !more.machine)
+  if (more.follow) {
+    const title = state.tickets.get(more.follow)?.title ?? '会话已失效'
+    destination.innerHTML = `${replyIcon}<span>接着问 · ${escape(title)}</span> ×`
+    destination.title = '取消接着问 · ' + title
+    destination.onclick = () => { more.follow = undefined; renderMore(); input.focus() }
+  } else if (!destination.hidden) {
+    destination.textContent = placeTitle(more.machine) + '  ×'
+    destination.title = '取消指定设备，恢复自动选择'
+    destination.onclick = pick()
+  }
   const given = !view && scope ? state.projects.get(scope)?.machines ?? [] : []
   $('more-menu').replaceChildren(...(place !== undefined ? [row('', `${ICONS.device}<span>设备</span><em>${escape([place && placeTitle(place), ...given].filter(Boolean).join(' + '))}</em>`, undefined, true), add] : levels[more.level]?.() ?? [
-    row('', `${ICONS.device}<span>设备</span><em>${escape(more.machine ? placeTitle(more.machine) : 'Auto')}</em>${MARKS.next}`, level('devices')), add]))
+    row('', `${ICONS.device}<span>设备</span><em>${escape(more.machine ? placeTitle(more.machine) : '自动选择')}</em>${MARKS.next}`, level('devices')), add]))
 }
-/**
- * Shows a file over the page: an image as it is, text as it reads. One that goes with the next message is read here,
- * where it was picked; one the service keeps (`href`) is read from it, and can be saved. A click beside it, or Escape, closes it.
- */
+/** Preview a local file before sending it. */
 function peek(item) {
-  const href = item.href ?? item.url ?? URL.createObjectURL(item.file)
+  const href = item.url ?? URL.createObjectURL(item.file)
   const over = el('div', 'peek'), box = el('div', 'peek-box'), body = el('div', 'peek-body', '<div class="none">正在读取…</div>')
   const head = el('header', '', `<b>${escape(item.name)}</b><em>${sizeText(item.size)}</em><button type="button" aria-label="关闭">×</button>`)
-  if (item.href) head.querySelector('button').before(Object.assign(el('a', '', '下载'), { href, download: item.name }))
   const close = () => {
     over.remove()
     document.removeEventListener('keydown', key, true)
-    if (href.startsWith('blob:')) URL.revokeObjectURL(href)
+    if (!item.url) URL.revokeObjectURL(href)
   }
   const key = (event) => { if (event.key === 'Escape') { event.stopPropagation(); close() } }
   over.onclick = (event) => { if (event.target === over) close() }
@@ -1575,7 +1608,7 @@ function peek(item) {
   box.append(head, body)
   over.append(box)
   document.body.append(over)
-  void fileNode(href, item.name, item.href ? IMAGE.test(item.name) : !!item.url).then((content) => body.replaceChildren(content), (error) => body.replaceChildren(el('div', 'none', escape(error.message))))
+  void fileNode(href, item.name, !!item.url).then((content) => body.replaceChildren(content), (error) => body.replaceChildren(el('div', 'none', escape(error.message))))
 }
 /** Opens the menu at what it starts with, or closes it. The machines are asked for as it opens: which of them answer changes. */
 function openMore(open) {
@@ -1588,10 +1621,23 @@ function openMore(open) {
 $('more').onclick = () => openMore($('more-menu').hidden)
 document.addEventListener('pointerdown', (event) => { if (!$('more-menu').hidden && !event.target.closest('.more')) openMore(false) })
 document.addEventListener('keydown', (event) => { if (event.key === 'Escape' && !$('more-menu').hidden) openMore(false) })
-input.addEventListener('input', () => { if (!$('more-menu').hidden) openMore(false) })
-$('to-router').onclick = () => go()
-$('new-session').innerHTML = `${MARKS.plus}<span>新建会话</span>`
-$('new-session').onclick = (event) => { event.currentTarget.closest('.nav').classList.add('shut'); go(NEW) }
+$('to-router').onclick = () => {
+  if (view || scope || panel) return go()
+  recent($('recent').hidden)
+}
+$('new-session').innerHTML = MARKS.plus + '<span>单独讨论一件事</span>'
+$('new-session').onclick = () => go(NEW)
+document.addEventListener('pointerdown', (event) => {
+  if (!$('recent').hidden && !event.target.closest('.nav')) recent(false)
+})
+document.addEventListener('focusin', (event) => {
+  if (!$('recent').hidden && !event.target.closest('.nav')) recent(false)
+})
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape' || document.querySelector('.peek, dialog[open], .reply-menu:popover-open')) return
+  if (!$('recent').hidden) { recent(false); $('to-router').focus() }
+  else if (panel && $('more-menu').hidden) show()
+})
 // Back from the conversation of one of a project's team leads to the project, from a project to the projects, and from
 // a task's conversation to the chat with the assistant.
 $('back').onclick = () => {
@@ -1600,7 +1646,7 @@ $('back').onclick = () => {
   go()
   if (project) show('projects')
 }
-$('project-pill').onclick = () => show(panel === 'project' ? undefined : 'project')
+$('project-pill').onclick = () => panel === 'project' ? show() : researchView('overview')
 // The person stops the project's team: everything it has under way.
 $('team-stop').onclick = async () => {
   const project = scope
@@ -1613,33 +1659,6 @@ $('team-stop').onclick = async () => {
   frame()
   render()
 }
-$('device-add').onclick = () => choose()
-// A device on its way in is waited for: while its steps are shown, the page asks every few seconds whether it has connected, and whether it still is.
-// The devices that are in are asked about now and then: which of them answer changes without anything else happening.
-let beat = 0
-setInterval(() => {
-  if (panel !== 'machines' || document.hidden) return
-  if (machines.devices.some((item) => item.name === machines.chosen && !(item.bound && item.settledAt)) || ++beat % 5 === 0) void loadMachines()
-}, 3000)
-// A name is made of small letters, digits and hyphens as it is written: what else is typed becomes that.
-$('device-form').elements.name.oninput = (event) => { event.target.value = event.target.value.toLowerCase().replace(/[\s_.]+/g, '-').replace(/[^a-z0-9-]/g, '').replace(/^-+/, '') }
-// Naming a device adds it, and the one added is the one shown: on to what is run on its machine.
-$('device-form').addEventListener('submit', async (event) => {
-  event.preventDefault()
-  const name = event.target.elements.name.value.replace(/-+$/, ''), error = $('device-error')
-  try {
-    await api('/api/devices', 'POST', { name })
-    await offer(name, true)
-    event.target.reset()
-    error.hidden = true
-    machines.chosen = name
-  } catch (problem) {
-    error.textContent = problem.message
-    error.hidden = false
-  }
-  await loadMachines()
-})
-
 // A ticket's conversation, in the chat's place: what the person wrote to it and what its worker told them, as a page
 // reads; between them what the worker did, folded into a line that says how long it took, which opens to its steps;
 // and after a round of work the files it made, each to be looked at beside the conversation. The newest page first,
@@ -1721,10 +1740,12 @@ function blocksOf(rows, live, member) {
     const files = member
       ? [...new Set(made.flatMap((row) => (row.result && !row.result.error ? row.path : [])))].map((path) => {
         const name = fileName(path)
-        return { key: path, name, note: path.slice(0, -name.length), title: path, href: `/api/files/made?${new URLSearchParams({ project: scope, member, path })}` }
+        return { key: path, name, folder: path.slice(0, -name.length), note: '', title: path, href: `/api/files/made?${new URLSearchParams({ project: scope, member, path })}` }
       })
-      : made.flatMap((row) => row.result?.file ?? []).map(({ id, name, size }) => ({ key: id, name, note: sizeText(size), title: `${name} · ${sizeText(size)}`, href: `/api/uploads/${id}` }))
-    if (files.length) out.push({ kind: 'files', key: `files:${made[0].key}`, files })
+      : deliveries(made.flatMap(row => row.result?.file ?? row.files ?? []))
+    const last = out.at(-1)
+    if (files.length && (last?.kind === 'reply' || last?.kind === 'said')) last.files = files
+    else if (files.length) out.push({ kind: 'files', key: `files:${made[0].key}`, files })
     made = []
   }
   for (const [index, row] of rows.entries()) {
@@ -1765,7 +1786,7 @@ function blocksOf(rows, live, member) {
 /** A message of the person's in a conversation: its words, and the files it came with. */
 function personNode(message, waiting = false) {
   const node = el('div', `step person${waiting ? ' waiting' : ''}`)
-  node.append(el('div', 'bubble', escape(message.text)))
+  node.append(el('div', 'bubble', userMessage(message.text)))
   if (message.files?.length) node.append(sentFiles(message.files))
   return node
 }
@@ -1857,19 +1878,20 @@ function workNode(block) {
     return node
   })
 }
-/** The files of a round of work: how many, and opened which; each, or all of them, to be looked at beside the conversation. */
-function filesNode(block) {
-  return drawn(block.key, block.files.map((file) => file.key).join('\n'), () => {
-    const node = fold('made', `${block.files.length} 个文件`), look = el('button', '', '预览')
-    look.type = 'button'
-    look.onclick = (event) => { event.preventDefault(); preview(block.files) }
-    node.firstChild.append(look)
-    node.append(...block.files.map((item) => {
-      const file = el('button', 'made-file', `${MARKS.file}<span>${escape(item.name)}</span><em>${escape(item.note)}</em>`)
-      Object.assign(file, { type: 'button', title: item.title, onclick: () => preview(block.files, item.key) })
-      return file
-    }))
-    return node
+/** Keep the whole reply, including its files, under one hover target. */
+function transcriptNode(block) {
+  const { kind, row, files } = block
+  if (kind === 'work') return workNode(block)
+  const signature = kind + (files?.map(file => file.key).join('\n') ?? '')
+  return drawn(block.key ?? row.key, signature, () => {
+    if (kind === 'person') return personNode(row.person)
+    if (kind === 'given') return givenNode(row)
+    if (kind === 'files') return artifactCard(files, preview, sizeText)
+    const reply = el('div', 'transcript-reply')
+    reply.append(kind === 'reply' ? replyNode(row) : el('div', 'said md', markdown(row.text)))
+    if (files) reply.append(artifactCard(files, preview, sizeText))
+    reply.append(replyActions(row))
+    return reply
   })
 }
 /**
@@ -1906,6 +1928,7 @@ async function readTranscript(part) {
     // Older rows come above what is read; anything else is followed to its end by whoever was there.
     if ('before' in at) session.scrollTop += session.scrollHeight - height
     else if (!('after' in at) || stick) session.scrollTop = session.scrollHeight
+    if (near(session) && state.tickets.has(view)) markRead(state.tickets.get(view))
     $('jump').hidden = near(session)
   } catch (error) {
     if (ticket === transcript.ticket) $('transcript').replaceChildren(el('div', 'none', escape(error.message)))
@@ -1913,7 +1936,7 @@ async function readTranscript(part) {
 }
 const OLDER = Object.assign(el('button', 'file-more', '更早的'), { type: 'button', onclick: () => loadTranscript('before') }), NOTHING = el('div', 'none', '还没有内容')
 /** What a conversation that has not begun says. */
-const BEGIN = el('div', 'empty', '<h1>新会话</h1><p>直接说要做什么。你的第一条消息会开始一个任务，由它的 Worker 在这个会话里和你对话。</p>')
+const BEGIN = el('div', 'empty', '<h1>想深入研究什么？</h1><p>这里的追问会接着同一件事进行。</p>')
 /**
  * Draws the conversation shown, and what goes with it: the person's messages its agent has yet to take up, what the
  * agent does right now, the steps of it that wait for the person's word, and what the box says of where a message goes.
@@ -1923,8 +1946,7 @@ function renderTalk() {
   // One of a project's team is at work while it has a request under way; what it does right now is told as it does it.
   const live = member ? !!team.data?.busy.includes(member) : !!(ticket?.working || state.activity.get(view)?.working)
   const doing = member ? (live ? state.activity.get(`project:${scope}/${member}`) : undefined) : state.activity.get(view)
-  const nodes = blocksOf(transcript.rows, live, member).map((block) => (block.kind === 'work' ? workNode(block) : block.kind === 'files' ? filesNode(block)
-    : drawn(block.row.key, block.kind, () => (block.kind === 'person' ? personNode(block.row.person) : block.kind === 'reply' ? replyNode(block.row) : block.kind === 'given' ? givenNode(block.row) : el('div', 'said md', markdown(block.row.text))))))
+  const nodes = blocksOf(transcript.rows, live, member).map(transcriptNode)
   // What the person wrote that its agent has not taken up: to a ticket as the service tells it, to one of a team their requests that are not in its conversation yet.
   const given = new Set(transcript.rows.flatMap((row) => (row.kind === 'request' ? /^\[(t\d+) · from the person\]/.exec(row.text)?.[1] ?? [] : [])))
   const queued = member ? Object.entries(team.data?.nodes ?? {}).flatMap(([id, node]) => (node.to === member && node.from === PERSON && node.state === 'working' && !given.has(id) ? { text: team.lines.get(node.ask)?.text ?? node.title } : []))
@@ -1936,7 +1958,7 @@ function renderTalk() {
   if (list.length !== shown.length || list.some((node, at) => node !== shown[at])) $('transcript').replaceChildren(...list)
   const tail = waiting.map((message) => {
     const node = personNode(message, true)
-    node.append(el('div', 'step-tag', member ? '等待处理' : '等待 Worker 处理'))
+    node.append(el('div', 'step-tag', '等待处理'))
     return node
   })
   if (awaits(ticket)) tail.push(el('div', 'step-tag', `设备 ${escape(ticket.machine)} 现在没有连接：它连上后，这个会话自动开始。`))
@@ -1948,8 +1970,8 @@ function renderTalk() {
   if (stick) session.scrollTop = session.scrollHeight
   $('jump').hidden = near(session)
   // In a project the box says whom it writes to as the page is laid out.
-  if (!member) input.placeholder = view === NEW ? '说说要做什么，开始一个新会话' : ticket?.state === 'stopped' ? '任务已停止，发消息会让 Worker 接着做'
-    : ENDED.includes(ticket?.state) ? '任务已结束，可以继续追问，或让 Worker 接着做' : '直接对这个任务的 Worker 说'
+  if (!member) input.placeholder = view === NEW ? '说说你想单独讨论的问题' : ticket?.state === 'stopped' ? '已停止，发消息继续'
+    : ENDED.includes(ticket?.state) ? '继续追问，或补充新的要求' : '继续讨论这件事'
 }
 
 // The files of a round of a task's work, beside its conversation: each as the service keeps it since the worker handed
@@ -1961,8 +1983,9 @@ const made = { files: [], at: undefined }
 const SHOWN = 256 * 1024
 /** Shows the files beside the conversation, at the one named. */
 function preview(files, at) {
-  Object.assign(made, { files, at })
+  Object.assign(made, { files, at, opener: document.activeElement })
   show('preview')
+  $('panel-preview').querySelector('[data-close]').focus({ preventScroll: true })
 }
 async function fileNode(href, name, image = IMAGE.test(name)) {
   if (image) {
@@ -1970,6 +1993,7 @@ async function fileNode(href, name, image = IMAGE.test(name)) {
     await image.decode().catch(() => { throw new Error('这个文件现在读不到') })
     return image
   }
+  if (downloadOnly.test(name)) return el('div', 'none', '此格式暂不支持在线预览。')
   const response = await fetch(href)
   if (response.status === 401) leave()
   if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error ?? response.statusText)
@@ -1982,28 +2006,38 @@ async function fileNode(href, name, image = IMAGE.test(name)) {
   }
   void reader.cancel().catch(() => {})
   const bytes = new Uint8Array(await new Blob(parts).arrayBuffer()).subarray(0, SHOWN)
-  if (bytes.includes(0)) return el('div', 'none', '这个文件不能直接预览')
+  if (bytes.includes(0)) return el('div', 'none', '此格式暂不支持在线预览，请下载原文件查看。')
   const text = new TextDecoder().decode(bytes), node = el('div')
   if (/\.(md|markdown)$/i.test(name)) node.append(el('div', 'file-text md', markdown(text)))
+  else if (/\.(csv|tsv)$/i.test(name)) node.append(tablePreview(text, /\.tsv$/i.test(name) ? '\t' : ','))
   else node.append(el('div', 'file-code', `<pre>${text.replace(/\n$/, '').split('\n').map((_, line) => line + 1).join('\n')}</pre><pre>${escape(text)}</pre>`))
   if (Number(response.headers.get('content-length')) > SHOWN) node.append(el('div', 'hint-text file-cut', `文件较长，只显示了开头的 ${SHOWN / 1024} KB`))
   return node
 }
 function loadPreview() {
-  const reads = []
-  let named
-  $('preview').replaceChildren(...made.files.map(({ key, name, note, href }) => {
-    const node = fold('file-view', `<b>${escape(name)}</b><em>${escape(note)}</em>`), body = el('div', 'file-body', '<div class="none">正在读取…</div>')
-    const save = Object.assign(el('a', '', '下载'), { href, download: name, onclick: (event) => event.stopPropagation() })
-    node.open = true
+  const { files, at } = made
+  const container = $('preview')
+  $('preview-count').textContent = `${files.length} 个文件`
+  container.replaceChildren(...files.map(file => {
+    const { key, name, note, href, version } = file
+    const versioned = version ? `${name} · v${version}` : name
+    const node = fold('file-view', `<b title="${escape(file.title)}">${escape(versioned)}</b><em>${escape(note)}</em>`)
+    const save = Object.assign(el('a', '', '下载'), { href, download: name, title: `下载 ${name}` })
+    node.firstChild.firstChild.prepend(fileMark(file))
     node.firstChild.append(save)
-    node.append(body)
-    reads.push(fileNode(href, name).then((content) => body.replaceChildren(content), (error) => body.replaceChildren(el('div', 'none', escape(error.message)))))
-    if (key === made.at) named = node
+    // A click on one file never fetches the rest of the batch.
+    node.ontoggle = () => {
+      if (!node.open || node.childElementCount > 1 || !node.isConnected) return
+      const body = el('div', 'file-body', '<div class="none">正在读取…</div>')
+      node.append(body)
+      void fileNode(href, name).then(content => body.replaceChildren(content),
+        error => body.replaceChildren(el('div', 'none', escape(error.message))))
+    }
+    node.open = at === undefined || key === at
     return node
   }))
-  // The file that was asked for is where the reading starts, once those above it have their height.
-  if (named) void Promise.all(reads).then(() => named.isConnected && named.scrollIntoView({ block: 'start' }))
+  container.scrollTop = 0
+  if (at !== undefined) container.querySelector('[open]')?.scrollIntoView({ block: 'nearest' })
 }
 
 // Where the page is: the chat with the assistant, a task's conversation or one the person is about to begin, a
@@ -2020,19 +2054,28 @@ function open(ticket, project) {
   // A task's conversation belongs to no project.
   if (ticket && !ticket.startsWith('@')) project = undefined
   if (ticket === view && project === scope) return
-  drafts.set(draftKey(), { text: input.value, files: more.files })
+  drafts.set(draftKey(), { text: input.value, files: more.files, follow: more.follow, citation: projectQuote })
   if (!view) near(scroller) ? left.delete(scope ?? '') : left.set(scope ?? '', scroller.scrollTop)
+  recent(false)
   view = ticket
   scope = project
   // Another project is read from nothing.
   const fresh = !!scope && team.id !== scope
-  if (team.id !== scope) Object.assign(team, { id: scope, data: undefined, lines: new Map(), whole: false, sending: [] })
+  if (team.id !== scope) {
+    workspace.reset()
+    treeShown = false
+    if (scope) {
+      try { treeShown = localStorage.getItem('project-view:' + scope) === 'tree' } catch {}
+    }
+    $('tree-scroll').scrollTop = 0
+    Object.assign(team, { id: scope, data: undefined, lines: new Map(), whole: false, sending: [] })
+  }
   const draft = drafts.get(draftKey())
   more.files = draft?.files ?? []
+  more.follow = draft?.follow
+  setProjectQuote(draft?.citation)
   input.value = draft?.text ?? ''
   frame()
-  // The box takes the size of what is in it, and the menu closes.
-  input.dispatchEvent(new Event('input'))
   renderMore()
   scroller.hidden = !!view
   session.hidden = !view
@@ -2047,28 +2090,40 @@ function open(ticket, project) {
   $('jump').hidden = near(view ? session : scroller)
   input.focus()
 }
-/** Whether a project shows its research tree, with its chat beside it, or its chat alone: the person's choice, kept by the browser. */
-let treeShown = localStorage.getItem('tree') === '1'
+// The two layouts share one live scrollback and one editor, even while reviewing past work.
+let treeShown = false
 for (const [id, tree] of [['form-chat', false], ['form-tree', true]]) {
   $(id).onclick = () => {
-    localStorage.setItem('tree', (treeShown = tree) ? '1' : '0')
-    const stick = near(scroller)
+    if (panel) show()
+    if (view || !scope) return
+    const stick = near(scroller), edge = scroller.getBoundingClientRect().top
+    const anchor = !stick && [...timeline.children].find(row => row.getBoundingClientRect().bottom > edge)
+    const offset = anchor && anchor.getBoundingClientRect().top - edge
+    treeShown = tree
+    try { localStorage.setItem('project-view:' + scope, tree ? 'tree' : 'chat') } catch {}
     frame()
     renderTree()
     if (stick) scroller.scrollTop = scroller.scrollHeight
+    else if (anchor) scroller.scrollTop += anchor.getBoundingClientRect().top - scroller.getBoundingClientRect().top - offset
   }
 }
-/** Lays the page out for what is shown: a project as its chat, or as its research tree with the chat beside it; a conversation takes the place of either. */
+/** Project map, team chat, or an individual conversation. */
 function frame() {
   const project = state.projects.get(scope), page = !view && project, tree = !!page && treeShown, member = whose()
+  $('back').title = member ? '返回研究项目' : page ? '返回科研项目列表' : '回到主对话'
+  $('back').setAttribute('aria-label', $('back').title)
   input.placeholder = member ? (member === LEAD ? '直接对负责人说' : `直接对 ${member} 说`) : page ? '给负责人发消息，或用 @ 指定成员' : ROUTER
   $('project-pill').hidden = !project
   $('project-pill').lastElementChild.textContent = project ? `${project.name}${member ? ` · ${face(member).name}` : ''}` : ''
   $('forms').hidden = !page
+  $('form-chat').setAttribute('aria-pressed', String(!tree))
+  $('form-tree').setAttribute('aria-pressed', String(tree))
+  $('talk').classList.toggle('team-chat', !!page)
   $('form-chat').classList.toggle('on', !tree)
   $('form-tree').classList.toggle('on', tree)
   $('team-stop').hidden = !page || !team.data?.working
   $('tree').hidden = !tree
+  if (!tree) $('tree-tip').hidden = true
   document.querySelector('.chat').classList.toggle('planned', tree)
   $('back').hidden = !view && !scope
 }
@@ -2090,10 +2145,10 @@ function go(ticket, project) {
 }
 
 /** Asks the person something over the page: a name, or whether to go on. `run` is given what they wrote; what it refuses is told here, and the question stays. */
-function ask({ title, text, field, draft, label, danger, run }) {
+function ask({ title, text, field, draft, label, danger, run, inputLabel = '待确认的记忆' }) {
   const box = el('form', 'peek-box ask')
   box.innerHTML = `<header><b>${escape(title)}</b><button type="button" aria-label="关闭">×</button></header><div class="ask-body">${text ? `<p>${escape(text)}</p>` : ''}`
-    + `${draft !== undefined ? '<textarea name="answer" aria-label="待确认的记忆" rows="6" required></textarea>' : field ? `<input name="answer" placeholder="${escape(field)}" maxlength="60" autocomplete="off" required>` : ''}<div class="machine-error" hidden></div>`
+    + `${draft !== undefined ? `<textarea name="answer" aria-label="${escape(inputLabel)}" rows="${draft ? 6 : 3}" required></textarea>` : field ? `<input name="answer" placeholder="${escape(field)}" maxlength="60" autocomplete="off" required>` : ''}<div class="machine-error" hidden></div>`
     + `<div class="ask-foot"><button type="button">取消</button><button type="submit" class="${danger ? 'danger' : ''}">${escape(label)}</button></div></div>`
   if (draft !== undefined) box.elements.answer.value = draft
   const [shut, cancel, submit] = box.querySelectorAll('button'), error = box.querySelector('.machine-error'), close = overlay(box)
@@ -2151,8 +2206,8 @@ $('session-remove').onclick = () => {
     } })
 }
 /** A new project is named, and is there: what the person writes in it next starts its team. */
-const newProject = () => ask({ title: '创建项目', field: '项目名称，如：蛋白质无序区结构预测', label: '创建',
-  text: '名称就是云端项目文件夹的名字，创建后不再改。建好后直接把研究任务告诉负责人：它会自己组建团队、分派任务并推进。',
+const newProject = () => ask({ title: '创建项目', field: '项目名称，如长上下文推理评测', label: '创建',
+  text: '项目会获得独立工作目录。建好后可以设定研究约束，或直接把任务交给负责人。',
   run: async (name) => {
     const { project, projects } = await api('/api/projects', 'POST', { name })
     state.projects = new Map(projects.map((each) => [each.id, each]))
@@ -2171,31 +2226,260 @@ function removeProject(project) {
 }
 // A project, beside its chat: its document, which its lead writes as the work goes and the person may write themselves,
 // the machines it works on, and the way to remove it. `editing` while the person writes the document.
+// Project views share the durable board. An annotation starts an editable chat draft with an exact reference.
+const outcomes = { open: '待验证', supported: '有证据支持', disputed: '存在分歧', inconclusive: '证据不足' }
+const relations = { direct: '直接使用', indirect: '间接使用', 'same-source': '原机同路径，校验值相同', 'different-version': '原机同路径不同版本', 'unknown-version': '原机同路径，版本未知' }
+const studyLink = (label, onclick, style = 'link') => Object.assign(el('button', style, escape(label)), { type: 'button', onclick })
+function researchView(page) {
+  shownProject.page = page
+  if (panel !== 'project') show('project')
+  else renderProject()
+}
+function researchPanel(project, data, about, where, foot) {
+  const ref = data.revision, route = `/api/projects/${project.id}`
+  const tabs = el('nav', 'study-tabs'), items = [tabs], page = shownProject.page ?? 'overview'
+  const add = (key, label) => tabs.append(studyLink(label, () => researchView(key), page === key ? 'selected' : ''))
+  add('overview', '研究概览')
+  tabs.append(studyLink('对话', () => { show(); if (view) go(undefined, project.id); $('form-chat').click() }, ''))
+  add('evidence', '成果与证据')
+  add('runs', '研究过程')
+  add('team', '团队与资源')
+  const note = text => el('p', 'hint-text', escape(text))
+  const card = title => el('article', 'task study-card', `<b>${escape(title)}</b>`)
+  const actions = (...buttons) => { const row = el('div', 'study-actions'); row.append(...buttons); return row }
+  const annotate = text => {
+    show()
+    if (view) go(undefined, project.id)
+    input.value = (input.value ? input.value + '\n' : '') + text + ' '
+    input.focus()
+  }
+  const meter = data.budget
+  const spending = `模型估算 $${meter.cost.toFixed(4)}${meter.ceiling == null ? '' : ' / $' + meter.ceiling} · ${meter.calls} 次调用`
+  const lookup = new Map(data.evidence.map(e => [e.id, e]))
+  const jump = id => {
+    researchView('evidence')
+    const dest = document.getElementById('proof-' + id)
+    if (dest) { dest.scrollIntoView({ block: 'center' }); dest.focus() }
+  }
+  const cite = (ids, label) => ids.map(id => {
+    const e = lookup.get(id)
+    return studyLink(label + ' · ' + (e ? `${e.machine} / ${e.name} v${e.version}` : id), () => jump(id))
+  })
+  const stale = n => n.protocol != null && n.protocol !== ref.protocolVersion
+  const entries = Object.entries(data.nodes).reverse()
+  const byTask = new Map()
+  for (const e of data.evidence) {
+    if (!byTask.has(e.task)) byTask.set(e.task, [])
+    byTask.get(e.task).push(e.id)
+  }
+  const open = entries.filter(([, n]) => n.state === 'working')
+  const stop = name => studyLink('停止该成员', () => ask({ title: '停止 ' + name, label: '停止', danger: true,
+    text: '将停止这位成员正在进行和排队的任务。已提交到外部的作业需要单独核对。',
+    run: async () => { await api(route + '/stop?member=' + encodeURIComponent(name), 'POST', {}); await loadTeam() } }))
+  const runCard = ([id, n]) => {
+    const [status] = nodeStatus(n)
+    const row = card(`${id} · ${status} · ${n.to === LEAD ? '负责人' : n.to}${n.machine ? ' / ' + n.machine : ''}`)
+    row.append(note(n.title))
+    if (stale(n)) row.append(note('使用旧口径 v' + n.protocol))
+    if (n.reason) row.append(note(n.reason))
+    if (n.replyKind === 'combined') row.append(note('下方回报来自主任务，问题可能仍未解决。'))
+    if (n.checkpoint) {
+      const { job, until, reconnectUntil } = n.checkpoint
+      const timing = n.state === 'working' && reconnectUntil
+        ? `等待 ${n.machine} 重连，最晚等到 ${new Date(reconnectUntil).toLocaleString()}`
+        : `计划检查时间 ${new Date(until).toLocaleString()}`
+      row.append(note(`外部作业 ${job} · ${timing} · 实际状态请以作业回执为准`))
+    }
+    row.append(actions(studyLink('任务与回报', () => showNode(id)),
+      ...(n.retryOf ? [studyLink('重试自 ' + n.retryOf, () => showNode(n.retryOf))] : []),
+      ...(n.once ? [studyLink('临时成员记录', () => { show(); go('@' + (n.state === 'working' ? n.to : '@' + id), project.id) })] : []),
+      ...cite(n.inputs ?? [], '输入'), ...cite(byTask.get(id) ?? [], '交付'),
+      ...(n.state === 'working' && n.to !== LEAD ? [stop(n.to)] : []),
+      studyLink('追问', () => annotate(`[任务 ${id}]`))))
+    return row
+  }
+  if (page === 'overview') {
+    const badge = card(ref.finding || `${outcomes[ref.status]} · 研究记录 v${ref.version}`)
+    if (ref.finding) badge.append(note(`上述结论 · ${outcomes[ref.status]} · 研究记录 v${ref.version}`))
+    if ([...ref.basis, ...ref.against].some(id => !lookup.get(id)?.available)) badge.append(note('部分引用缺少可用快照，复核前请先确认来源。'))
+    if (ref.version > 0) badge.append(note(`${ref.by === 'lead' ? '负责人' : '你'}更新于 ${new Date(ref.at).toLocaleString()}`))
+    badge.append(note(spending + (ref.localOnly ? ' · 个人设备仅登记原机引用' : '')), note(`${open.length} 项进行中 · ${data.evidence.length} 份成果 · ${data.members.length} 名成员`),
+      note(ref.protocol ? `研究约束 v${ref.protocolVersion} · ${ref.protocol}` : '可在研究记录中设定研究约束，只有你能改动。'),
+      actions(...cite(ref.basis, '依据'), ...cite(ref.against, '反证'), studyLink('批注', () => annotate(`[研究记录 v${ref.version} · 口径 v${ref.protocolVersion}]`))))
+    const history = card('历史版本'), picker = el('select'), body = el('div', 'study-history')
+    picker.setAttribute('aria-label', '查看研究记录版本')
+    for (let i = ref.version; i >= 0; i--) picker.add(new Option('v' + i, String(i)))
+    const display = async () => {
+      const v = Number(picker.value)
+      try {
+        const r = v === ref.version ? ref : await api(route + '/document?version=' + v)
+        if (Number(picker.value) !== v) return
+        body.replaceChildren(...(r.finding ? [el('b', '', escape(r.finding))] : []),
+          note(`${outcomes[r.status]} · ${({ lead: '负责人', person: '你', legacy: '初始版本' })[r.by]} ${r.at ? new Date(r.at).toLocaleString() : ''}`),
+          note(r.protocol || '未设研究约束'), el('div', 'task-body md', markdown(r.text)),
+          actions(...cite(r.basis,'依据'), ...cite(r.against,'反证'), studyLink('追问此版本', () => annotate(`[研究记录 v${v}]`))))
+      } catch (err) { body.replaceChildren(note(err.message)) }
+    }
+    history.append(picker, body)
+    picker.add(new Option('选择版本', ''), 0)
+    picker.value = ''
+    picker.onchange = () => picker.value === '' ? body.replaceChildren() : void display()
+    items.push(badge, about, ...open.slice(0, 3).map(runCard), ...(ref.version ? [history] : []))
+  } else if (page === 'evidence') {
+    if (data.evidence.length >= 2) items.push(studyLink('对比两份成果', () => workspace.compare()))
+    items.push(Object.assign(el('a', 'study-export', '导出研究记录与成果清单 ↓'), { href: route + '/export', download: '' }))
+    if (!data.evidence.length) items.push(note('成员交付后，成果版本、方法和数据来源会显示在这里。'))
+    for (const e of [...data.evidence].reverse()) {
+      const row = card(`${e.name} · v${e.version}`)
+      row.id = 'proof-' + e.id
+      row.tabIndex = -1
+      row.append(note(`${e.author} / ${e.machine} · ${sizeText(e.size)} · ${new Date(e.at).toLocaleString()}`),
+        note(`${stale(e) ? '旧口径' : '研究口径'} v${e.protocol} · ${e.method}`))
+      const detail = el('details', '', '<summary>来源与校验</summary>')
+      detail.append(note(e.id), note(e.path), note(e.sha256 ? 'SHA-256 ' + e.sha256 : '仅原机引用，文件可能变化。'))
+      for (const s of e.sources ?? []) detail.append(note(`成员声明的原机输入 · ${s.path}\n${s.sha256 ? 'SHA-256 ' + s.sha256 : '版本未知'}`))
+      const impact = el('details', '', '<summary>查看影响范围</summary>')
+      const links = el('div', 'study-links')
+      impact.append(links)
+      const load = async (offset = 0) => {
+        const pending = note('正在读取…')
+        links.append(pending)
+        try {
+          const result = await api(route + '/results?impact=' + e.id + '&offset=' + offset)
+          const role = kind => kind ? ` · 记录 v${result.revision} 的${kind === 'basis' ? '依据' : '反证'}` : ''
+          if (!offset) {
+            if (result.cited) links.append(note('本成果' + role(result.cited)))
+            links.append(note('仅列出已登记且有权查看的关联。原机输入由成员声明。未列出的成果仍可能受影响。'))
+            if (!result.page.length) links.append(note('暂无关联成果。'))
+          }
+          for (const r of result.page) {
+            const label = relations[r.relation] + (r.path ? ' · ' + r.path : '') + role(r.cited)
+            links.append(actions(...cite([r.id], label)))
+          }
+          if (result.next != null) {
+            const more = studyLink('更多关联', () => { more.remove(); void load(result.next) })
+            links.append(more)
+          }
+        } catch (err) {
+          links.append(note(err.message))
+        } finally { pending.remove() }
+      }
+      impact.ontoggle = () => { if (impact.open && !links.childElementCount) void load() }
+      const preview = el('div', 'study-preview')
+      const reference = `[成果 ${e.id} · ${e.name} v${e.version} · ${e.task} · 口径 v${e.protocol}]`
+      const inspect = studyLink('查看与选段', async () => {
+        if (preview.childElementCount) { preview.replaceChildren(); return }
+        inspect.disabled = true
+        try {
+          const res = await fetch(route + '/results?id=' + e.id)
+          if (!res.ok) throw new Error('快照暂不可读，请刷新授权和版本。')
+          const bytes = await res.arrayBuffer()
+          if (!row.isConnected) return
+          if (/\.(png|jpg|jpeg|gif|webp)$/i.test(e.name)) {
+            const url = URL.createObjectURL(new Blob([bytes], { type: 'image/' + e.name.split('.').pop().toLowerCase().replace(/^jpg$/, 'jpeg') }))
+            const img = el('img')
+            img.onload = img.onerror = () => URL.revokeObjectURL(url)
+            img.alt = e.name
+            img.src = url
+            preview.append(img)
+          } else {
+            const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+            if (text.includes('\0')) throw new Error('请下载查看二进制文件。')
+            const area = Object.assign(el('textarea'), { value: text, readOnly: true, rows: 9 })
+            area.setAttribute('aria-label', '选择原文片段')
+            const quote = studyLink('引用选中段落', () => {
+              const start = area.selectionStart, end = area.selectionEnd
+              if (start === end || end - start > 2000) { area.focus(); return problem('请先选择 1–2000 个字符') }
+              const line = pos => area.value.slice(0, pos).split('\n').length
+              annotate(`${reference} 第 ${line(start)}–${line(end - 1)} 行\n> ${area.value.slice(start, end).replaceAll('\n', '\n> ')}\n`)
+            })
+            preview.append(area, quote)
+          }
+        } catch (err) { preview.replaceChildren(note(err instanceof TypeError ? '请下载查看原始文件。' : err.message)) }
+        finally { inspect.disabled = false }
+      })
+      row.append(detail, impact, actions(
+        ...(e.available && e.size <= 2 * 1024 * 1024 ? [inspect] : []),
+        e.available ? Object.assign(el('a', 'link', '下载快照'), { href: route + '/results?id=' + e.id, download: e.name }) : note(e.sha256 ? '访问受限' : '仅原机'),
+        studyLink(e.task + ' 回报', () => showNode(e.task)), ...cite(e.used, '输入'),
+        studyLink('引用并追问', () => annotate(reference))), preview)
+      items.push(row)
+    }
+  } else if (page === 'runs') {
+    items.push(studyLink('打开研究树', () => { show(); if (view) go(undefined, project.id); $('form-tree').click() }))
+    if (!entries.length) items.push(note('发出研究问题后，可以在这里逐项核对任务、回报和交付。'))
+    if (entries.length) {
+      const query = el('select')
+      query.setAttribute('aria-label', '按研究问题筛选')
+      query.add(new Option('全部研究问题', ''))
+      for (const [id, n] of entries) if (!n.under) query.add(new Option(id + ' · ' + n.title, id))
+      const key = project.id + ':question'
+      query.value = shownProject[key] ?? ''
+      if (query.selectedIndex < 0) query.value = ''
+      query.onchange = () => { shownProject[key] = query.value; renderProject() }
+      items.push(query)
+      const related = ([id, n]) => {
+        if (!query.value) return true
+        let root = id
+        while (n?.under) { root = n.under; n = data.nodes[root] }
+        return root === query.value
+      }
+      items.push(...entries.filter(related).map(runCard))
+    }
+  } else {
+    const roster = card('项目成员')
+    if (data.members.some(m => m.unavailable && !m.once)) roster.append(note('有成员的设备授权已失效。先在下方勾选设备，再点成员名称，选择「编辑」并重新确认工作位置。'))
+    const archive = async (member, restore) => {
+      try { await api(route + '/archive', 'POST', { member, restore }); await loadTeam() } catch (err) { problem(err.message) }
+    }
+    roster.append(studyLink('负责人 · 工作过程', () => go('@' + LEAD, scope)))
+    for (const m of data.members) roster.append(actions(studyLink(`${m.name} · ${m.machine}${m.once ? ' · 临时' : m.unavailable ? ' · 待授权' : ''}`, () => showMember(m.name)),
+      ...(data.busy.includes(m.name) ? [stop(m.name)] : m.once ? [] : [studyLink('归档', () => archive(m.name, false))])))
+    for (const name of data.archived) roster.append(actions(note(name + ' · 已归档'), studyLink('恢复', () => archive(name, true))))
+    roster.append(studyLink('新增成员', () => showMember()))
+    const budget = card('项目模型预算')
+    const ceiling = Object.assign(el('input'), { type: 'number', min: '0', step: 'any', placeholder: '项目上限（美元）', value: meter.ceiling ?? '' })
+    ceiling.setAttribute('aria-label', '项目累计模型预算')
+    budget.append(note(spending), note('自启用项目计量起累计。达到上限后暂停新派工，已开始的调用可能超出预算。留空仅使用账户限额。'),
+      actions(ceiling, studyLink('保存预算', async () => {
+        if (!ceiling.reportValidity()) return
+        try { await api(route + '/budget', 'PUT', { ceiling: ceiling.value === '' ? null : Number(ceiling.value) }); await loadTeam() }
+        catch (err) { problem(err.message) }
+      })))
+    items.push(budget, roster, where, foot)
+  }
+  $('project').replaceChildren(...items)
+}
+
 const shownProject = { editing: false }
 function loadProject() {
   if (!state.projects.has(scope)) return show()
   shownProject.editing = false
   renderProject()
-  void loadTeam()
+  if (!team.data) void loadTeam()
 }
 function renderProject() {
   const project = state.projects.get(scope)
   if (!project || panel !== 'project' || shownProject.editing) return
   $('project-name').textContent = project.name
-  const text = team.data?.document ?? ''
-  const about = el('div', 'task'), head = el('div', 'card-head', '<span class="card-title">项目文档</span>'), edit = el('button', 'link', '编辑')
+  const data = team.id === project.id && team.data
+  if (!data) return $('project').replaceChildren()
+  const { document: text, revision } = data
+  const about = el('div', 'task'), head = el('div', 'card-head', '<span class="card-title">研究记录</span>'), edit = el('button', 'link', '编辑')
   edit.type = 'button'
   edit.onclick = () => {
     shownProject.editing = true
-    const form = el('form', 'machine-form', '<textarea name="text" maxlength="16000" placeholder="# 研究问题&#10;&#10;# 目标与完成标准&#10;&#10;# 方法与思路&#10;&#10;# 已经确定的结论"></textarea><div class="machine-error" hidden></div><div class="task-foot"><span>负责人和每个成员都会读到</span><button type="button" class="plain">取消</button><button type="submit">保存</button></div>')
+    const form = el('form', 'machine-form', '<label>研究约束 · 仅你可改<textarea name="protocol" maxlength="4000" placeholder="判据、数据使用范围、实验窗口"></textarea></label><label class="local-only"><input type="checkbox" name="localOnly">个人设备仅登记原机引用</label><small>限制成果快照的交付与读取。不会清除已有副本，也不约束 Shell、模型或网络。</small><label>研究记录<textarea name="text" maxlength="16000" placeholder="# 研究问题&#10;&#10;# 目标与完成标准&#10;&#10;# 方法与思路&#10;&#10;# 已经确定的结论"></textarea></label><div class="machine-error" hidden></div><div class="task-foot"><span>临时成员只读约束，不读研究记录</span><button type="button" class="plain">取消</button><button type="submit">保存</button></div>')
     form.elements.text.value = text
+    form.elements.protocol.value = revision.protocol
+    form.elements.localOnly.checked = revision.localOnly
     const done = () => { shownProject.editing = false; renderProject() }
     form.querySelector('.plain').onclick = done
     form.onsubmit = async (event) => {
       event.preventDefault()
       try {
-        const data = await api(`/api/projects/${project.id}/document`, 'PUT', { text: form.elements.text.value })
-        if (team.id === project.id) team.data = data
+        const data = await api(`/api/projects/${project.id}/document`, 'PUT', { text: form.elements.text.value, protocol: form.elements.protocol.value, localOnly: form.elements.localOnly.checked, base: revision.version })
+        if (team.id === project.id) { team.data = data; renderTree() }
         done()
       } catch (problem) {
         Object.assign(form.querySelector('.machine-error'), { textContent: problem.message, hidden: false })
@@ -2206,7 +2490,7 @@ function renderProject() {
   }
   head.append(edit)
   about.append(head, text.trim() ? el('div', 'task-body md', markdown(text))
-    : el('p', 'hint-text', '还没有内容。负责人会在研究过程中把研究的问题、做法和已经确定的结论写在这里；你也可以自己写，负责人和每个成员都会读到。'))
+    : el('p', 'hint-text', '写下研究问题、方法与判据，负责人会在工作中更新研究记录。'))
   // The machines the project works on: the person may give it more, or take one back, while the work goes on.
   const where = el('div', 'task', '<div class="card-head"><span class="card-title">设备</span></div>'), places = el('div', 'places')
   places.append(...placesPicker(project))
@@ -2215,81 +2499,35 @@ function renderProject() {
   remove.type = 'button'
   remove.onclick = () => removeProject(project)
   foot.append(remove)
-  $('project').replaceChildren(about, where, foot)
+  researchPanel(project, data, about, where, foot)
 }
 
-// A project's research tree, in the chat's place when asked for, with the chat beside it: the requests its team made,
-// each under the one it is a part of, so that the tree is read from what the person asked down to what was found
-// out. A request says who gave it to whom. A dashed line leads to a request from the answer it was given upon: the
-// work it builds on. Each request opens to what was asked and what was answered.
-const NODE = { width: 240, height: 112, gapX: 28, gapY: 56, pad: 36 }
-/** How a request stands, as a mark. */
-const STANDS = { working: ['进行中', 'run'], answered: ['已回答', 'ok'], failed: ['没有完成', 'bad'], stopped: ['已停止', ''] }
+// Keep task completion separate from research findings.
+const STANDS = { working: ['进行中', 'run'], answered: ['已答复', 'ok'], failed: ['未完成', 'bad'], stopped: ['已停止', ''] }
+const nodeStatus = node => node.replyKind === 'combined' ? ['未单独答复', ''] : STANDS[node.state] ?? [node.state, '']
+const workspace = researchWorkspace({
+  api, overlay, flat, markdown, researchView, showNode, lineOf: id => lineOf(id), problem, loadTeam,
+  current: () => team.data,
+  cite: citeProject, sourceLinks,
+  chat: (text = '') => {
+    if (panel) show()
+    if (text) {
+      input.value = (input.value ? input.value + '\n' : '') + text + ' '
+      input.dispatchEvent?.(new Event('input'))
+    }
+    input.focus()
+  },
+  evidence: id => {
+    researchView('evidence')
+    const row = document.getElementById('proof-' + id)
+    row?.scrollIntoView({ block: 'center' })
+    row?.focus({ preventScroll: true })
+  },
+})
 function renderTree() {
-  const data = !view && state.projects.has(scope) && treeShown ? team.data : undefined
-  if (!data) return
-  const ids = Object.keys(data.nodes).sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)))
-  const kids = new Map(), roots = []
-  for (const id of ids) {
-    const { under } = data.nodes[id]
-    if (under && data.nodes[under]) kids.set(under, [...(kids.get(under) ?? []), id])
-    else roots.push(id)
-  }
-  // A request without parts takes the next column; one with parts stands over the middle of them. What the person
-  // asked first is at the top, and each thing they asked later starts a tree of its own under the last.
-  const at = new Map(), step = NODE.width + NODE.gapX
-  let column = 0, columns = 1, depth = -1
-  const place = (id, level) => {
-    const xs = (kids.get(id) ?? []).map((kid) => place(kid, level + 1)), x = xs.length ? (xs[0] + xs.at(-1)) / 2 : column++ * step
-    at.set(id, { x: Math.round(x) + NODE.pad, y: NODE.pad + level * (NODE.height + NODE.gapY) })
-    depth = Math.max(depth, level)
-    return x
-  }
-  for (const id of roots) {
-    column = 0
-    place(id, depth + 1)
-    columns = Math.max(columns, column)
-  }
-  const busy = new Set(data.busy)
-  const shown = ids.map((id) => {
-    const node = data.nodes[id], live = node.state === 'working', doing = live && busy.has(node.to) ? state.activity.get(`project:${team.id}/${node.to}`) : undefined
-    const answer = team.lines.get(node.answer)
-    return { id, ...at.get(id), under: node.under && data.nodes[node.under] ? node.under : undefined, after: node.after && data.nodes[node.after] ? node.after : undefined, title: flat(node.title), state: node.state,
-      from: node.from, to: node.to, gone: face(node.to).gone, line: live ? (doing?.working ? doingText(doing) : '') : flat(answer?.text ?? answer?.reason ?? '').slice(0, 160) }
-  })
-  $('tree-none').hidden = ids.length > 0
-  $('tree-legend').hidden = !ids.length
-  // Drawn only when something changed: nothing is taken from under the pointer by what does not show.
-  const now = JSON.stringify([team.id, shown])
-  if (now === renderTree.shown) return
-  renderTree.shown = now
-  const width = columns * step - NODE.gapX + 2 * NODE.pad, height = (depth + 1) * (NODE.height + NODE.gapY) - NODE.gapY + 2 * NODE.pad
-  const lines = shown.flatMap((node) => {
-    const drawn = []
-    if (node.under) {
-      const from = at.get(node.under), x1 = from.x + NODE.width / 2, y1 = from.y + NODE.height, x2 = node.x + NODE.width / 2, bend = NODE.gapY / 2
-      drawn.push(`<path d="M${x1} ${y1}C${x1} ${y1 + bend} ${x2} ${node.y - bend} ${x2} ${node.y}"/>`)
-    }
-    if (node.after) {
-      // From the side of the answer it was given upon to its own side, bowed below the row where both stand in one.
-      const from = at.get(node.after), right = node.x >= from.x, x1 = from.x + (right ? NODE.width : 0), y1 = from.y + NODE.height - 22, x2 = node.x + (right ? 0 : NODE.width), y2 = node.y + NODE.height - 22
-      const bow = from.y === node.y ? 26 : 0
-      drawn.push(`<path class="after" marker-end="url(#arrow)" d="M${x1} ${y1}C${x1 + (right ? 14 : -14)} ${y1 + bow} ${x2 - (right ? 14 : -14)} ${y2 + bow} ${x2} ${y2}"/>`)
-    }
-    return drawn
-  })
-  const boxes = shown.map((node) => {
-    const [label, tone] = STANDS[node.state], to = face(node.to), from = node.from === PERSON ? '你' : face(node.from).name
-    const box = el('button', `node${node.state === 'working' ? ' live' : ''}${node.from === PERSON ? ' mine' : ''}`,
-      `<span class="node-head"><i class="node-id">${escape(node.id)}</i><b>${escape(node.title)}</b><span class="chip ${tone}">${label}</span></span>`
-      + `<span class="node-role">${avatar(to, true)}${escape(to.name)}<em>← ${escape(from)}</em>${to.machine && to.machine !== 'cloud' ? `<i class="on-machine">${ICONS.device}${escape(to.machine)}</i>` : ''}</span>`
-      + `<span class="node-line${node.state === 'working' ? ' live' : ''}">${escape(node.line)}</span>`)
-    Object.assign(box.style, { left: `${node.x}px`, top: `${node.y}px`, width: `${NODE.width}px`, height: `${NODE.height}px` })
-    return Object.assign(box, { type: 'button', title: node.title, onclick: () => showNode(node.id) })
-  })
-  const canvas = $('tree-canvas')
-  Object.assign(canvas.style, { width: `${width}px`, height: `${height}px` })
-  canvas.replaceChildren(el('div', '', `<svg width="${width}" height="${height}"><defs><marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 8 4 0 8z"/></marker></defs>${lines.join('')}</svg>`).firstChild, ...boxes)
+  if (view || !scope || !treeShown) return
+  const data = team.data
+  workspace.render(data, team.lines, face, state.activity)
 }
 /** A line of the project's chat by its id: one that was read, or read now. */
 const lineOf = async (id) => team.lines.get(id) ?? (await api(`/api/projects/${team.id}/lines?after=${id - 1}`)).lines.find((line) => line.id === id)
@@ -2297,17 +2535,41 @@ const lineOf = async (id) => team.lines.get(id) ?? (await api(`/api/projects/${t
 async function showNode(id) {
   const node = team.data?.nodes[id], project = team.id
   if (!node) return
-  const [label, tone] = STANDS[node.state], to = face(node.to), from = node.from === PERSON ? '你' : face(node.from).name
-  const box = el('div', 'peek-box role-box', `<header><b>${escape(id)}</b><span class="chip ${tone}">${label}</span><em>${escape(from)} → ${escape(to.name)}</em><button type="button" aria-label="关闭">×</button></header>`
+  const [label, tone] = nodeStatus(node), to = face(node.to), from = node.from === PERSON ? '你' : face(node.from).name
+  const box = el('div', 'peek-box role-box', `<header><b>${escape(id)}</b><span class="chip ${tone}">${escape(label)}</span><em>${escape(from)} → ${escape(to.name)}</em><button type="button" aria-label="关闭">×</button></header>`
     + '<div class="role-body"><div class="md"><div class="none">正在读取…</div></div></div><div class="ask-foot"><span class="hint-text"></span><button type="button"></button></div>')
   const [shut, process] = box.querySelectorAll('button'), body = box.querySelector('.md'), close = overlay(box)
   shut.onclick = close
-  box.querySelector('.hint-text').textContent = [node.under ? `属于 ${node.under}` : '', node.after ? `接着 ${node.after} 的结果` : ''].filter(Boolean).join(' · ')
-  Object.assign(process, { textContent: `查看${to.name}的工作过程`, hidden: !!to.gone, onclick: () => { close(); go(`@${node.to}`, project) } })
+  box.querySelector('.hint-text').textContent = [node.under ? `属于 ${node.under}` : '', node.after ? `接着 ${node.after} 的结果` : '', node.machine, node.reason, node.replyKind === 'combined' ? '沿用主任务报告' : ''].filter(Boolean).join(' · ')
+  const target = () => [...timeline.querySelectorAll('.row[data-ref]')].findLast((row) => row.dataset.ref === id)
+  if (!view && target()) {
+    const locate = el('button', 'locate', '定位对话')
+    locate.onclick = () => {
+      close()
+      if (team.id !== project) return
+      const row = target()
+      row?.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' })
+      row?.querySelector('.node-ref')?.focus({ preventScroll: true })
+    }
+    process.before(locate)
+  }
+  if (!to.gone && !to.unavailable && !node.once && !to.once && !(to.at > node.at)) {
+    const follow = el('button', 'follow', `追问 ${escape(to.name)}`)
+    follow.onclick = () => {
+      close()
+      if (team.id !== project) return
+      if (view) go(undefined, project)
+      citeProject('任务 ' + id, node.title)
+      mention(node.to)
+    }
+    process.before(follow)
+  }
+  Object.assign(process, { textContent: `查看 ${to.name} 的工作过程`, onclick: () => { close(); if (team.id === project) go(`@@${id}`, project) } })
   try {
     const [asked, answer] = await Promise.all([lineOf(node.ask), node.answer ? lineOf(node.answer) : undefined])
     const rest = answer ? `<h4>${escape(to.name)}${answer.type === 'fail' ? '没有得出结果' : '的回答'}</h4>${answer.type === 'fail' ? `<p>${escape(answer.reason)}</p>` : markdown(answer.text, fileOf(node.to))}`
       : `<p class="quiet">${node.state === 'working' ? '还在进行中…' : node.state === 'stopped' ? '已被停止，没有回答。' : '这一轮结束了，没有留下回答。'}</p>`
+    if (team.id !== project || !body.isConnected) return
     body.innerHTML = `<h4>${escape(from)}的请求</h4>${markdown(asked?.text ?? node.title, fileOf(node.from))}${rest}`
   } catch (problem) {
     body.innerHTML = `<div class="none">${escape(problem.message)}</div>`
@@ -2337,35 +2599,60 @@ const accountAct = (text, run) => {
  */
 function confirmSelf() {
   const { promise, resolve, reject } = Promise.withResolvers()
-  const over = el('div', 'peek'), box = el('div', 'peek-box confirm-box'), phone = masked(account.person.phone)
-  box.innerHTML = '<header><b>验证身份</b><button type="button" aria-label="关闭">×</button></header><form class="machine-form" novalidate>'
-    + '<p class="hint-text"></p><input name="password" type="password" autocomplete="current-password" placeholder="密码" maxlength="128">'
-    + '<div class="sign-code"><input name="code" inputmode="numeric" autocomplete="one-time-code" placeholder="短信验证码" maxlength="6"><button type="button">获取验证码</button></div>'
-    + '<div class="machine-error" hidden></div><div class="ask-foot"><button type="button" class="link"></button><button type="button">取消</button><button type="submit">确认</button></div></form>'
-  const form = box.querySelector('form'), [hint, password, codes, error] = form.children, [send, other, cancel, go] = form.querySelectorAll('button')
+  const over = el('dialog', 'peek'), box = el('div', 'peek-box confirm-box'), phone = masked(account.person.phone)
+  box.innerHTML = `<header><b>验证身份</b><button type="button" aria-label="关闭">×</button></header>
+    <form novalidate>
+      <div class="sign-ways" role="group" aria-label="验证方式">
+        <button type="button" data-way="code">短信验证码</button>
+        <button type="button" data-way="password">登录密码</button>
+      </div>
+      <p class="hint-text" role="status"></p>
+      <div class="sign-field"><input name="password" type="password" autocomplete="current-password" aria-label="登录密码" placeholder="登录密码" maxlength="128"></div>
+      <div class="sign-field">
+        <input name="code" inputmode="numeric" aria-label="短信验证码" autocomplete="one-time-code" placeholder="短信验证码" maxlength="6">
+        <button type="button">获取验证码</button>
+      </div>
+      <div class="machine-error" role="alert" hidden></div>
+      <div class="ask-foot"><button type="button">取消</button><button type="submit">确认</button></div>
+    </form>`
+  const form = box.querySelector('form'), [ways, hint, passwords, codes, error, foot] = form.children
+  const [cancel, go] = foot.children, send = codes.querySelector('button'), password = form.elements.password
+  const hidePassword = authFields(form)
+  ways.hidden = !account.person.password
   let byCode = !account.person.password
-  const close = (settle) => { over.remove(); document.removeEventListener('keydown', key, true); settle() }
+  const close = (settle) => { over.close(); over.remove(); settle() }
   const refuse = () => close(() => reject(new Error('没有验证身份，这个操作没有进行')))
-  const key = (event) => { if (event.key === 'Escape') { event.stopPropagation(); refuse() } }
+  over.oncancel = refuse
   const fail = (text) => { error.textContent = text ?? ''; error.hidden = !text }
   const draw = () => {
-    password.hidden = byCode
-    codes.hidden = !byCode
-    hint.textContent = `这个操作需要先确认是你本人：${byCode ? `用发到 ${phone} 的短信验证码` : '输入你的登录密码'}。验证后 10 分钟内不用再验证。`
-    other.hidden = !account.person.password
-    other.textContent = byCode ? '改用密码' : '改用短信验证码'
-    fail();
-    (byCode ? form.elements.code : password).focus()
+    passwords.hidden = password.disabled = byCode
+    codes.hidden = form.elements.code.disabled = !byCode
+    hidePassword()
+    for (const button of ways.children) button.setAttribute('aria-pressed', String((button.dataset.way === 'code') === byCode))
+    hint.textContent = byCode ? `向 ${phone} 发送验证码，验证码 5 分钟内有效。` : '请输入登录密码，验证后 10 分钟内无需再次验证。'
+    fail()
+    const field = byCode ? form.elements.code : password
+    field.focus()
+  }
+  for (const button of ways.children) button.onclick = () => {
+    if (button.getAttribute('aria-pressed') === 'true' || go.disabled) return
+    byCode = button.dataset.way === 'code'
+    draw()
   }
   send.onclick = async () => {
     send.disabled = true
     try {
       const response = await fetch('/api/auth/sms/send', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ purpose: 'confirm' }) })
-      if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error ?? '验证码没有发出去')
+      const result = await response.json().catch(() => ({}))
+      if (!response.ok) throw new Error(result.error ?? '验证码没有发出去')
       fail()
-      form.elements.code.focus()
+      if (byCode) {
+        if (result.delivery === 'log') hint.textContent = '本地开发模式不会发送短信。请改用密码，或在服务日志中查看验证码。'
+        else if (result.delivery === 'sms') hint.textContent = `请查看 ${phone} 的短信，验证码 5 分钟内有效。`
+        form.elements.code.focus()
+      }
       for (let left = 60; left > 0 && over.isConnected; left--) {
-        send.textContent = `${left} 秒后重新获取`
+        send.textContent = `${left} 秒后重发`
         await new Promise((next) => setTimeout(next, 1000))
       }
     } catch (problem) {
@@ -2374,7 +2661,6 @@ function confirmSelf() {
     send.textContent = '获取验证码'
     send.disabled = false
   }
-  other.onclick = () => { byCode = !byCode; draw() }
   box.querySelector('header button').onclick = cancel.onclick = refuse
   over.onclick = (event) => { if (event.target === over) refuse() }
   form.onsubmit = async (event) => {
@@ -2393,7 +2679,8 @@ function confirmSelf() {
   }
   over.append(box)
   document.body.append(over)
-  document.addEventListener('keydown', key, true)
+  over.setAttribute('aria-label', '验证身份')
+  over.showModal()
   draw()
   return promise
 }
@@ -2413,10 +2700,9 @@ function showPerson(person) {
 function showUsage({ cost, limit, models }) {
   const tokens = (count) => (count >= 1e6 ? `${(count / 1e6).toFixed(2)}M` : count >= 1e3 ? `${(count / 1e3).toFixed(1)}k` : String(count))
   const limited = limit !== undefined, over = limited && cost >= limit
-  const bar = Object.assign(el('progress', over ? 'bad' : ''), { max: limit, value: Math.min(cost, limit) })
   $('usage').replaceChildren(
     el('div', 'card-head', `<span class="card-title">$${cost.toFixed(2)}${limited ? ` / $${limit.toFixed(2)}` : ''}</span>${over ? '<span class="chip bad">已到上限</span>' : ''}`),
-    ...(limited ? [bar] : []),
+    ...(limited ? [Object.assign(el('progress', over ? 'bad' : ''), { max: limit, value: Math.min(cost, limit) })] : []),
     el('div', 'task-body', models.map((model) => `${escape(model.model)}：${model.calls} 次调用，输入 ${tokens(model.input + model.cached)}（缓存命中 ${tokens(model.cached)}），输出 ${tokens(model.output)}，$${model.cost.toFixed(2)}`).join('<br>')
       || '今天还没有用过模型。'),
     el('p', 'hint-text', `费用按模型的标价估算，北京时间早上 8 点起重新计算。${limited ? '到了上限，当天不再接新的消息和任务，已经在做的会做完。' : ''}`))
@@ -2482,11 +2768,13 @@ function renderPeople(people) {
     const foot = el('div', 'task-foot', `<span>${person.signIns ? `${person.signIns} 处登录 · 最近 ${day(person.lastUsed)}` : '现在没有登录'}</span>`)
     if (!self) foot.append(
       accountAct(person.disabled ? '启用' : '停用', async () => {
-        if (person.disabled || confirm(`停用 ${person.name}？对方会立刻退出登录，启用之前不能再登录。`)) renderPeople((await api(`/api/people/${person.id}/${person.disabled ? 'enable' : 'disable'}`, 'POST')).people)
+        const change = async () => renderPeople((await api(`/api/people/${person.id}/${person.disabled ? 'enable' : 'disable'}`, 'POST')).people)
+        if (person.disabled) await change()
+        else ask({ title: `停用 ${person.name}？`, text: '对方会立刻退出登录，重新启用前无法登录。', danger: true, label: '停用', run: change })
       }),
-      accountAct('删除', async () => {
-        if (confirm(`删除 ${person.name}？对方会立刻退出登录。这个手机号再登录就是一个新成员，看不到现在的对话、项目和设备。`)) renderPeople((await api(`/api/people/${person.id}`, 'DELETE')).people)
-      }),
+      accountAct('删除', async () => ask({ title: `删除 ${person.name}？`, danger: true, label: '删除成员',
+        text: '对方会立刻退出登录。这个手机号再登录就是一个新成员，看不到现在的对话、项目和设备。',
+        run: async () => renderPeople((await api(`/api/people/${person.id}`, 'DELETE')).people) })),
     )
     node.append(foot)
     return node

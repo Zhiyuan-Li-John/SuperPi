@@ -11,6 +11,17 @@ describe('what a ticket\'s agents did, for the person to read', () => {
   const brief = (row: Row): string => (row.kind === 'call' ? `call ${row.tool} ${row.args}` : row.kind === 'result' ? `result ${row.tool}${row.error ? ' (error)' : ''}: ${row.text}`
     : row.kind === 'request' && row.person ? `person: ${row.person.text}` : `${row.kind}: ${row.text}`)
 
+  test('the complete Markdown answer survives the transcript display limit for copying', async () => {
+    const answer = '    first line\n\n# Findings\n\n' + 'A result. '.repeat(2100) + '\n\n```py\nprint("end")\n```\n'
+    const { model, pod, tenant } = stage(closing)
+    model.reply = brain({ ...obedient, assignment: () => [words(answer)] })
+    const cell = await pod('pod-a').cell(tenant('local').id)
+    await say(cell, 'write a detailed report')
+    await quiet(cell)
+    const page = await cell.transcript(cell.tickets()[0]!.id, {})
+    expect(page?.items.flatMap((item) => item.rows)).toContainEqual({ kind: 'said', text: answer })
+  })
+
   test('the worker\'s conversation is read as rows, a page at a time, also while the ticket is at work', async () => {
     const { model, pod, tenant } = stage(closing)
     model.reply = brain({ ...obedient,
