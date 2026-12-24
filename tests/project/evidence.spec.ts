@@ -43,3 +43,22 @@ test('only a matching staged snapshot ID, name, digest and declared use remove a
   expect(localSources([copy, { path: 'input-33de5871-2eda-49b4-a12e-9e7905fa20b8/' + copy.path, sha256 }, ...keep],
     [id], records)).toEqual(keep)
 })
+
+test('an exact earlier input reported by a revision stays visible without asserting a verified dependency', () => {
+  const id = 'a'.repeat(32), sha256 = 'b'.repeat(64)
+  const raw = { ...file(id), sha256, machine: 'cloud', at: 2 }
+  const path = 'input-33de5871-2eda-49b4-a12e-9e7905fa20b8/' + id + '/out'
+  const report = { ...file('report'), at: 3, sources: [{ path, sha256 }] }
+  const inputs = [raw, report, file('later', 'report'), { ...report, id: 'declared', used: [id] }]
+  expect(impactOf(inputs, id, revision).page).toMatchObject([
+    { id: 'report', relation: 'reported-copy' }, { id: 'declared', relation: 'direct' },
+  ])
+  expect(report.used).toEqual([])
+  expect(() => impactOf(inputs.slice(1), id, revision)).toThrow()
+  for (const source of [{ path }, { path, sha256: 'c'.repeat(64) }, { path: 'out', sha256 },
+    { path: path.replace(id, 'f'.repeat(32)), sha256 }, { path: path + '.bak', sha256 },
+    { path: 'other/' + path, sha256 }, { path: path.replace('input-', 'backup-'), sha256 }]) {
+    expect(impactOf([raw, { ...report, sources: [source] }], id, revision).page).toEqual([])
+  }
+  expect(impactOf([raw, { ...report, at: 1 }], id, revision).page).toEqual([])
+})

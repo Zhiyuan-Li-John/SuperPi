@@ -27,7 +27,7 @@ export function scripted(more: FauxModelDefinition[] = []) {
   const models = createModels()
   models.setProvider(faux.provider)
   const model = { provider: faux.provider.id, modelId: faux.getModel().id }
-  const it = { models, model, minds: everywhere(model), thought: [] as { system: string; model: string; thinking: string }[], asked: [] as Asked[], reply: (_asked: Asked): Step => ({ text: '' }),
+  const it = { models, model, minds: everywhere(model), thought: [] as { system: string; model: string; thinking: string }[], asked: [] as Asked[], lastSections: [] as Record<string, string | null>[], reply: (_asked: Asked): Step => ({ text: '' }),
     memory: [] as Remembering[], remember: (_asked: Remembering): object => ({ record: '', line: '', person: '' }) }
   const answer: FauxResponseFactory = (context, options, _state, model) => {
     faux.appendResponses([answer])
@@ -53,6 +53,7 @@ export function scripted(more: FauxModelDefinition[] = []) {
     const asked: Asked = { system: [...parts.values()].join('\n'),
       tools: [...tools],
       lines: messages.filter((message) => message.role !== 'system').map((message) => `${message.role === 'toolResult' ? 'tool' : message.role}: ${said(message.content)}`) }
+    it.lastSections = messages.flatMap(m => m.role === 'system' && m.sections ? [m.sections] : [])
     it.asked.push(asked)
     thought(asked.system)
     const step = it.reply(asked)

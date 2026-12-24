@@ -73,10 +73,146 @@ describe('a project\'s team: a lead and the members it writes, at work on one qu
     await cell.projects.describe(project.id, 'new question', 1)
     expect(book.current(project.id).finding).toBeUndefined()
     expect(book.current(project.id).status).toBe('open')
+    expect(book.current(project.id).basis).toEqual([])
+    expect(team.impact(source).cited).toBeUndefined()
     await a.close()
     const reopened = await pod('next').cell(id)
-    expect(reopened.projects.notebook.current(project.id, 1).finding).toBe('Not all stations passed.')
+    expect(reopened.projects.notebook.current(project.id, 1)).toMatchObject({ finding: 'Not all stations passed.', basis: [source] })
   })
+
+  test('a dispute needs counterevidence, and saving unchanged notes retains both sides', async () => {
+    let basis: string[] = [], against: string[] = []
+    const { cell, project, ask, model } = await study({
+      lead: () => [call('document', { base: 0, text: 'first', finding: 'All passed.', status: 'disputed', basis }),
+        call('document', { base: 0, text: 'second', finding: 'All passed.', status: 'disputed', basis, against }), words('OK')],
+      member: () => ['yes', 'no'].flatMap(path => [call('write', { path, content: path }), call('deliver', { path, method: 'measure' })]).concat(words('done')),
+    })
+    const team = await cell.projects.team(project.id)
+    await team.enroll('station', 'Observe.')
+    await ask('measure', 'station')
+    await quiet(cell)
+    const ids = team.view().evidence.map(e => e.id)
+    basis = [ids[0]!]
+    against = [ids[1]!]
+    await ask('compare')
+    await quiet(cell)
+    expect(answers(lead(model).at(-1)!)).toEqual([expect.stringContaining('counterevidence'), 'Written v1.'])
+    const before = cell.projects.notebook.current(project.id)
+    await cell.projects.describe(project.id, before.text, before.version)
+    expect(cell.projects.notebook.current(project.id)).toEqual(before)
+    await cell.projects.describe(project.id, 'a different claim', before.version)
+    expect(cell.projects.notebook.current(project.id)).toMatchObject({ status: 'open', basis: [], against: [] })
+    expect(cell.projects.notebook.current(project.id, 1)).toMatchObject({ status: 'disputed', basis, against })
+  })
+
+  test('availability of cited snapshots follows the grant, without rewriting a finding on withdrawal', async () => {
+    let basis: string[] = []
+    const { cell, project, ask, model } = await study({
+      member: () => [call('write', { path: 'reading', content: '2' }), call('deliver', { path: 'reading', method: 'sample' }), words('done')],
+      lead: g => g.text === 'record' ? [call('document', { base: 0, text: 'reading', finding: 'Sample was 2.', status: 'supported', basis }), words('Recorded.')]
+        : [call('document', { version: 1 }), words('Read.')],
+    }, ['lab'])
+    const team = await cell.projects.team(project.id)
+    await team.enroll('station', 'Measure.', 'lab')
+    await ask('submit', 'station')
+    await quiet(cell)
+    basis = [team.view().evidence[0]!.id]
+    await ask('record')
+    await quiet(cell)
+    const ref = cell.projects.notebook.current(project.id)
+    expect(ref.status).toBe('supported')
+    await ask('check')
+    await quiet(cell)
+    expect(lead(model).at(-1)!.system).not.toContain('unavailable for review')
+    await cell.projects.give(project.id, [])
+    await cell.projects.give(project.id, ['lab'])
+    await ask('check again')
+    await quiet(cell)
+    const last = lead(model).at(-1)!
+    expect(last.system).toContain('unavailable for review')
+    expect(JSON.parse(answers(last).at(-1)!)).toMatchObject({ unavailableSnapshots: basis })
+    expect(cell.projects.notebook.current(project.id)).toEqual(ref)
+    await expect(team.result(basis[0]!)).rejects.toThrow()
+  })
+
+  test('the lead can locate old notes in this project and read the full revision behind a preview', async () => {
+    const query = '塔%_🧪'
+    const { cell, project, ask, model } = await study({
+      lead: () => [call('document', { query }), call('document', { version: 1 }), words('OK')],
+    })
+    const book = cell.projects.notebook
+    const other = await cell.projects.create('other')
+    await cell.projects.describe(other.id, query + ' unrelated', 0)
+    const text = '🌱'.repeat(3000) + query + '🔬'.repeat(80) + ' end'
+    await cell.projects.describe(project.id, text)
+    await cell.projects.describe(project.id, '塔AB🧪', 1, query)
+    await cell.projects.describe(project.id, 'new scope', 2, '')
+    book.save(project.id, { text: 'latest', base: 3, finding: query + ' inconclusive' }, 'lead')
+    const before = book.current(project.id)
+    await ask('look up')
+    await quiet(cell)
+    const [page, full] = answers(lead(model).at(-1)!).map(item => JSON.parse(item))
+    expect(page).toEqual({ scanned: { newest: 4, oldest: 0 }, matches: [
+      { version: 4, field: 'finding', preview: query + ' inconclusive' },
+      { version: 2, field: 'protocol', preview: query },
+      { version: 1, field: 'text', preview: '…' + '🌱'.repeat(40) + query + '🔬'.repeat(60) + '…' },
+    ] })
+    expect(full).toMatchObject({ version: 1, text })
+    expect(book.current(project.id)).toEqual(before)
+  })
+
+  test('searches cannot be combined with writes or exact-version reads', async () => {
+    const { cell, project, ask, model } = await study({
+      lead: () => [{ query: 'x', text: 'oops', base: 0 }, { query: 'x', version: 0 }, { before: 2, text: 'oops' }, { query: ' ' }]
+        .map(args => call('document', args)).concat(words('OK')),
+    })
+    await ask('mixed modes')
+    await quiet(cell)
+    const results = answers(lead(model).at(-1)!)
+    expect(results).toHaveLength(4)
+    for (const result of results) expect(result).toContain('nonblank query')
+    expect(cell.projects.notebook.current(project.id).version).toBe(0)
+  })
+
+  test('a revision cursor skips new saves and can continue past an empty scan', async () => {
+    const { cell, project } = await study({})
+    const book = cell.projects.notebook
+    for (let base = 0; base < 130; base++) book.save(project.id, { base, text: (base ? 'item ' : 'first item ') + base }, 'person')
+    const page = book.search(project.id, 'item')
+    expect(page.matches).toHaveLength(12)
+    expect(page.nextBefore).toBe(119)
+    expect(book.search(project.id, 'first')).toEqual({ scanned: { newest: 130, oldest: 3 }, matches: [], nextBefore: 3 })
+    book.save(project.id, { base: 130, text: 'first item again' }, 'person')
+    expect(book.search(project.id, 'item', page.nextBefore).matches[0]!.version).toBe(118)
+    expect(book.search(project.id, 'first', 3)).toEqual({ scanned: { newest: 2, oldest: 0 }, matches: [{ version: 1, field: 'text', preview: 'first item 0' }] })
+  })
+
+  test('unchanged study notes appear once across protocol changes and clear on replacement', async () => {
+    const { cell, project, ask, model } = await study({ lead: () => [words('OK')], member: () => [words('OK')] })
+    const team = await cell.projects.team(project.id)
+    await team.enroll('station', 'Observe.')
+    const body = 'Parameter log\n' + '样本记录🧪\n'.repeat(700) + 'full-end-marker'
+    for (const [base, text] of [body, body, 'replacement', ''].entries()) {
+      await cell.projects.describe(project.id, text, base, 'rule-' + base)
+      await ask('update')
+      await quiet(cell)
+      expect(JSON.stringify(model.lastSections).split('full-end-marker')).toHaveLength(2)
+      await ask('check', 'station')
+      await quiet(cell)
+      const resident = of(model, 'station').at(-1)!
+      expect(resident.tools).not.toContain('document')
+      for (const asked of [lead(model).at(-1)!, resident]) {
+        expect(asked.system).toContain('rule-' + base)
+        expect(asked.system).toContain(text || 'not written yet')
+        expect(asked.system.includes('full-end-marker')).toBe(base < 2)
+        if (base === 3) expect(asked.system).not.toContain('replacement')
+      }
+    }
+    // These are the provider's actual accumulated system messages, not the rendered projection.
+    const transcript = JSON.stringify(model.lastSections)
+    expect(transcript.split('full-end-marker')).toHaveLength(2)
+    expect(transcript).toContain('rule-3')
+  }, 10_000)
 
   test('declared local sources remain separate from snapshots and grants after restart', async () => {
     const hash = 'a'.repeat(64)
@@ -197,11 +333,15 @@ describe('a project\'s team: a lead and the members it writes, at work on one qu
     writeFileSync(join(path, 'PROJECT.md'), 'Legacy hypothesis')
     expect(cell.projects.places(project.id)[1]?.folder).toBe(join(dirs.lab!, 'projects', 'study'))
     expect(cell.projects.document(project.id)).toBe('Legacy hypothesis')
+    const legacy = [{ version: 0, field: 'text', preview: 'Legacy hypothesis' }]
+    expect(cell.projects.notebook.search(project.id, 'Legacy').matches).toEqual(legacy)
     cell.projects.describe(project.id, 'Revised', 0)
     writeFileSync(join(path, 'PROJECT.md'), 'edit outside project')
     await a.close()
     const next = await pod('next').cell(id)
     expect(next.projects.notebook.current(project.id, 0).text).toBe('Legacy hypothesis')
+    expect(next.projects.notebook.search(project.id, 'Legacy').matches).toEqual(legacy)
+    expect(next.projects.notebook.search(project.id, 'edit outside project').matches).toEqual([])
     expect(next.projects.document(project.id)).toBe('Revised')
   })
 
@@ -297,6 +437,7 @@ describe('a project\'s team: a lead and the members it writes, at work on one qu
       expect(reviewer.system).toContain('Check full interval.')
       expect(reviewer.system).not.toMatch(/withhold-this-outcome|private-brief/)
       expect(reviewer.tools).not.toContain('history_read')
+      expect(reviewer.tools).not.toContain('document')
       expect(reviewer.tools).not.toContain('ask')
       expect(answers(reviewer)[0]).toContain('first-487')
       const copy = team.view().evidence.at(-1)!
@@ -413,6 +554,7 @@ describe('a project\'s team: a lead and the members it writes, at work on one qu
     expect(of(model, 'meter')).toHaveLength(1)
     if (action === 'expire') {
       const deadline = check()!.reconnectUntil!
+      expect(deadline - check()!.until).toBe(24 * 3600_000)
       await a.close()
       const now = Date.now, advance = deadline - now() + 100
       const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + advance)
@@ -435,6 +577,53 @@ describe('a project\'s team: a lead and the members it writes, at work on one qu
       expect(team.view().nodes.t2?.state).toBe('stopped')
       expect(of(model, 'meter')).toHaveLength(1)
     }
+  }, 15_000)
+
+  test.each(['same owner', 'new owner'])('a twenty-minute absence resumes both checks on a device event (%s)', async mode => {
+    const receipt = randomUUID()
+    const { cell, a, pod, root, id, dirs, project, ask, model } = await study({
+      lead: g => g.head === 'from the person' ? [assign('early', 'collect'), assign('late', 'collect'), words('')] : [words('noted')],
+      member: (_, name, asked) => [bash(`echo submitted >> ${name}.log`),
+        call('wait', { seconds: name === 'early' ? 60 : 1080, job: name }),
+        ...(answers(asked).some(s => s.includes('status unknown')) ? [words('unknown')]
+          : [call('read', { path: 'receipt' }), words(answers(asked).some(s => s.includes(receipt)) ? 'verified' : 'missing')])],
+    }, ['lab'], { sweep: 80 })
+    const team = await cell.projects.team(project.id)
+    for (const name of ['early', 'late']) await team.enroll(name, 'Measure', 'lab')
+    const folder = team.where('late')!.folder
+    await ask('start')
+    await expect.poll(() => Object.values(team.view().nodes).filter(n => n.checkpoint)).toHaveLength(2)
+    const db = Devices.open(join(root, 'devices', 'devices.sqlite'), () => 0)
+    const device = db.get(id, 'lab')!.id
+    const now = Date.now
+    let minutes = 0
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + minutes * 60_000)
+    try {
+      db.absent(device, 'pod')
+      await a.close()
+      // Both checks are overdue, one by more than the former five minute limit.
+      minutes = 19
+      const waiting = pod('pod-a')
+      await expect.poll(() => waiting.loaded(id)?.busy, { timeout: 4000 }).toBe(true)
+      const mid = await waiting.loaded(id)!.projects.team(project.id)
+      await expect.poll(() => Object.values(mid.view().nodes).filter(n => n.checkpoint?.reconnectUntil)).toHaveLength(2)
+      for (const { checkpoint } of Object.values(mid.view().nodes)) {
+        if (checkpoint) expect(checkpoint.reconnectUntil).toBe(checkpoint.until + 24 * 3600_000)
+      }
+      expect(of(model, 'early')).toHaveLength(2)
+      expect(of(model, 'late')).toHaveLength(2)
+      if (mode === 'new owner') await waiting.close()
+      writeFileSync(join(folder, 'receipt'), receipt)
+      minutes = 20
+      db.present(device, 'other-pod', { system: 'linux-x64', host: 'lab', folder: dirs.lab!, version: 'test' })
+      const recovered = mode === 'new owner' ? pod('pod-a') : waiting
+      await expect.poll(() => recovered.loaded(id)?.busy, { timeout: 4000 }).toBe(false)
+      const lines = await chat(recovered.loaded(id)!, project.id)
+      expect(lines).toContain('t2 early => lead: verified')
+      expect(lines).toContain('t3 late => lead: verified')
+      for (const name of ['early', 'late']) expect(readFileSync(join(folder, name + '.log'), 'utf8')).toBe('submitted\n')
+      await recovered.close()
+    } finally { clock.mockRestore(); db.close() }
   }, 15_000)
 
   test('a standalone service resumes unattended work after its deadline with no page or new message', async () => {
@@ -511,6 +700,26 @@ describe('a project\'s team: a lead and the members it writes, at work on one qu
     expect(Object.values(team.view().nodes).find(n => n.retryOf === 't2')).toMatchObject({ state: 'answered', to: 'long' })
     expect(readFileSync(join(project.folder, 'job.log'), 'utf8')).toBe('submitted\n')
   }, 25_000)
+
+  test('a second question can revisit an earlier branch without giving it the new answer', async () => {
+    const { cell, project, ask } = await study({
+      lead: g => g.head !== 'from the person' ? [words('Summary ' + g.text)]
+        : g.text === 'first' ? [member('reader'), assign('reader', 'first'), words('')]
+        : [assign('reader', 'again', 't2'), words('')],
+      member: g => [words('checked ' + g.text)],
+    })
+    await ask('first')
+    await quiet(cell)
+    await ask('next')
+    await quiet(cell)
+    const team = await cell.projects.team(project.id)
+    const summaries = (await team.lines()).lines.filter(l => l.type === 'say')
+    expect(summaries).toMatchObject([{ node: 't1', text: 'Summary checked first' }, { node: 't3', text: 'Summary checked again' }])
+    expect(team.view().nodes).toMatchObject({
+      t1: { reports: [{ line: summaries[0]!.id }] }, t3: { reports: [{ line: summaries[1]!.id }] },
+      t4: { origin: 't3', under: 't2' },
+    })
+  })
 
   test('history resolves an old assignment after another answer and reopening, without a new assignment', async () => {
     const { model, a, pod, cell, project, ask, id } = await study({
@@ -765,6 +974,10 @@ describe('a project\'s team: a lead and the members it writes, at work on one qu
     ])
     // The tree: what the lead gave upon the person's request is under it, and what it gave upon an answer comes after that answer.
     expect(await tree(cell, project.id)).toEqual(['t1 person -> lead: answered', 't2 lead -> counter under t1: answered', 't3 lead -> checker under t1 after t2: answered'])
+    const team = await cell.projects.team(project.id)
+    const reply = (await team.lines()).lines.at(-1)!
+    expect(reply).toMatchObject({ type: 'say', node: 't1' })
+    expect(team.view().nodes).toMatchObject({ t1: { reports: [{ at: reply.at, line: reply.id }] }, t2: { origin: 't1' }, t3: { origin: 't1' } })
     // The members work in the project's folder on the cloud's machine, which the lead reads.
     expect(readFileSync(join(project.folder, 'rows.txt'), 'utf8')).toBe('3\n')
     expect(answers(lead(model).at(-1)!).at(-1)).toContain('3')

@@ -1,5 +1,11 @@
 import { expect, it } from 'vitest'
-import { messageSpans, userMessage } from '../web/message-format.js'
+import { messageSpans, tableCells, userMessage } from '../web/message-format.js'
+
+it('keeps absolute errors and code with pipes in their Markdown columns', () => {
+  expect(tableCells('| \\|r\\|>3 像素 | 2 / 0.2 | 0 / 0.0 | B |')).toEqual(['|r|>3 像素', '2 / 0.2', '0 / 0.0', 'B'])
+  expect(tableCells('| `x|y` | | 0 |')).toEqual(['`x|y`', '', '0'])
+  expect(tableCells('| x\\\\| 2 |')).toEqual(['x\\\\', '2'])
+})
 
 it('renders the same Chinese emphasis and file name in a user bubble as in the draft', () => {
   const text = '找到了，**32 张 Cursor 发票**已打包，下载 `账单.zip`。\n\n原件在**桌面 → 10月账单**。'

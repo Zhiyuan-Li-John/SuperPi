@@ -40,7 +40,7 @@ export class Last {
 export const TURNS = 200
 
 /** What an agent does right now, for whoever shows it at work; `agent` names the subagent that does it, `waiting` says that all of it waits for an answer from outside. */
-export type Activity = { working: boolean; waiting?: boolean; agent?: string; tool?: string; detail?: string }
+export type Activity = { working: boolean; waiting?: boolean; agent?: string; tool?: string; detail?: string; progress?: { id: string; text: string } }
 
 /** A subagent as the person sees it: where it works, and whether it is at work. */
 export type Member = { name: string; machine: string; folder: string; working: boolean }
@@ -137,6 +137,8 @@ export type Kind = {
    * stopped with the next thing it is given. `said` is the last thing it said. Without this, such an end is told to `failed`.
    */
   paused?: (turns: number, said: string) => void
+  /** Identify the request to which a public update in this generation belongs. */
+  progressFor?: (input: string) => string | undefined
   activity?: (activity: Activity) => void
   /** Its subagents changed: who there is, where each works, and which the agent waits for. */
   team?: (members: Member[]) => void
@@ -457,6 +459,10 @@ export class Agents {
     // The agent's own conversation is told its sections; those of its subagents are not. Which skills there are, an
     // agent that works somewhere and its subagents alike are told, where the agent's sections have it.
     let own: number | undefined
+    // The same model response can start several tools. Carry only its public text
+    // to their existing activity events. A later generation replaces the map.
+    let question: string | undefined
+    const updates = new Map<string, NonNullable<Activity['progress']>>()
     const told = home && skills ? (kind.sections?.includes('skills') ? kind.sections : ['skills' as const, ...(kind.sections ?? [])]) : (kind.sections ?? []).filter((one) => one !== 'skills')
     registry.install(defineExtension({ name: 'host', tools: host,
       sections: told.map((one) => (one === 'skills' ? skills!.section() : section(one.key, (input) => (input.conversationId === own ? one.render() : undefined)))),
@@ -464,7 +470,8 @@ export class Agents {
         const { name } = call, args = (call.arguments ?? {}) as Record<string, unknown>
         const detail = shown(args)
         const agent = await crew?.name(api, api.conversationId, CONTEXT)
-        kind.activity?.({ working: true, ...(agent ? { agent } : {}), ...(name ? { tool: name } : {}), ...(detail ? { detail: detail.replace(/\s+/g, ' ').slice(0, 160) } : {}) })
+        const progress = api.conversationId === own && !call.parent ? updates.get(call.id) : undefined
+        kind.activity?.({ working: true, ...(agent ? { agent } : {}), ...(name ? { tool: name } : {}), ...(progress ? { progress } : {}), ...(detail ? { detail: detail.replace(/\s+/g, ' ').slice(0, 160) } : {}) })
         if (!permit || !WRITERS.has(name)) return undefined
         return gate(permit, async () => ({ ...(agent ? { agent } : {}), tool: name, args,
           place: await where({ read: api, conversationId: api.conversationId, cwd: (await api.snapshot(AgentDoc, api.conversationId, context))?.cwd }) }), api, context,
@@ -476,6 +483,23 @@ export class Agents {
         return meter ? meter.told(api.conversationId, result) : result
       } }),
       ...(meter ? [hook(GenerationTask, { beforeRequest: (_request, api) => { meter.asked(api.conversationId); return undefined }, afterResponse: (message, api) => { meter.answered(api.conversationId, message) } })] : []),
+      ...(kind.progressFor ? [hook(GenerationTask, {
+        beforeRequest: (request, api) => {
+          if (api.conversationId !== own) return undefined
+          updates.clear()
+          const input = request.messages.findLast(message => message.role === 'user')
+          const content = input?.content
+          question = kind.progressFor?.(answerText(Array.isArray(content) ? content.slice(0, 1) : content))
+          return undefined
+        },
+        afterResponse: (message, api) => {
+          if (api.conversationId !== own || !question) return
+          const calls = message.content.filter(block => block.type === 'toolCall')
+          if (!calls.length) return
+          const text = answerText(message.content).trim()
+          if (text && text.length <= 320) for (const call of calls) updates.set(call.id, { id: question, text })
+        },
+      })] : []),
       // Every answer of a model is counted for the person, whichever agent asked: what goes wrong with the count is not the agent's to hear of.
       ...(spent ? [hook(GenerationTask, { afterResponse: (message) => { try { spent(message) } catch (error) { report(error) } } })] : []),
       // How things stand goes with the request alone, after the last thing the agent was given: what is stored, and cached, stays as it was.

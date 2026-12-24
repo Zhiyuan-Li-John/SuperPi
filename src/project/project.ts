@@ -11,8 +11,8 @@
 import { BACKGROUND_CONTEXT as CONTEXT } from '@earendil-works/chord/context'
 import { type AssistantMessage, withClientIdentity } from '@earendil-works/pi-ai'
 import type { Models } from '@earendil-works/pi-ai/models'
-import { type AgentChange, type Conversation, type ConversationId, createRegistry, defineExtension, GenerationTask, Harness, hook, LiveDoc, type PromptSection, section, type SettledSubmissionRecord,
-  type SubmissionId, type TaskId, type ToolRegistration, ToolTask, type Tx } from '@earendil-works/pi-durable'
+import { type AgentChange, type Conversation, type ConversationId, createRegistry, defineExtension, GenerationTask, Harness, hook, LiveDoc, type PromptInput, type PromptSection, section, type SettledSubmissionRecord,
+  type SubmissionId, type TaskGraph, type TaskId, type ToolRegistration, ToolTask, type Tx } from '@earendil-works/pi-durable'
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node'
 import { exactEdit } from '../tools/edit.ts'
 import { createReadTool, createWriteTool } from '@earendil-works/pi-durable/tools'
@@ -31,8 +31,8 @@ import { LEAD_PROMPT, MEMBER_PROMPT } from '../prompts.ts'
 import type { Skills } from '../skills.ts'
 import { bash } from '../tools/bash.ts'
 import type { Toolbox } from '../tools/index.ts'
-import { activeRequests, Board, type BoardState, combined, halt, LEAD, LIMITS, LINE, type Line, made, type Member, type Node, noted, PERSON, Refused, releaseUnused, request, retire, rouse, said, stands, type Station, write } from './board.ts'
-import { authorized, enroll, evidenceImpact, leadTools, memberName, memberTools, placed, sourceAccess, validSource, type TeamHost } from './team.ts'
+import { activeRequests, Board, type BoardState, combined, Contact, halt, LEAD, LIMITS, LINE, type Line, made, type Member, nameOf, type Node, noted, PERSON, questionOf, Refused, releaseUnused, request, retire, rouse, said, stands, type Station, write } from './board.ts'
+import { authorized, enroll, evidenceImpact, leadTools, memberName, memberTools, placed, sourceAccess, unavailableSnapshots, validSource, type TeamHost } from './team.ts'
 import { historyTools } from './history.ts'
 import { HistorySearch } from './history-search.ts'
 
@@ -83,7 +83,7 @@ export type TeamOptions = {
 /** A line of the chat with its id: the lines of a project are in the order of their ids. */
 export type Shown = Line & { id: number }
 /** A team as the person sees it: its requests, its members, who of them has something under way, and how many requests it made on its own of how many it may. */
-export type TeamView = { evidence: (Omit<Evidence, 'grant'> & { available: boolean })[]; archived: string[]; nodes: Record<string, Node>; members: (Omit<Member, 'conversation' | 'grant'> & { name: string; unavailable?: boolean })[]; busy: string[]; requests: number; limit: number; working: boolean }
+export type TeamView = { evidence: (Omit<Evidence, 'grant'> & { available: boolean })[]; archived: string[]; nodes: Record<string, Node>; members: (Omit<Member, 'conversation' | 'grant'> & { name: string; unavailable?: boolean })[]; busy: string[]; reporting?: string[]; requests: number; limit: number; working: boolean }
 
 const failure = (settled: SettledSubmissionRecord, turns: number): string => {
   if (settled.status !== 'unanswered') return settled.status
@@ -100,6 +100,7 @@ export class Team {
   /** The submissions that are followed here. */
   readonly #following = new Set<string>()
   readonly #watches: { stop: () => Promise<unknown> }[] = []
+  readonly #contacts = new Map<string, () => void>()
   #working = false
   #closed = false
   /** What the team's tools ask of this host: the person's own writes of a member ask the same. */
@@ -145,7 +146,10 @@ export class Team {
       lead: () => team!.#root.id,
       member: once => ({ ...model(minds.member), tools: once ? independent : working, instructions: MEMBER_PROMPT }),
       places: options.places,
-      connected: machine => machines.connected(machine),
+      responding: async (conversation, signal) => {
+        const location = where(conversation)
+        return !!location && (location.machine === CLOUD || machines.responding(location, signal))
+      },
       reachable: (machine) => machines.reachable(machine),
       prepare: async (location) => {
         const made = await machines.at(location).createDir(location.folder, { recursive: true }, CONTEXT)
@@ -173,6 +177,9 @@ export class Team {
     const skilled = skills?.section()
     // One bounded probe per machine per open team. No host/network details go to the lead or peers.
     const runtime = new Map<string, Promise<string | undefined>>()
+    // pi renders sections in order for one PromptInput. Share that exact revision, never a
+    // conversation-wide cache. A protocol or access change need not repeat unchanged notes.
+    const notes = new WeakMap<PromptInput, string>()
     registry.install(defineExtension({ name: 'project', tools: [...working, ...management],
       // In the order of how seldom each changes.
       sections: [
@@ -213,6 +220,8 @@ export class Team {
             }
           }
           const document = helper?.once ? '' : revision.text.trim()
+          const missing = helper?.once ? 0 : unavailableSnapshots(host, revision, board()).length
+          if (document) notes.set(input, "The project's document:\n\n" + document)
           return [`The project: ${name}. Its folder on each of its machines:`, ...options.places().flatMap((place) => {
             if (helper?.once && place.machine !== helper.machine) return []
             if (helper?.inputFolder) return [`- ${place.machine}:${helper.inputFolder} (assignment directory)`, ...(place.requirements ? [place.requirements] : [])]
@@ -220,9 +229,12 @@ export class Team {
             return [`- ${locationText(place)}${place.about ? ` (${place.about})` : ''}`, ...(notes ? ['', notes, ''] : [])]
           }), '', `Study notes v${revision.version}. Protocol revision ${revision.protocolVersion}.`,
           ...scopes, ...(helper?.once ? [] : [`Finding status: ${revision.status}${revision.finding ? ` — ${revision.finding}` : ''}. Evidence for: ${revision.basis.length}, against: ${revision.against.length}.`]),
+          ...(missing ? [`Recorded finding. Cited snapshots unavailable for review: ${missing}.`] : []),
           ...(latest.localOnly ? ['Device results are local references only. Do not send any files from personal devices.'] : []),
-          ...(revision.protocol ? ['Constraints set by the person:', revision.protocol] : []), ...(document ? ['The project\'s document:', '', document] : helper?.once ? [] : ['The project\'s document is not written yet.'])].join('\n')
+          ...(revision.protocol ? ['Constraints set by the person:', revision.protocol] : []),
+          ...(!document && !helper?.once ? ["The project's document is not written yet."] : [])].join('\n')
         }),
+        section('study_notes', input => notes.get(input)),
         told('team', (name) => {
           const members = Object.entries(board()?.members ?? {})
           if (name === LEAD) {
@@ -290,9 +302,9 @@ export class Team {
       const graph = await harness.watchTaskGraph(CONTEXT)
       team.#watches.push(watch, graph)
       team.#attend(watch.value)
-      team.#rests(activityOf(graph.value, undefined) !== 'settled')
+      team.#tasks(graph.value, true)
       watch.start(async (call) => { if (call.kind === 'value') team!.#attend(call.value) })
-      graph.start(async (call) => { if (call.kind === 'value') team!.#rests(activityOf(call.value, undefined) !== 'settled') })
+      graph.start(async (call) => { if (call.kind === 'value') team!.#tasks(call.value) })
       if (Object.values(watch.value.members).some(m => m.once)) {
         await harness.commit(async tx => releaseUnused(tx, await tx.doc(Board)), CONTEXT)
       }
@@ -325,7 +337,12 @@ export class Team {
       const visible = allowed(item)
       return { ...publicItem, ...(visible && sources ? { sources } : {}), available: visible && !!item.sha256 }
     })
-    return { nodes: board.nodes, evidence, archived: Object.keys(board.archived ?? {}).filter(name => !name.startsWith('@')), members, busy: [...busy], requests: board.requests, limit: LIMITS.requests, working: this.working }
+    const reporting = new Set<string>()
+    for (const open of Object.values(board.open)) {
+      const origin = questionOf(board, open.report)
+      if (origin) reporting.add(origin)
+    }
+    return { nodes: board.nodes, evidence, ...(reporting.size ? { reporting: [...reporting] } : {}), archived: Object.keys(board.archived ?? {}).filter(name => !name.startsWith('@')), members, busy: [...busy], requests: board.requests, limit: LIMITS.requests, working: this.working }
   }
 
   /**
@@ -598,6 +615,8 @@ export class Team {
   /** Closes the harness: what the team had under way stays as it is stored, for whoever opens it next. */
   async close(): Promise<void> {
     this.#closed = true
+    for (const stop of this.#contacts.values()) stop()
+    this.#contacts.clear()
     await Promise.allSettled(this.#watches.map((watch) => watch.stop()))
     try { await this.#harness.close(CONTEXT) } finally { this.#history.close() }
   }
@@ -605,6 +624,33 @@ export class Team {
   async #members(): Promise<Conversation[]> {
     const found = await Promise.all(Object.values(this.#board.members).map((member) => this.#harness.conversation(member.conversation, CONTEXT)))
     return found.filter((conversation) => conversation !== undefined)
+  }
+
+  /** Rebuild subscriptions from pi's committed sleeps, including when this service takes over. */
+  #tasks(graph: TaskGraph, opening = false): void {
+    if (this.#closed) return
+    this.#rests(activityOf(graph, undefined) !== 'settled')
+    const stale = new Set(this.#contacts.keys())
+    for (const task of Object.values(graph.tasks)) {
+      if (task.state.status !== 'sleeping' || task.abortRequested) continue
+      const contact = task.state.signals?.find(s => s.signal === Contact.name)
+      if (!contact || stale.delete(contact.key)) continue
+      const member = this.#board.members[nameOf(this.#board, task.conversationId)]
+      if (!member) continue
+      const wake = () => {
+        if (this.#closed) return
+        void this.#harness.signal(task.id, Contact, contact.key, {}, CONTEXT)
+          .catch(error => { if (!this.#closed) this.#options.report?.(error) })
+      }
+      const machines = this.#options.machines
+      this.#contacts.set(contact.key, machines.onContact(member.machine, wake))
+      // It may have reconnected while the old service was down; do not wait for another handshake.
+      if (opening && (!authorized(this.#host, member) || machines.connected(member.machine))) wake()
+    }
+    for (const key of stale) {
+      this.#contacts.get(key)!()
+      this.#contacts.delete(key)
+    }
   }
 
   #rests(working: boolean): void {
@@ -679,12 +725,19 @@ export class Team {
       if (stopped) return
       const shared = done ? board.voiced[done] : undefined
       // An answer is a line of the chat once, whatever it answers; a run that ended without a word says nothing there.
-      if (shared !== undefined || (done && !text)) return void (node && shared !== undefined && (node.answer = shared))
+      if (done && !text) return
+      const origin = questionOf(board, open.report)
+      const owner = origin && board.nodes[origin]
       const from = node?.to ?? LEAD
-      const line = await write(tx, board, !done ? { type: 'fail', at, ...(id ? { node: id } : {}), from, reason: failure(settled, turns) }
-        : id && node ? { type: 'answer', at, node: id, from, to: node.from, text } : { type: 'say', at, from, text })
+      const target = id ?? origin
+      const line = shared ?? await write(tx, board, !done ? { type: 'fail', at, ...(target ? { node: target } : {}), from, reason: failure(settled, turns) }
+        : id && node ? { type: 'answer', at, node: id, from, to: node.from, text } : { type: 'say', at, ...(origin ? { node: origin } : {}), from, text })
+      if (owner && owner.answer !== line && !owner.reports?.some(r => r.line === line)) {
+        owner.reports ??= []
+        owner.reports.push({ at, line, ...(!done ? { reason: failure(settled, turns) } : {}) })
+      }
       if (node) node.answer = line
-      if (done) {
+      if (done && shared === undefined) {
         board.voiced[done] = line
         for (const old of Object.keys(board.voiced).slice(0, -VOICED)) delete board.voiced[old]
       }

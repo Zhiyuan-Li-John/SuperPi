@@ -2,7 +2,7 @@ import { rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { BACKGROUND_CONTEXT as CONTEXT, withAbortSignal } from '@earendil-works/chord/context'
 import type { ExecutionEnv } from '@earendil-works/pi-durable/env'
-import { type Connection, nodePlatform, RemoteExecutionEnv, sshConnection } from '@earendil-works/pi-env'
+import { type Connection, nodePlatform, RemoteError, RemoteExecutionEnv, sshConnection } from '@earendil-works/pi-env'
 import type { Fleet } from '../devices/fleet.ts'
 import type { Device } from '../devices/store.ts'
 import { Refused as Refusal } from './tools.ts'
@@ -250,6 +250,28 @@ export class Machines {
     if (name === CLOUD) return !!this.#cloud
     const device = this.#options.fleet?.store.get(this.#options.tenant, name)
     return !!device?.bound && !!device.pod
+  }
+
+  onContact(name: string, notify: () => void): () => void {
+    const store = this.#options.fleet?.store
+    const device = store?.get(this.#options.tenant, name)
+    return store && device ? store.onContact(device.id, notify) : () => {}
+  }
+
+  /** A laptop can sleep between beats. A cached daemon handshake cannot confirm it will answer now. */
+  async responding(place: Location, lifetime?: AbortSignal): Promise<boolean> {
+    if (!this.connected(place.machine) || lifetime?.aborted) return false
+    const env = this.at(place)
+    if (!(env instanceof RemoteExecutionEnv)) return true
+    const timeout = AbortSignal.timeout(2000)
+    const signal = lifetime ? AbortSignal.any([lifetime, timeout]) : timeout
+    try {
+      await env.connection.request('lstat', { path: place.folder }, { signal })
+      return true
+    } catch (error) {
+      // A filesystem error is also a live reply. Let the member inspect the missing or inaccessible folder.
+      return !signal.aborted && error instanceof RemoteError && ['ENOENT', 'ENOTDIR', 'EACCES', 'EPERM'].includes(error.code)
+    }
   }
 
   /** Where a machine takes what makes it the device, with a fresh code in it: whichever machine connects with it first is the device from then on. */

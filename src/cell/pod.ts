@@ -212,6 +212,7 @@ export class Pod {
    * nobody may be asking about, goes on here.
    */
   async #sweep(): Promise<void> {
+    this.#options.fleet?.store.refreshContacts()
     for (const [tenant, opening] of this.#cells) {
       const cell = await opening.catch(() => undefined)
       if (cell && cell.idle() >= (this.#options.hibernate ?? HIBERNATE)) await this.#release(tenant).catch(this.#options.report ?? (() => {}))

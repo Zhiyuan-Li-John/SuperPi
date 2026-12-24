@@ -6,7 +6,8 @@ import type { AssessmentOutcome, Assignment, Executor, ReplyRequest, Ticket, Wor
 import type { Activity, Agents, Kind, Member } from './agents.ts'
 import { reportTarget, told } from './cards.ts'
 import { CLOUD, type Machines, notesOf } from './machines.ts'
-import { chosenMachine, joinPath, type Location } from './locations.ts'
+import { explorationOf } from './quote.ts'
+import { beganSession, chosenMachine, joinPath, type Location } from './locations.ts'
 import { fromPerson } from './messages.ts'
 import type { Assets } from '../memory/assets.ts'
 import type { Memory } from '../memory/memory.ts'
@@ -125,9 +126,12 @@ export class LocalExecutor implements Executor {
     const note = outcome.note ? `Routing note (not the source request): ${outcome.note}` : ''
     const { machines } = this.#options
     // The machine the person chose stays the ticket's even when it is gone by now: its work then fails, and goes nowhere else.
-    const chosen = chosenMachine(this.#tenant.store.triggers.get(ticket.origin.triggerId))
+    const origin = this.#tenant.store.triggers.get(ticket.origin.triggerId)
+    const chosen = chosenMachine(origin)
     const name = `${outcome.name ?? 'task'}-${ticket.id.slice(0, 12)}`
-    const place = own(chosen === undefined ? machines.main : machines.places().find((place) => place.machine === chosen) ?? { machine: chosen, folder: '' }, name)
+    const start = own(chosen === undefined ? machines.main : machines.places().find((place) => place.machine === chosen) ?? { machine: chosen, folder: '' }, name)
+    const place = start && start.machine !== CLOUD && start.folder && explorationOf(origin)
+      ? { ...start, folder: joinPath(start.folder, '.sciencelab/' + name) } : start
     return { ...ticket, execution: { name, machine: place?.machine ?? '', folder: place?.folder ?? '', assignment: note,
       ...(chosen === undefined ? {} : { pinned: true }), ...(outcome.references?.length ? { references: outcome.references } : {}) } }
   }
@@ -188,7 +192,7 @@ export class LocalExecutor implements Executor {
       if (!pending()) return
       if (!reachable) throw new Later(`Machine ${place.machine} does not answer`)
       // A ticket's own folder on the cloud's machine is made as its work first starts.
-      if (place.machine === CLOUD) {
+      if (place.machine === CLOUD || explorationOf(store.triggers.get(current.ticket.origin.triggerId))) {
         const made = await this.#options.machines.at(place).createDir(place.folder, { recursive: true }, CONTEXT)
         if (!made.ok) throw new Told(FAILED.folder(place.folder, made.error.message))
       }
@@ -262,7 +266,12 @@ export class LocalExecutor implements Executor {
    */
   async #with(text: string, triggerIds: readonly string[], machine: string, earlier: readonly string[] = []): Promise<UserInput> {
     const { store } = this.#tenant, triggers = (ids: readonly string[]) => ids.flatMap((id) => store.triggers.get(id) ?? [])
-    const files = await this.#options.uploads.told(triggers(triggerIds), machine, triggers(earlier))
+    const current = triggers(triggerIds)
+    const snapshots = current.flatMap(trigger => {
+      const source = explorationOf(trigger)
+      return source?.files.length ? [{ id: source.id, meta: { files: source.files } }] : []
+    })
+    const files = await this.#options.uploads.told(current, machine, [...triggers(earlier), ...snapshots])
     return files.length ? [{ type: 'text', text }, ...files] : text
   }
 
@@ -339,7 +348,8 @@ export class LocalExecutor implements Executor {
    */
   #worker(ticketId: string): Kind {
     const { store, engine } = this.#tenant
-    const execution = store.tickets.get(ticketId)?.execution
+    const ticket = store.tickets.get(ticketId), execution = ticket?.execution
+    const source = ticket && explorationOf(store.triggers.get(ticket.origin.triggerId))
     const place = execution?.machine ? { machine: execution.machine, folder: execution.folder } : undefined
     const memory = this.#options.memory?.()
     const recall = memory && { call: (tool: string, args: Record<string, unknown>) => memory.call(tool, args), record: (id: string) => memory.store.record(id, true)?.record }
@@ -354,6 +364,13 @@ export class LocalExecutor implements Executor {
       crew: subagent,
       ...(this.#options.commandDeadline ? { commandDeadline: () => this.#options.commandDeadline?.(ticketId) } : {}),
       meter: true,
+      progressFor: input => {
+        try {
+          const card = JSON.parse(input)
+          if (!card.context && typeof card.message_id === 'string') return card.message_id
+        } catch { /* A system note has no user-facing progress. */ }
+        return undefined
+      },
       ...(this.#options.permit ? { permit: this.#options.permit(ticketId) } : {}),
       call: (tool, args, signal) => {
         if (tool === DELIVER) return this.#hand(ticketId, args)
@@ -365,7 +382,7 @@ export class LocalExecutor implements Executor {
           const lifetime = this.#tenant.lifetime
           return assets.read(args, signal ? AbortSignal.any([signal, lifetime]) : lifetime)
         }
-        return this.#tenant.run(() => store.atomic(() => workerCall({ engine, repo: store,
+        return this.#tenant.run(() => store.atomic(() => workerCall({ engine, repo: store, ...(source ? { exclude: source.ancestors } : {}),
           told: (ticket, report) => void this.#told(ticket, report), ...(recall ? { recall } : {}),
           machines: (name) => this.#options.machines.told(name), delivered: (id) => this.#options.uploads.delivered(id) }, ticketId, tool, args)))
       },
@@ -435,7 +452,11 @@ export class LocalExecutor implements Executor {
   #told(ticket: Ticket, report: Pick<WorkerReport, 'state' | 'summary' | 'question' | 'answers' | 'askedBy'>): 'person' | 'internal_only' {
     // The files the worker handed over for this are read with it in the ticket's conversation: they go with no line of the chat.
     const replyTo = reportTarget(ticket, report)
-    if (this.#tenant.store.triggers.get(replyTo)?.channel?.address.ticket === ticket.id) return (this.#options.uploads.handed(ticket.id), 'person')
+    const trigger = this.#tenant.store.triggers.get(replyTo)
+    if (trigger?.channel?.address.ticket === ticket.id || (beganSession(trigger) && explorationOf(trigger))) {
+      this.#options.uploads.handed(ticket.id)
+      return 'person'
+    }
     return this.#send(ticket, report, replyTo) ? 'person' : 'internal_only'
   }
 

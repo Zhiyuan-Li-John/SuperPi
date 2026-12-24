@@ -14,6 +14,8 @@ import { type Accounts, NoAccount, type Person } from './accounts/accounts.ts'
 import { accountRoutes, isAccount } from './accounts/routes.ts'
 import type { Sms } from './accounts/sms.ts'
 import type { Cell } from './cell/cell.ts'
+import { explorationAt } from './cell/exploration.ts'
+import { feedbackOwner, readFeedback } from './cell/feedback.ts'
 import { NoFile } from './cell/files.ts'
 import { CLOUD, LIMITS } from './cell/machines.ts'
 import { Elsewhere, Full, type Pod } from './cell/pod.ts'
@@ -255,6 +257,25 @@ export async function serveApp(pod: Pod, options: { web: string; accounts: Accou
       const after = Number(request.headers['last-event-id'] ?? url.searchParams.get('after') ?? 0)
       return events(tenant, signIn, request, response, Number.isFinite(after) ? after : 0)
     }
+    if (url.pathname === '/api/feedback') {
+      const target = url.searchParams.get('target')
+      if (request.method === 'GET') return void json(response, target ? { feedback: cell.feedback.get(target) } : { ratings: cell.feedback.ratings() })
+      if (!target || target.length > 400) throw new Refusal(400, '请指定一条回答')
+      if (request.method === 'DELETE') {
+        cell.feedback.remove(target)
+        return void json(response, {})
+      }
+      if (request.method !== 'PUT') throw new Refusal(405, '不支持此操作')
+      const feedback = readFeedback(body())
+      if (!feedback) throw new Refusal(400, '请选择反馈原因或填写有效的详情')
+      const release = cell.hold()
+      try {
+        const owner = await feedbackOwner(cell, target)
+        if (!owner) throw new Refusal(404, '这条回答已不可用')
+        cell.feedback.save(target, owner, feedback)
+        return void json(response, { feedback })
+      } finally { release() }
+    }
     // The chat, a page at a time from its end.
     if (route === 'GET /api/timeline') {
       const before = url.searchParams.get('before')
@@ -453,13 +474,17 @@ export async function serveApp(pod: Pod, options: { web: string; accounts: Accou
     // A message of the person: for the Router, or with `ticket` for that ticket's worker, in the ticket's own conversation.
     // `machine` is the one the person chose for the work it asks for: one that does not answer now is refused at once.
     // `files` are the uploads it comes with.
-    if (route === 'POST /api/messages') {
-      const { id, text, ticket, machine, files, session, inChat } = body()
+    if (route === 'POST /api/messages' || route === 'POST /api/explorations') {
+      const { id, text, ticket, machine, files, session, inChat, quote, source } = body()
+      const exploring = route === 'POST /api/explorations'
+      if (exploring ? ticket !== undefined || inChat !== undefined || quote !== undefined || (session !== undefined && session !== true)
+        : source !== undefined) throw new Refusal(400, '独立探索不能同时指定已有会话')
       if (typeof text !== 'string' || !text.trim()) throw new Refusal(400, 'A message needs text')
       if (text.length > MESSAGE) throw new Refusal(400, `A message has at most ${MESSAGE} characters`)
       // One who spent what their use of the models may cost in a day is told so, and the message is not taken: every message has a model called.
       const over = cell.usage.over()
       if (over) throw new Refusal(429, over)
+      if (quote !== undefined && (!ticket || inChat !== true)) throw new Refusal(400, '请在原会话中引用回答')
       if (inChat !== undefined && (inChat !== true || !ticket)) throw new Refusal(400, 'A chat follow-up needs a ticket')
       if (session === true && ticket !== undefined) throw new Refusal(400, 'A conversation of the person\'s own begins outside of tickets')
       if (ticket !== undefined && (typeof ticket !== 'string' || cell.terminal.deviceChecks.has(ticket) || !cell.tenant.store.tickets.get(ticket))) throw new Refusal(404, 'There is no such ticket')
@@ -475,11 +500,11 @@ export async function serveApp(pod: Pod, options: { web: string; accounts: Accou
       const message = { id: typeof id === 'string' && id ? id.slice(0, 100) : randomUUID(), text: text.trim(), user: tenant, ...(machine ? { machine } : {}),
         ...(files?.length ? { files: files as string[] } : {}) }
       // A conversation the person begins themselves: the message starts its ticket, which is told back, and no Router decides it.
-      if (session === true) {
+      if (exploring || session === true) {
         if (!cell.machines.places().length) throw new Refusal(409, '还没有可以执行任务的设备，请先在「设备」里添加一台')
-        return void json(response, { result: 'stored', ticket: await cell.terminal.begin(message) })
+        return void json(response, { result: 'stored', ticket: await cell.terminal.begin(message, exploring ? await explorationAt(cell, source) : undefined, session === true) })
       }
-      const result = await cell.terminal.receive({ ...message, ...(ticket ? { ticket, inChat: inChat === true } : {}) })
+      const result = await cell.terminal.receive({ ...message, ...(ticket ? { ticket, inChat: inChat === true, quote } : {}) })
       return void json(response, { result })
     }
     // The person's word on a step of a ticket's agents that waits for it before it writes on a machine of theirs: this once, from now on for the folders it writes, or not.
@@ -489,6 +514,14 @@ export async function serveApp(pod: Pod, options: { web: string; accounts: Accou
       if (choice !== 'once' && choice !== 'always' && choice !== 'deny') throw new Refusal(400, 'A step is allowed once, always, or denied')
       await cell.permits.decide(asked[1]!, asked[2]!, choice)
       return void json(response, { tickets: cell.tickets() })
+    }
+    const picture = /^GET \/api\/tickets\/([0-9a-f]{32})\/transcript\/images\/(\d{1,15})\/(\d{1,6})\/(\d{1,6})$/.exec(route)
+    if (picture) {
+      const image = await cell.processImage(picture[1]!, Number(picture[2]), Number(picture[3]), Number(picture[4]), url.searchParams.has('thumbnail'))
+      if (!image) throw new Refusal(404, '这张过程图片不可用')
+      response.writeHead(200, { 'content-type': image.type, 'content-length': image.bytes.length,
+        'x-content-type-options': 'nosniff', 'cache-control': 'private, no-store', 'cross-origin-resource-policy': 'same-origin' })
+      return void response.end(image.bytes)
     }
     // What a ticket's worker did, a page at a time: the newest, those before an entry, or those after one.
     const process = /^GET \/api\/tickets\/([0-9a-f]{32})\/transcript$/.exec(route)
@@ -627,10 +660,20 @@ export async function serveApp(pod: Pod, options: { web: string; accounts: Accou
 
   /** A file of the page. The browser asks again each time and is sent it only when it changed; text is sent compressed to a browser that takes it so. */
   async function page(request: IncomingMessage, response: ServerResponse, path: string): Promise<void> {
-    if (singlePerson && (path === '/sign-in' || path === '/sign-in.html')) {
+    const name = normalize(path)
+    if (singlePerson && (name === '/sign-in' || name === '/sign-in.html')) {
       return void response.writeHead(302, { location: '/' }).end()
     }
-    const file = join(options.web, normalize(path === '/' ? '/index.html' : path === '/sign-in' ? '/sign-in.html' : path)), type = TYPES[extname(file)]
+    // Protect the file itself as well as its short URL, including on case-insensitive filesystems.
+    const admin = name === '/admin' || name === '/admin/' || name.toLowerCase() === '/admin.html'
+    const immutable = !admin && (name.startsWith('/vendor/') || /\.(?:png|woff2|ico)$/i.test(name))
+    response.setHeader('cache-control', admin ? 'private, no-store' : immutable ? 'public, max-age=86400' : 'no-cache')
+    if (admin) {
+      const person = singlePerson ?? signIns.authenticate(request.headers)?.person
+      if (person && !person.admin) return void response.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' }).end('只有平台管理员可以访问后台')
+      if (!person?.complete) return void response.writeHead(302, { location: '/sign-in' }).end()
+    }
+    const file = join(options.web, admin ? '/admin.html' : name === '/' ? '/index.html' : name === '/sign-in' ? '/sign-in.html' : name), type = TYPES[extname(file)]
     if (!file.startsWith(join(options.web, sep)) || !type) return void response.writeHead(404).end('Not found')
     // An editor can replace a file at any moment. Read the metadata and bytes from the same open file.
     const handle = await open(file, 'r')
@@ -639,8 +682,7 @@ export async function serveApp(pod: Pod, options: { web: string; accounts: Accou
       if (!info.isFile()) return void response.writeHead(404).end('Not found')
       const changed = info.mtime.toUTCString(), etag = `W/"${info.ino}-${info.size}-${info.mtimeMs}"`
       const match = request.headers['if-none-match']
-      const cache = path.startsWith('/vendor/') || /\.(?:png|woff2|ico)$/i.test(path) ? 'public, max-age=86400' : 'no-cache'
-      const headers = { 'cache-control': cache, 'last-modified': changed, etag, vary: 'accept-encoding' }
+      const headers = { 'last-modified': changed, etag, vary: 'accept-encoding' }
       if (match ? match === etag || match === '*' : request.headers['if-modified-since'] === changed) return void response.writeHead(304, headers).end()
       const packed = !/^image\/p|^font/.test(type) && /\bgzip\b/.test(String(request.headers['accept-encoding']))
       response.writeHead(200, { ...headers, 'content-type': type, ...(packed ? { 'content-encoding': 'gzip' } : {}) })

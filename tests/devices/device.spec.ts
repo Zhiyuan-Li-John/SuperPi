@@ -90,7 +90,8 @@ describe.skipIf(!existsSync(join(programs, `superpi-device-${system}`)))('a mach
         await ended
       }
       closing.push(stop)
-      return { stop, log: () => (existsSync(join(dir, 'device.log')) ? readFileSync(join(dir, 'device.log'), 'utf8') : '') }
+      return { stop, pause: () => child.kill('SIGSTOP'), resume: () => child.kill('SIGCONT'),
+        log: () => (existsSync(join(dir, 'device.log')) ? readFileSync(join(dir, 'device.log'), 'utf8') : '') }
     }
     const client = async (ann: Awaited<ReturnType<typeof browser>>, name: string) => {
       await ann.json('/api/devices', 'POST', { name })
@@ -210,7 +211,7 @@ describe.skipIf(!existsSync(join(programs, `superpi-device-${system}`)))('a mach
     expect(readFileSync(receipt, 'utf8')).toBe('committed\n')
   }, 60_000)
 
-  test('a scheduled check waits for its original device, reads a late receipt and submits only once', async () => {
+  test.each(process.platform === 'win32' ? ['disconnected'] : ['disconnected', 'silent'])('a scheduled check waits for its %s device, reads a late receipt and submits only once', async mode => {
     const { pods, browser, client, model } = await setup(true)
     const ann = await browser(), start = await client(ann, 'lab'), first = start()
     const cell = await pods[0]!.cell(ann.tenant)
@@ -228,13 +229,22 @@ describe.skipIf(!existsSync(join(programs, `superpi-device-${system}`)))('a mach
     await cell.projects.say(project.id, { id: 'start', text: 'run', to: 'runner' })
     const current = () => team.view().nodes.t1?.checkpoint
     await expect.poll(() => current()?.job).toBe('instrument-30')
-    await first.stop()
-    await link(false)
-    await expect.poll(() => current()?.reconnectUntil, { timeout: 6000 }).toBeDefined()
-    expect(model.asked).toHaveLength(2)
     const code = `receipt-${Date.now()}`
-    writeFileSync(join(folder, 'receipt'), code)
-    start()
+    try {
+      if (mode === 'silent') expect(first.pause()).toBe(true)
+      else {
+        await first.stop()
+        await link(false)
+      }
+      await expect.poll(() => current()?.reconnectUntil, { timeout: 9000 }).toBeDefined()
+      // A sleeping laptop can still look connected until its heartbeat expires.
+      expect(cell.machines.connected('lab')).toBe(mode === 'silent')
+      expect(model.asked).toHaveLength(2)
+      writeFileSync(join(folder, 'receipt'), code)
+    } finally {
+      if (mode === 'silent') first.resume()
+    }
+    if (mode === 'disconnected') start()
     await link(true)
     await quiet(cell)
     expect(model.asked.at(-1)?.lines.at(-1)).toContain(code)

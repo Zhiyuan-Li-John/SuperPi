@@ -32,6 +32,9 @@
       <span id="machines-count" class="badge warn" hidden>!</span>
     </button>
     <div class="rail-space"></div>
+    <a id="admin-entry" class="rail-button" href="/admin" target="_blank" rel="noopener" title="后台管理（在新标签页打开）" aria-label="后台管理" hidden>
+      <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2.5 3.8 5.8v5.4c0 4.8 4.4 8.8 8.2 10.3 3.8-1.5 8.2-5.5 8.2-10.3V5.8Z"/><path d="m8.5 11.7 2.4 2.4 4.7-4.8"/></svg>
+    </a>
     <button id="avatar" data-panel="account" class="avatar" title="账号" aria-label="账号">·</button>
   </aside>
 
@@ -63,9 +66,14 @@
     <section id="tree" class="tree" aria-label="研究工作区" hidden>
       <div class="research-map">
         <div class="tree-head">
-          <strong>研究脉络</strong><span id="tree-count"></span>
-          <button id="tree-brief" type="button" hidden>查看全貌</button>
-          <button id="tree-fold" type="button" hidden>收起已结束分支</button>
+          <strong>研究脉络</strong>
+          <div class="r-rounds">
+            <button type="button" id="tree-prev" aria-label="上一问" hidden>‹</button>
+            <span id="tree-count" aria-live="polite"></span>
+            <button type="button" id="tree-next" aria-label="下一问" hidden>›</button>
+          </div>
+          <button id="tree-brief" type="button" hidden>最新一问</button>
+          <button id="tree-fold" type="button" hidden>看主线</button>
           <button id="tree-expand" type="button" aria-label="展开画布" title="展开画布" aria-pressed="false">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6"/></svg>
           </button>

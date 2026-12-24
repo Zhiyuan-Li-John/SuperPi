@@ -46,6 +46,8 @@ const text = (value: unknown): string | undefined => (typeof value === 'string' 
 export class Devices {
   readonly #db: DatabaseSync
   readonly #now: () => number
+  /** Only devices with pending checks are watched. Other pods share the table, not these callbacks. */
+  readonly #contacts = new Map<string, { seen: number | undefined; listeners: Set<() => void> }>()
 
   static open(path: string, now: () => number = Date.now): Devices {
     mkdirSync(dirname(path), { recursive: true })
@@ -63,7 +65,39 @@ export class Devices {
   }
 
   close(): void {
+    this.#contacts.clear()
     this.#db.close()
+  }
+
+  /** Subscribe to a fresh handshake or heartbeat, including a reconnect on another pod. */
+  onContact(id: string, notify: () => void): () => void {
+    let link = this.#contacts.get(id)
+    if (!link) {
+      const current = this.find(id)
+      link = { seen: current?.pod ? current.seen : undefined, listeners: new Set() }
+      this.#contacts.set(id, link)
+    }
+    link.listeners.add(notify)
+    return () => {
+      link.listeners.delete(notify)
+      if (!link.listeners.size) this.#contacts.delete(id)
+    }
+  }
+
+  /** Pick up contacts written through another SQLite connection during the pod's normal sweep. */
+  refreshContacts(): void {
+    for (const [id, link] of this.#contacts) {
+      const device = this.find(id)
+      if (!device?.pod) link.seen = undefined
+      else if (device.seen !== link.seen) this.#contact(id, device.seen)
+    }
+  }
+
+  #contact(id: string, seen: number): void {
+    const link = this.#contacts.get(id)
+    if (!link) return
+    link.seen = seen
+    for (const notify of link.listeners) notify()
   }
 
   #device(row: Record<string, unknown>): Device {
@@ -138,7 +172,9 @@ export class Devices {
 
   /** The pod holds the device's connection from now on, and this is what the machine said of itself. The folder it names is where work starts until the person chose one. */
   present(id: string, pod: string, said: { system: string; host: string; version: string; folder: string }): void {
-    this.#db.prepare('UPDATE device SET pod = ?, seen = ?, system = ?, host = ?, version = ?, folder = COALESCE(folder, ?) WHERE id = ?').run(pod, this.#now(), said.system, said.host, said.version, said.folder, id)
+    const seen = this.#now()
+    if (this.#db.prepare('UPDATE device SET pod = ?, seen = ?, system = ?, host = ?, version = ?, folder = COALESCE(folder, ?) WHERE id = ?').run(pod, seen, said.system, said.host, said.version, said.folder, id).changes !== 1) return
+    this.#contact(id, seen)
   }
 
   /** Work starts in this directory of the device from now on: the person chose it. */
@@ -148,7 +184,10 @@ export class Devices {
 
   /** A sign of life from the device on the pod's connection. False when the connection is no longer the device's: it was removed, bound to another key, or connected elsewhere since. */
   beat(id: string, pod: string, key: string): boolean {
-    return this.#db.prepare('UPDATE device SET seen = ? WHERE id = ? AND pod = ? AND key = ?').run(this.#now(), id, pod, key).changes === 1
+    const seen = this.#now()
+    if (this.#db.prepare('UPDATE device SET seen = ? WHERE id = ? AND pod = ? AND key = ?').run(seen, id, pod, key).changes !== 1) return false
+    this.#contact(id, seen)
+    return true
   }
 
   /** The pod's connection to the device ended. */

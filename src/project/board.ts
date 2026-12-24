@@ -29,7 +29,10 @@ export const LIMITS = { members: 12, requests: 60, depth: 2, brief: 4000, name: 
  * A request: who asked whom, under which request, upon whose answer, and how it stands. `ask` and `answer` are its
  * lines of the chat; `waits` is the call of a member's `ask` that sleeps until it is answered.
  */
-export type Node = { from: string; to: string; under?: string; after?: string; title: string; state: 'working' | 'answered' | 'failed' | 'stopped';
+export type Node = { from: string; to: string; under?: string; after?: string; origin?: string; title: string;
+  /** Later public replies from the lead, in addition to the original turn. */
+  reports?: { at: number; line: number; reason?: string }[]
+  state: 'working' | 'answered' | 'failed' | 'stopped';
   interrupted?: string; replyKind?: 'combined'; machine?: string; once?: boolean; protocol?: number; notesVersion?: number; inputs?: string[]; retryOf?: string; checkpoint?: { job: string; until: number; reconnectUntil?: number }; reason?: string
   at: number; ended?: number; submission: SubmissionId; ask: number; answer?: number; waits?: TaskId }
 /** A grant belongs to one project and one installation. The cloud needs no grant. */
@@ -66,6 +69,8 @@ export const Board = defineDoc<BoardState>({ kind: 'superpi.project.board', vers
  * reaches the member.
  */
 export const Came = defineSignal({ name: 'superpi.project.came', version: 1, schema: obj({}) })
+/** A hint to recheck the original device. It grants no access and says nothing about the job. */
+export const Contact = defineSignal({ name: 'superpi.project.contact', version: 1, schema: obj({}) })
 
 /** The kind of the chat's entries. */
 export const LINE = 'project.line'
@@ -74,7 +79,7 @@ export type Line = { at: number } & (
   | { type: 'ask'; node: string; from: string; to: string; under?: string; text: string; mentioned?: boolean; files?: Upload[] }
   | { type: 'answer'; node: string; from: string; to: string; text: string }
   /** The lead's words after a member's report: to the person. */
-  | { type: 'say'; from: string; text: string }
+  | { type: 'say'; node?: string; from: string; text: string }
   /** A run that ended without an answer. */
   | { type: 'fail'; node?: string; from: string; reason: string }
   | { type: 'stop'; by: string; nodes: string[]; member?: string }
@@ -162,7 +167,15 @@ export function stands(board: Readonly<BoardState>): string {
     `The team made ${board.requests} of the ${LIMITS.requests} requests it makes on its own before the person writes again.`, '</team>'].join('\n')
 }
 
-export type Asking = { from: string; to: string; under?: string; after?: string; text: string;
+/** A logical parent may be an older branch. Attribute reports to the input that caused the assignment. */
+export function questionOf(board: Readonly<BoardState>, id: string | undefined): string | undefined {
+  if (!id) return
+  const task = taskOf(board, id), node = board.nodes[task]
+  if (node?.from === PERSON) return node.to === LEAD ? task : undefined
+  return node?.origin
+}
+
+export type Asking = { origin?: string; from: string; to: string; under?: string; after?: string; text: string;
   /** Show an explicit @ for the default recipient in the shared chat. */
   mentioned?: boolean
   /** What the one asked reads after the request itself: where the person's files are. */
@@ -189,7 +202,7 @@ export async function request(tx: Tx, board: BoardState, asked: Asked, asking: A
   board.count++
   if (from !== PERSON) board.requests++
   // The request stands among what is under way before it is admitted: the lead reads how the team stands with it.
-  board.nodes[id] = { from, to, ...(under ? { under } : {}), ...(after ? { after } : {}), title: [...text.replace(/\s+/g, ' ')].slice(0, LIMITS.title).join(''), state: 'working', at, submission: 0 as SubmissionId, ask: 0,
+  board.nodes[id] = { from, to, ...(asking.origin ? { origin: asking.origin } : {}), ...(under ? { under } : {}), ...(after ? { after } : {}), title: [...text.replace(/\s+/g, ' ')].slice(0, LIMITS.title).join(''), state: 'working', at, submission: 0 as SubmissionId, ask: 0,
     ...(waits ? { waits } : {}) }
   const node = board.nodes[id]!
   if (asking.steer && to !== LEAD) {

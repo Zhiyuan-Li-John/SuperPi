@@ -9,7 +9,7 @@
 // tells the person, and is read from here whether or not that machine is connected.
 
 import { randomUUID } from 'node:crypto'
-import { createReadStream, existsSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
+import { createReadStream, existsSync, linkSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
 import { open, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
@@ -205,6 +205,20 @@ export class Uploads {
     const row = this.#row(id), path = this.#path(id)
     if (!row || !existsSync(path)) throw new NoFile(404, '这个文件已经不在了')
     return { id, name: row.name, size: row.size, path }
+  }
+
+  // The stored bytes are immutable. A separate identity gives an exploration
+  // its own writable machine copy and keeps it alive if the source is removed.
+  snapshot(files: readonly Upload[]): Upload[] {
+    const now = Date.now()
+    return files.flatMap(file => {
+      const row = this.#row(file.id)
+      if (!row?.sent || !existsSync(this.#path(file.id))) return []
+      const id = randomUUID()
+      linkSync(this.#path(file.id), this.#path(id))
+      this.#options.db.prepare('INSERT INTO upload (id,name,size,at,sent) VALUES (?,?,?,?,?)').run(id, row.name, row.size, now, now)
+      return [{ id, name: row.name, size: row.size }]
+    })
   }
 
   /** Gives the files to a message, inside the transaction that takes the message in: each goes with one message. */

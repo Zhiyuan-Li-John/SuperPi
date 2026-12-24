@@ -32,6 +32,16 @@ export function localSources(sources: Evidence['sources'], used: string[], recor
   })
 }
 
+// A revision can cite a staged copy from an earlier task in sources. This is a
+// member's report, never proof of use or permission to open the original file.
+function reportsCopy(item: Evidence, root: Evidence) {
+  if (!root.sha256 || item.at < root.at) return false
+  return item.sources?.some(source =>
+    source.sha256 === root.sha256 &&
+    /^input-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\//.test(source.path) &&
+    source.path.slice(source.path.indexOf('/') + 1) === root.id + '/' + root.name)
+}
+
 /** Only declared snapshot use propagates. Shared local inputs are comparisons, not dependency edges. */
 export function impactOf(items: Evidence[], id: string, revision: Revision, offset = 0) {
   const root = items.find(item => item.id === id)
@@ -51,6 +61,7 @@ export function impactOf(items: Evidence[], id: string, revision: Revision, offs
     if (item.id === id) continue
     const entry = { id: item.id, name: item.name, version: item.version, task: item.task, cited: cited(item.id) }
     if (downstream.has(item.id)) results.push({ ...entry, relation: item.used.includes(id) ? 'direct' : 'indirect' })
+    else if (reportsCopy(item, root)) results.push({ ...entry, relation: 'reported-copy' })
     if (!local.size || item.machine !== root.machine || item.grant !== root.grant) continue
     for (const s of item.sources ?? []) {
       const other = local.get(s.path)

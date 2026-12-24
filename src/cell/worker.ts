@@ -7,6 +7,7 @@ import { createHash } from 'node:crypto'
 import type { Context } from '@earendil-works/chord/context'
 import { type EntryId, type Harness, ToolResultEntry } from '@earendil-works/pi-durable'
 import { latestReport, liveTicket, type Assignment, type Engine, type Repositories, type Ticket, type TicketInput, type Trigger, type WorkerReport } from '../core/index.ts'
+import { explorationOf } from './quote.ts'
 import { MEMORY_SEARCH } from '../memory/tools.ts'
 import { Last, type ToolSpec } from './agents.ts'
 import { ticketState } from './cards.ts'
@@ -41,9 +42,11 @@ export function ticketMessage(ticket: Ticket, assignment: Assignment, trigger: (
   }
   const { execution } = ticket, references = (execution?.references ?? []).flatMap((other) => refer(other) ?? [])
   const user_message = ticket.origin.triggerIds.flatMap((other) => trigger(other)?.text ?? []).join('\n\n')
-  const related = execution?.references?.length ? undefined : suggest?.(user_message)
+  const exploration = explorationOf(trigger(ticket.origin.triggerId))
+  const related = exploration || execution?.references?.length ? undefined : suggest?.(user_message)
   return { id, whole: true, bare: false, text: JSON.stringify({ kind: 'ticket', ticket_id: ticket.id, title: ticket.title, machine: execution?.machine ?? '', cwd: execution?.folder ?? '',
     ...(execution?.assignment ? { note: execution.assignment } : {}), ...(references.length ? { references } : {}),
+    ...(exploration ? { exploration: { history: exploration.history, ...(exploration.excerpt ? { selection: exploration.excerpt } : {}) } } : {}),
     ...(related?.length ? { related_tasks: related } : {}), message_id: ticket.origin.triggerId, user_message }) }
 }
 
@@ -56,6 +59,7 @@ export function inputMessage(ticket: Ticket, input: TicketInput, trigger: (id: s
   if (input.kind === 'trigger') {
     const stored = trigger(input.triggerId)
     return stored && followUp({ from: stored.channel?.address.ticket === ticket.id ? 'ticket' : 'chat', message_id: stored.id, text: stored.text,
+      ...(stored.meta.quotedReply ? { quoted_reply: stored.meta.quotedReply } : {}),
       ...(input.note ? { note: input.note } : {}), ...(input.context ? { context: true } : {}) })
   }
   if (input.kind === 'note') return followUp({ note: `For context only: ${input.text}` })
@@ -102,7 +106,7 @@ const WORKER_TOOLS: readonly ToolSpec[] = [
 ]
 
 /** `told` tells of a report inside the transaction that records it: the person reads it in the ticket's conversation, or is sent it. */
-export type WorkerHost = { engine: Pick<Engine, 'report'>; repo: Repositories; told: (ticket: Ticket, report: WorkerReport) => void; recall?: Recall
+export type WorkerHost = { engine: Pick<Engine, 'report'>; repo: Repositories; told: (ticket: Ticket, report: WorkerReport) => void; recall?: Recall; exclude?: string[]
   /** The person's machines as a worker that looks them up is told of them: all, or the one named whole. */
   machines: (name?: string) => object
   /** The files a ticket's worker handed the person, each with where it was read. */
@@ -126,14 +130,15 @@ export function workerCall(host: WorkerHost, ticketId: string, tool: string, arg
       if (args.source !== undefined && args.source !== 'local') throw new Refused('Unknown memory source')
       if (!host.recall) throw new Refused(`There is no tool ${tool}`)
       // A task found is read with read_ticket, by its id: no resource is named.
-      const { total, results } = host.recall.call(tool, args) as { total: number; results: { record?: string }[] }
-      return { total, results: results.map(({ record: _, ...found }) => found) }
+      const { total, results } = host.recall.call(tool, args) as { total: number; results: { record?: string; ticket_id?: string }[] }
+      const visible = host.exclude?.length ? results.filter(item => !host.exclude!.includes(item.ticket_id ?? '')) : results
+      return { total: total - (results.length - visible.length), results: visible.map(({ record: _, ...found }) => found) }
     }
     case 'read_ticket': {
       if (args.query !== undefined || args.before !== undefined || args.entry_id !== undefined || args.subagent_entry !== undefined) throw new Refused('Tool output is only available with ticket_id="current".')
       const id = text(args, 'ticket_id', 64), ticket = host.repo.tickets.get(id)
       // Old sessions never become personal sources, even on a restored pre-team store.
-      if (!ticket || (ticket.execution && 'project' in ticket.execution && ticket.execution.project)) throw new Refused(`Ticket ${id} not found.`)
+      if (!ticket || host.exclude?.includes(id) || (ticket.execution && 'project' in ticket.execution && ticket.execution.project)) throw new Refused(`Ticket ${id} not found.`)
       return readTicket(host, ticket, args)
     }
     case 'machines': {

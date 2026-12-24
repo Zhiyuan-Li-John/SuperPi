@@ -1,6 +1,8 @@
 import type { OutboxHost } from '../app/outbox.ts'
 import { key, UserError, type DomainEvent, type OutboundMessage, type ReceiveResult, type Ticket, type TicketInput, type Trigger } from '../core/index.ts'
 import { beganSession, checkedMachine } from './locations.ts'
+import { explorationOf, quotedPreview, resolveQuote, type Exploration, type QuotePreview } from './quote.ts'
+import { NoFile } from './files.ts'
 import type { Tenant } from './tenant.ts'
 import { attached, type Upload, type Uploads } from './uploads.ts'
 
@@ -15,7 +17,7 @@ export const TERMINAL = 'terminal'
  * as of any other line, and it is not written again.
  */
 export type Entry = { seq: number; at: string } & (
-  | { kind: 'user'; id: string; text: string; ticket?: string; machine?: string; files?: Upload[] }
+  | { kind: 'user'; id: string; text: string; ticket?: string; machine?: string; files?: Upload[]; quote?: QuotePreview }
   | { kind: 'agent'; id: string; text: string; purpose: OutboundMessage['kind']; ticket?: string; replyTo?: string; files?: Upload[] }
   | { kind: 'unhandled'; id: string; replyTo: string }
   | { kind: 'gone'; id: string }
@@ -86,7 +88,7 @@ export class Terminal {
    * Resolves once it is in the journal: only then may the sender be told that it is stored.
    * @throws UserError when there is no such ticket, NoFile when one of the files is gone or went with another message.
    */
-  async receive(message: Message & { ticket?: string; inChat?: boolean }): Promise<ReceiveResult> {
+  async receive(message: Message & { ticket?: string; inChat?: boolean; quote?: unknown }): Promise<ReceiveResult> {
     return (await this.#stored(() => this.#take(message))).result
   }
 
@@ -97,8 +99,8 @@ export class Terminal {
    * @returns the ticket.
    * @throws UserError when the message may start no ticket, NoFile as `receive`.
    */
-  async begin(message: Message): Promise<string> {
-    return (await this.#stored(() => this.#take(message, titleOf(message.text)))).ticket!
+  async begin(message: Message, exploration?: Exploration, privateSession = true): Promise<string> {
+    return (await this.#stored(() => this.#take(message, { title: titleOf(message.text), privateSession, exploration }))).ticket!
   }
 
   /** Takes something in, in a transaction of its own, and tells that the chat changed once that is stored. */
@@ -109,8 +111,9 @@ export class Terminal {
   }
 
   /** Takes a message in, inside a transaction. One that `begins` a ticket starts it there, ahead of the Eval it would else be judged in. */
-  #take(message: Message & { ticket?: string; inChat?: boolean }, begins?: string): { result: ReceiveResult; ticket?: string } {
-    const id = key(TERMINAL, message.id)
+  #take(message: Message & { ticket?: string; inChat?: boolean; quote?: unknown }, begins?: { title: string; privateSession: boolean; exploration: Exploration | undefined }): { result: ReceiveResult; ticket?: string } {
+    const source = begins?.exploration
+    const id = key(source ? 'exploration' : TERMINAL, message.id)
     const at = new Date().toISOString()
     const { ticket, machine } = message
     // The selected worker and the surface to answer on are independent. A pinned main-chat
@@ -118,17 +121,27 @@ export class Terminal {
     const focused = ticket && !message.inChat
     const { store, passes, engine } = this.#tenant
     if (ticket && (this.deviceChecks.has(ticket) || !store.tickets.get(ticket))) throw new UserError('unknownTicket')
+    const quotedReply = ticket && message.quote !== undefined ? resolveQuote(store.db, ticket, message.quote) : undefined
     // A message taken before has its files already.
-    const files = store.triggers.get(id) ? [] : this.#uploads.send(message.files ?? [])
+    const existing = store.triggers.get(id)
+    const files = existing ? [] : this.#uploads.send(message.files ?? [])
+    if (source) {
+      const prior = explorationOf(existing)
+      if (existing && (prior?.id !== source.id || prior.source.ticket !== source.source.ticket || prior.excerpt !== source.excerpt
+        || existing.text !== message.text || beganSession(existing) !== begins!.privateSession)) throw new NoFile(409, '这条探索请求已使用')
+      if (!store.tickets.get(source.source.ticket)) throw new NoFile(404, '原会话已不可用')
+      if (/^[0-9a-f]{32}$/.test(source.id)) resolveQuote(store.db, source.source.ticket, { id: source.id })
+      if (!existing) source.files = this.#uploads.snapshot(source.files)
+    }
     const trigger: Trigger = { id, source: TERMINAL, threads: [{ source: TERMINAL, id }], actor: { source: TERMINAL, id: message.user }, human: true,
       addressed: 'direct', ...(ticket ? { ticket } : {}), at, text: message.text,
       channel: { source: TERMINAL, thread: `${TERMINAL}:${id}`, address: { message: id, ...(focused ? { ticket } : {}) } },
-      meta: { ...(machine ? { machine } : {}), ...(files.length ? { files } : {}), ...(begins ? { session: true } : {}) } }
+      meta: { ...(quotedReply ? { quotedReply } : {}), ...(machine ? { machine } : {}), ...(files.length ? { files } : {}), ...(begins?.privateSession ? { session: true } : {}), ...(source ? { exploration: source } : {}) } }
     const result = passes.receive(trigger)
-    if (result === 'stored' && !begins && !focused) this.#write(id, at, { kind: 'user', id, text: message.text, ...(ticket ? { ticket } : {}), ...(machine ? { machine } : {}), ...(files.length ? { files } : {}) })
+    if (result === 'stored' && !begins?.privateSession && !focused) this.#write(id, at, { kind: 'user', id, text: message.text, ...quotedPreview(trigger), ...(ticket ? { ticket } : {}), ...(machine ? { machine } : {}), ...(files.length ? { files } : {}) })
     if (!begins || result === 'filtered') return { result }
     // Its ticket starts in the transaction that takes it in, ahead of the Eval it would else be judged in.
-    const began = engine.decide(id, { kind: 'accept', title: begins, scope: begins, reason: { code: 'personBegan' } }).ticketId
+    const began = engine.decide(id, { kind: 'accept', title: begins.title, scope: begins.title, reason: { code: 'personBegan' } }).ticketId
     if (!began) throw new UserError('notAdmissible', { reason: 'the message started no ticket' })
     return { result, ticket: began }
   }
@@ -233,7 +246,7 @@ export class Terminal {
    */
   #quote(id: string): void {
     const trigger = this.#tenant.store.triggers.get(id)
-    if (trigger && !checkedMachine(trigger) && (trigger.channel?.address.ticket || beganSession(trigger))) this.#write(id, trigger.at, { kind: 'user', id, text: trigger.text, ...(attached(trigger).length ? { files: attached(trigger) } : {}) })
+    if (trigger && !checkedMachine(trigger) && (trigger.channel?.address.ticket || beganSession(trigger))) this.#write(id, trigger.at, { kind: 'user', id, text: trigger.text, ...quotedPreview(trigger), ...(attached(trigger).length ? { files: attached(trigger) } : {}) })
   }
 
   #write(id: string, at: string, value: object): void {

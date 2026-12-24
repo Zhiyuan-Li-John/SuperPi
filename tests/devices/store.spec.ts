@@ -125,6 +125,36 @@ describe('the devices of a deployment', () => {
     expect(store.find(id)?.pod).toBeUndefined()
   })
 
+  test('only fresh contact from the watched device wakes its remaining listeners', () => {
+    const { store, open, clock } = setup()
+    const other = open()
+    const { id } = store.add('ann', 'lab')
+    store.admit(id, 'key-1', store.issue(id))
+    const events: string[] = []
+    const stopA = store.onContact(id, () => events.push('a'))
+    const stopB = store.onContact(id, () => events.push('b'))
+    store.present(store.add('bob', 'lab').id, 'pod-0', said)
+    store.refreshContacts()
+    expect(events).toEqual([])
+    store.present(id, 'pod-0', said)
+    stopA()
+    clock.now++
+    expect(store.beat(id, 'pod-0', 'wrong')).toBe(false)
+    expect(events).toEqual(['a', 'b'])
+    other.present(id, 'pod-1', said)
+    expect(store.beat(id, 'pod-0', 'key-1')).toBe(false)
+    store.refreshContacts()
+    store.refreshContacts()
+    expect(events).toEqual(['a', 'b', 'b'])
+    clock.now++
+    expect(store.beat(id, 'pod-1', 'key-1')).toBe(true)
+    stopB()
+    clock.now++
+    other.present(id, 'pod-0', said)
+    store.refreshContacts()
+    expect(events).toEqual(['a', 'b', 'b', 'b'])
+  })
+
   test('a device that is removed, or bound to another machine, is no longer the one connected', () => {
     const { store } = setup()
     const { id } = store.add('ann', 'lab')

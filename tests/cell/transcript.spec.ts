@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from 'vitest'
+import type { Notice } from '../../src/cell/cell.ts'
 import type { Row } from '../../src/cell/transcript.ts'
 import { brain, obedient, words } from '../fixtures/brain.ts'
-import { bash, quiet, say, stage } from '../fixtures/stage.ts'
+import { bash, quiet, say, stage, tell } from '../fixtures/stage.ts'
 
 describe('what a ticket\'s agents did, for the person to read', () => {
   const closing: (() => Promise<unknown> | void)[] = []
@@ -10,6 +11,37 @@ describe('what a ticket\'s agents did, for the person to read', () => {
   })
   const brief = (row: Row): string => (row.kind === 'call' ? `call ${row.tool} ${row.args}` : row.kind === 'result' ? `result ${row.tool}${row.error ? ' (error)' : ''}: ${row.text}`
     : row.kind === 'request' && row.person ? `person: ${row.person.text}` : `${row.kind}: ${row.text}`)
+
+  test('a public note accompanies only its own action, never the next command or the final delivery', async () => {
+    const { model, pod, tenant } = stage(closing)
+    const note = '我先核对两组样本量。'
+    const follow = '我再检查缺失值。'
+    model.reply = brain({ ...obedient,
+      assignment: () => [{ ...bash('echo first'), text: note }, bash('echo second'), words('核对完成。')],
+      input: () => [{ ...bash('echo third'), text: follow }, words('检查完成。')],
+    })
+    const a = pod('pod-a'), { id } = tenant('local')
+    const notices: Notice[] = []
+    a.subscribe(id, notice => notices.push(notice))
+    const cell = await a.cell(id)
+    await say(cell, '核对数据')
+    await quiet(cell)
+    const ticket = cell.tickets()[0]!
+    const tools = notices.flatMap(n => n.type === 'activity' && n.session === ticket.id && n.tool === 'bash' ? [n] : [])
+    expect(tools.map(n => n.progress)).toEqual([{ id: ticket.origin, text: note }, undefined])
+    const page = await cell.transcript(ticket.id, {})
+    expect(page?.items.flatMap(item => item.rows.map(brief))).toEqual([
+      'person: 核对数据', 'said: ' + note, 'call bash {"command":"echo first"}', 'result bash: first',
+      'call bash {"command":"echo second"}', 'result bash: second', 'said: 核对完成。'])
+    await tell(cell, ticket.id, '缺失值呢？')
+    await quiet(cell)
+    const current = cell.tickets()[0]!.current
+    expect(current).toBeTruthy()
+    expect(current).not.toEqual(ticket.origin)
+    expect(notices.flatMap(n => n.type === 'activity' && n.progress ? [n.progress] : [])).toEqual([
+      { id: ticket.origin, text: note }, { id: current, text: follow },
+    ])
+  })
 
   test('the complete Markdown answer survives the transcript display limit for copying', async () => {
     const answer = '    first line\n\n# Findings\n\n' + 'A result. '.repeat(2100) + '\n\n```py\nprint("end")\n```\n'
@@ -45,6 +77,10 @@ describe('what a ticket\'s agents did, for the person to read', () => {
       'call bash {"command":"cat nothing"}', expect.stringMatching(/^result bash \(error\): cat: nothing: No such file or directory\n<harness>[^[]*\[error\][^[]*$/),
       // What the worker ended on is its result, as it wrote it.
       'said: all done'])
+    const steps = whole.items.flatMap(item => item.rows)
+    const calls = steps.filter(row => row.kind === 'call')
+    expect(calls.every(call => !!call.callId)).toBe(true)
+    expect(steps.filter(row => row.kind === 'result').map(row => row.callId)).toEqual(calls.map(call => call.callId))
     expect(whole.items.every((item) => typeof item.at === 'number')).toBe(true)
     expect(whole.more).toBe(false)
     // What came after an entry, and what lies before one: the page's ends are the ids of the entries it was read from.

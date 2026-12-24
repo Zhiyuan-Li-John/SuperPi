@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { DatabaseSync } from 'node:sqlite'
+import { picture } from '../src/accounts/captcha.ts'
+import { toolbox } from '../src/tools/index.ts'
 import { Accounts } from '../src/accounts/accounts.ts'
 import { Pod } from '../src/cell/pod.ts'
 import { open } from '../src/db/lease.ts'
@@ -21,7 +23,7 @@ describe('what the person\'s browser talks to', () => {
   })
 
   /** Pods over one data directory with a scripted model behind their servers, and a page beside them. */
-  const setup = async (script: Script = obedient, fleet: { dynamic?: boolean; routerDirect?: boolean; pods?: number; capacity?: number; hibernate?: number; sweep?: number; root?: string; cloud?: boolean; budget?: number } = {}) => {
+  const setup = async (script: Script = obedient, fleet: { dynamic?: boolean; routerDirect?: boolean; pods?: number; capacity?: number; hibernate?: number; sweep?: number; root?: string; cloud?: boolean; budget?: number; images?: boolean } = {}) => {
     const model = scripted()
     model.reply = brain(script)
     const root = fleet.root ?? mkdtempSync(join(tmpdir(), 'http-'))
@@ -43,6 +45,7 @@ describe('what the person\'s browser talks to', () => {
     const sent: { phone: string; code: string; purpose: string }[] = []
     for (const name of names) {
       const pod = new Pod({ name, routerDirect: !!fleet.routerDirect, root: data, models: model.models, minds: model.minds, connect: here, fleet: devices,
+        ...(fleet.images ? { toolbox: await toolbox({}) } : {}),
         ...(fleet.dynamic ? { peerPrefix: `pod-${run}-` } : { peers: [...names, gone] }), hibernate: fleet.hibernate ?? 3_600_000,
         ...(fleet.capacity ? { capacity: fleet.capacity } : {}), ...(fleet.sweep ? { sweep: fleet.sweep } : {}), ...(fleet.cloud ? { cloud } : {}), ...(fleet.budget ? { budget: fleet.budget } : {}) })
       // Each pod opens the accounts for itself, as each opens the leases.
@@ -331,6 +334,249 @@ describe('what the person\'s browser talks to', () => {
     await one.post('/api/messages', { text: 'and once more' })
     await expect.poll(() => one.lines(), { timeout: 20_000 }).toEqual(['person: count the files', 'acknowledgement: 已开始处理。',
       'person: and once more', 'acknowledgement: 已交给原任务继续处理。', 'reply: done too: and once more'])
+  }, 60_000)
+
+  test('reply feedback is private, idempotent and removable across pods and does not create chat activity', async () => {
+    const { browser } = await setup(obedient, { pods: 2 })
+    const one = browser(), other = browser()
+    await one.post('/api/messages', { text: 'first question' })
+    await expect.poll(() => one.lines(), { timeout: 20_000 }).toHaveLength(3)
+    const { entries } = await one.get('/api/timeline')
+    const [question, receipt, reply] = entries
+    const target = 'message:' + reply.id, url = '/api/feedback?target=' + target
+    const page = await one.get('/api/tickets/' + reply.ticket + '/transcript')
+    expect(page.items[0].rows[0].person.replyId).toBe(reply.id)
+    const up = { rating: 'up', tags: ['quality', 'quality'], comment: '  simple  ' }
+    const down = { rating: 'down', tags: ['context'], comment: '' }
+    expect((await other.raw(url)).status).toBe(401)
+    expect((await other.post(url, up, 'PUT')).status).toBe(404)
+    for (const id of [question.id, receipt.id, '0'.repeat(32)]) {
+      expect((await one.post('/api/feedback?target=message:' + id, up, 'PUT')).status).toBe(404)
+    }
+    for (const invalid of [{ ...up, rating: 'other' }, { ...up, tags: ['scope'] }, { ...up, comment: 'x'.repeat(2001) }, { ...up, tags: [], comment: ' ' }]) {
+      expect((await one.post(url, invalid, 'PUT')).status).toBe(400)
+    }
+    for (let i = 0; i < 2; i++) expect((await one.post(url, up, 'PUT')).status).toBe(200)
+    expect(await one.via(1).get(url)).toEqual({ feedback: { rating: 'up', tags: ['quality'], comment: 'simple' } })
+    expect(await other.get(url)).toEqual({ feedback: null })
+    expect(await other.get('/api/feedback')).toEqual({ ratings: [] })
+    expect((await one.via(1).post(url, down, 'PUT')).status).toBe(200)
+    expect(await one.get('/api/feedback')).toEqual({ ratings: [{ target, rating: 'down' }] })
+    expect(await one.get(url)).toEqual({ feedback: down })
+    expect((await one.get('/api/timeline')).entries).toEqual(entries)
+    expect((await one.get('/api/tickets')).tickets).toHaveLength(1)
+    expect((await one.call(url, { method: 'DELETE' })).status).toBe(200)
+    expect(await one.get(url)).toEqual({ feedback: null })
+    expect((await one.post(url, { ...up, tags: [] }, 'PUT')).status).toBe(200)
+    await one.call('/api/timeline/' + reply.id, { method: 'DELETE' })
+    expect(await one.get('/api/feedback')).toEqual({ ratings: [] })
+  }, 30_000)
+
+  test('feedback stays with each answer across a main turn, a pinned follow-up and a private turn', async () => {
+    const { browser } = await setup()
+    const one = browser()
+    await one.post('/api/messages', { text: 'first question' })
+    await expect.poll(() => one.lines(), { timeout: 20_000 }).toHaveLength(3)
+    const ticket = (await one.get('/api/tickets')).tickets[0].id
+    await one.post('/api/messages', { ticket, text: 'pinned question', inChat: true })
+    await expect.poll(() => one.lines(), { timeout: 20_000 }).toHaveLength(5)
+    const { entries } = await one.get('/api/timeline')
+    await one.post('/api/messages', { ticket, text: 'private question' })
+    const at = '/api/tickets/' + ticket
+    type Item = { id: number; rows: { kind: string; text: string; person?: { replyId?: string } }[] }
+    const transcript = async (): Promise<Item[]> => (await one.get(at + '/transcript')).items
+    await expect.poll(async () => (await transcript()).at(-1)?.rows.at(-1)?.text, { timeout: 20_000 }).toBe('done too: private question')
+    const items = await transcript()
+    expect(items.flatMap(item => item.rows.flatMap(row => row.person ? [row.person.replyId] : []))).toEqual([entries[2].id, entries[4].id, undefined])
+    const last = items.at(-1)!
+    const targets = ['message:' + entries[2].id, 'message:' + entries[4].id, `ticket:${ticket}:${last.id}:${last.rows.length - 1}`]
+    for (const [i, target] of targets.entries()) {
+      const vote = { rating: i === 1 ? 'down' : 'up', tags: ['other'], comment: '' }
+      expect((await one.post('/api/feedback?target=' + target, vote, 'PUT')).status).toBe(200)
+    }
+    expect((await one.get('/api/feedback')).ratings).toHaveLength(3)
+    expect((await one.get('/api/timeline')).entries).toEqual(entries)
+    expect((await one.call(at, { method: 'DELETE' })).status).toBe(200)
+    expect((await one.get('/api/feedback')).ratings).toEqual([])
+  }, 60_000)
+
+  test('project feedback is scoped to the actual project answer and removed with it', async () => {
+    const { browser } = await setup({ ...obedient, lead: () => [{ text: 'answer' }] }, { cloud: true })
+    const one = browser()
+    const { project } = await (await one.post('/api/projects', { name: 'feedback' })).json() as Record<string, any>
+    const at = '/api/projects/' + project.id
+    await one.post(at + '/messages', { text: 'question' })
+    await expect.poll(async () => (await one.get(at + '/lines')).lines).toHaveLength(2)
+    const { lines } = await one.get(at + '/lines')
+    const url = '/api/feedback?target=project:' + project.id + ':'
+    const up = { rating: 'up', tags: ['solved'], comment: '' }
+    expect((await one.post(url + lines[0].id, up, 'PUT')).status).toBe(404)
+    expect((await one.post(url + lines[1].id, up, 'PUT')).status).toBe(200)
+    expect((await browser().post(url + lines[1].id, up, 'PUT')).status).toBe(404)
+    expect((await one.call(at, { method: 'DELETE' })).status).toBe(200)
+    expect((await one.get('/api/feedback')).ratings).toEqual([])
+  })
+
+  test('exploration pins the public prefix, uses independent file versions and never resumes its source', async () => {
+    const cards: Record<string, any>[] = []
+    const { browser, model } = await setup({ ...obedient, assignment: card => {
+      cards.push(card)
+      return [{ text: card.exploration ? '新方案' : '从**东门**进入。' }]
+    } }, { pods: 2 })
+    const one = browser()
+    const upload = async (name: string) => {
+      const response = await one.call('/api/uploads?name=' + name, { method: 'POST', body: 'original' })
+      return ((await response.json()) as { upload: { id: string } }).upload.id
+    }
+    await one.post('/api/messages', { text: '第一问', files: [await upload('first.txt')] })
+    await expect.poll(() => one.lines()).toHaveLength(3)
+    const [, , { ticket, id, replyTo }] = (await one.get('/api/timeline')).entries
+    const firstPath = /"path":"([^"]+first.txt)"/.exec(model.asked.flatMap(a => a.lines).join(''))![1]!
+    writeFileSync(firstPath, 'edited')
+    await one.post('/api/messages', { text: '后来改动', ticket, inChat: true, files: [await upload('later.txt')] })
+    await expect.poll(() => one.lines()).toHaveLength(5)
+    const source = { ticket, id, excerpt: '从东门进入' }, request = { text: '试试其他路线', id: 'branch', source }
+    const url = '/api/explorations'
+    expect((await browser().post(url, request)).status).toBe(404)
+    expect((await one.post(url, { ...request, ticket })).status).toBe(400)
+    expect((await one.post(url, { ...request, source: { ...source, excerpt: '伪造' } })).status).toBe(409)
+    expect((await one.post(url, { ...request, source: { ticket, id: '1:0' } })).status).toBe(404)
+    expect((await one.post(url, { ...request, source: { ticket, id: replyTo } })).status).toBe(404)
+    const result = await (await one.via(1).post(url, request)).json() as { ticket: string }
+    expect(result).toMatchObject({ ticket: expect.any(String), result: 'stored' })
+    expect(result.ticket).not.toBe(ticket)
+    expect(await (await one.post(url, request)).json()).toEqual(result)
+    await expect.poll(() => one.lines()).toHaveLength(7)
+    const entries = (await one.get('/api/timeline')).entries
+    expect(entries[5].quote).toMatchObject({ id, preview: source.excerpt, exploration: { ticket, question: replyTo } })
+    expect(entries[6]).toMatchObject({ ticket: result.ticket, replyTo: entries[5].id, text: '新方案' })
+    expect(cards).toHaveLength(2)
+    expect(cards[1]!.exploration).toEqual({ selection: source.excerpt, history: [
+      { role: 'user', text: '第一问' }, { role: 'assistant', text: '从**东门**进入。' }] })
+    expect(cards[1]!.cwd).not.toEqual(cards[0]!.cwd)
+    const input = model.asked.find(a => a.lines.some(l => l.includes('"exploration":')))!.lines.join('')
+    expect(input).not.toContain('later.txt')
+    const path = /"path":"([^"]+first.txt)"/.exec(input)![1]!
+    expect(path).not.toBe(firstPath)
+    expect(readFileSync(path, 'utf8')).toBe('original')
+    expect((await one.get('/api/tickets')).tickets).toHaveLength(2)
+    expect((await one.call('/api/timeline/' + id, { method: 'DELETE' })).status).toBe(200)
+    expect((await one.post(url, { ...request, id: 'deleted' })).status).toBe(404)
+  }, 30_000)
+
+  test('exploration takes only published work through the chosen reply and cannot fetch the newer source report', async () => {
+    let origin = ''
+    const write = (content: string) => ({ calls: [{ name: 'write', args: { path: 'result.csv', content } }] })
+    const deliver = { calls: [{ name: 'deliver', args: { path: 'result.csv' } }] }
+    const { browser, model } = await setup({ ...obedient,
+      assignment: card => card.exploration ? [{ calls: [{ name: 'read_ticket', args: { ticket_id: origin } }] }, { text: 'new' }]
+        : [{ ...write('old file'), text: 'progress only' }, deliver, { text: 'first result' }],
+      input: () => [write('later file'), deliver, { text: 'later report' }],
+    })
+    const one = browser()
+    await one.post('/api/messages', { text: 'make file' })
+    await expect.poll(() => one.lines()).toHaveLength(3)
+    const { id, ticket } = (await one.get('/api/timeline')).entries[2]
+    origin = ticket
+    await one.post('/api/messages', { text: 'change file', ticket, inChat: true })
+    await expect.poll(() => one.lines()).toHaveLength(5)
+    const result = await one.post('/api/explorations', { text: 'inspect earlier file', source: { ticket, id } })
+    expect(result.status).toBe(200)
+    await expect.poll(() => one.lines()).toHaveLength(7)
+    const lines = model.asked.findLast(a => a.lines.some(l => l.includes('"exploration":')))!.lines.join('\n')
+    expect(lines).toContain('first result')
+    expect(lines).not.toMatch(/later report|progress only|change file/)
+    expect(lines).toContain(`Ticket ${ticket} not found.`)
+    const paths = Array.from(lines.matchAll(/"path":"([^"]+result.csv)"/g), m => m[1]!)
+    expect(paths).toHaveLength(1)
+    expect(readFileSync(paths[0]!, 'utf8')).toBe('old file')
+    expect((await one.call('/api/tickets/' + origin, { method: 'DELETE' })).status).toBe(200)
+    expect(readFileSync(paths[0]!, 'utf8')).toBe('old file')
+    expect(await one.lines()).toEqual(['person: inspect earlier file', 'reply: new'])
+  }, 30_000)
+
+  test('exploration from a private answer stays private and can itself be an exploration source', async () => {
+    const cards: Record<string, any>[] = []
+    const { browser } = await setup({ ...obedient, assignment: card => {
+      cards.push(card)
+      return [{ text: '回答 ' + card.user_message }]
+    } })
+    const one = browser()
+    await one.post('/api/messages', { text: '起点' })
+    await expect.poll(() => one.lines()).toHaveLength(3)
+    const { ticket } = (await one.get('/api/timeline')).entries[2]
+    await one.post('/api/messages', { ticket, text: '私聊' })
+    const from = async (ticket: string, last: string, text: string) => {
+      const rows = async () => (await one.get(`/api/tickets/${ticket}/transcript`)).items as { id: number; rows: { text: string }[] }[]
+      await expect.poll(async () => (await rows()).at(-1)?.rows[0]?.text).toBe(last)
+      const source = { ticket, id: (await rows()).at(-1)!.id + ':0' }
+      const result = await one.post('/api/explorations', { source, text, session: true })
+      expect(result.status).toBe(200)
+      return ((await result.json()) as { ticket: string }).ticket
+    }
+    const second = await from(ticket, 'done too: 私聊', '方向二')
+    const third = await from(second, '回答 方向二', '方向三')
+    await expect.poll(async () => (await one.get('/api/tickets')).tickets.find((t: { id: string }) => t.id === third)?.state).toBe('completed')
+    expect(cards[2]!.exploration.history.map((r: { text: string }) => r.text)).toEqual(['起点', '回答 起点', '私聊', 'done too: 私聊', '方向二', '回答 方向二'])
+    expect(await one.lines()).toHaveLength(3)
+  }, 30_000)
+
+  test('a pinned follow-up quotes exactly the chosen older answer, even after other turns', async () => {
+    const received: Record<string, any>[] = []
+    const first = '从**东宫门**进，沿湖走到[十七孔桥](https://example.org/bridge)。\n\n午饭去西苑。'
+    const { browser } = await setup({ ...obedient, assignment: () => [{ text: first }], input: message => {
+      received.push(message)
+      return [{ text: '新的回答' }]
+    } }, { pods: 2 })
+    const one = browser()
+    await one.post('/api/messages', { text: '颐和园半日游' })
+    await expect.poll(() => one.lines(), { timeout: 20_000 }).toHaveLength(3)
+    const [, , answer] = (await one.get('/api/timeline')).entries
+    const { ticket, id } = answer
+    const excerpt = '从东宫门进，沿湖走到十七孔桥'
+    for (const [i, quote] of [undefined, { id, excerpt }, { id }].entries()) {
+      const result = await one.via(1).post('/api/messages', { id: 'u' + i, text: '问题' + i, ticket, inChat: true, quote })
+      expect(result.status).toBe(200)
+      await expect.poll(() => one.lines(), { timeout: 20_000 }).toHaveLength(5 + i * 2)
+    }
+    expect(received).toHaveLength(3)
+    expect(received[0]).not.toHaveProperty('quoted_reply')
+    expect(received[1]).toMatchObject({ text: '问题1', from: 'chat', quoted_reply: { scope: 'selection', message_id: id, text: excerpt } })
+    expect(received[2]).toMatchObject({ text: '问题2', quoted_reply: { scope: 'message', message_id: id, text: first } })
+    const { entries } = await one.get('/api/timeline')
+    expect(entries[5]).toMatchObject({ ticket, text: '问题1', quote: { id, scope: 'selection', preview: excerpt } })
+    expect(entries[6]).toMatchObject({ ticket, replyTo: entries[5].id })
+    expect(entries[7].quote).toMatchObject({ id, scope: 'message' })
+    expect((await one.get('/api/tickets')).tickets).toHaveLength(1)
+    const { items } = await one.get('/api/tickets/' + ticket + '/transcript')
+    const people = items.flatMap((item: { rows: Record<string, any>[] }) => item.rows.flatMap(row => row.person ? [row.person] : []))
+    expect(people[2]).toMatchObject({ text: '问题1', quote: entries[5].quote })
+    expect(people[3]).toMatchObject({ text: '问题2', quote: entries[7].quote })
+  }, 60_000)
+
+  test('unavailable, foreign and forged quotes fail without creating or rerouting a turn', async () => {
+    const { browser } = await setup()
+    const one = browser(), other = browser()
+    for (const person of [one, other]) {
+      await person.post('/api/messages', { text: 'question' })
+      await expect.poll(() => person.lines(), { timeout: 20_000 }).toHaveLength(3)
+    }
+    const [question, receipt, answer] = (await one.get('/api/timeline')).entries
+    const foreign = (await other.get('/api/timeline')).entries[2]
+    const pin = { ticket: answer.ticket, text: 'follow up', inChat: true }
+    for (const id of [question.id, receipt.id, foreign.id, '0'.repeat(32)]) {
+      expect((await one.post('/api/messages', { ...pin, quote: { id } })).status).toBe(404)
+    }
+    const id = answer.id
+    for (const quote of [null, {}, { id, excerpt: 0 }, { id, excerpt: ' ' }, { id, excerpt: 'x'.repeat(20001) }]) {
+      expect((await one.post('/api/messages', { ...pin, quote })).status).toBe(400)
+    }
+    expect((await one.post('/api/messages', { text: 'bad', quote: { id } })).status).toBe(400)
+    expect((await one.post('/api/messages', { ...pin, quote: { id, excerpt: 'not in answer' } })).status).toBe(409)
+    expect(await one.lines()).toHaveLength(3)
+    expect((await one.call('/api/timeline/' + id, { method: 'DELETE' })).status).toBe(200)
+    expect((await one.post('/api/messages', { ...pin, quote: { id } })).status).toBe(404)
+    expect(await one.lines()).toHaveLength(2)
   }, 60_000)
 
   test('pinned chat follow-ups stay on the same ticket and require its owner', async () => {
@@ -642,14 +888,14 @@ describe('what the person\'s browser talks to', () => {
     const lines = async (query = '') => ((await one.get(`${at}/lines${query}`)).lines as Record<string, any>[]).map((line) => [line.type, line.node ?? line.name, line.from ?? line.by, line.text ?? line.change])
     await expect.poll(() => lines(), { timeout: 20_000 }).toEqual([
       ['member', '校对', 'person', 'joined'], ['ask', 't1', 'person', 'count the files'], ['member', 'reader', 'lead', 'joined'], ['ask', 't2', 'lead', 'count the files'],
-      ['answer', 't1', 'lead', 'On it.'], ['answer', 't2', 'reader', 'done: count the files'], ['say', undefined, 'lead', 'Concluded: done: count the files']])
+      ['answer', 't1', 'lead', 'On it.'], ['answer', 't2', 'reader', 'done: count the files'], ['say', 't1', 'lead', 'Concluded: done: count the files']])
     // The page is told when the project's chat or tree changed, and reads them again: a page of the chat at a time.
     expect(stream.got.filter((item) => item.event === 'project').map((item) => item.data)).toContainEqual({ project: project.id })
     const whole = (await one.get(`${at}/lines`)).lines as { id: number }[]
     expect([(await lines(`?after=${whole[4]!.id}`)).length, (await lines(`?before=${whole[2]!.id}`)).length, (await one.get(`${at}/lines?after=${whole.at(-1)!.id}`)).lines]).toEqual([2, 2, []])
     await expect.poll(async () => (await one.get(at)).working).toBe(false)
     const view = await one.get(at)
-    expect(view.nodes).toMatchObject({ t1: { from: 'person', to: 'lead', state: 'answered', title: 'count the files' }, t2: { from: 'lead', to: 'reader', under: 't1', state: 'answered', answer: whole[5]!.id } })
+    expect(view.nodes).toMatchObject({ t1: { from: 'person', to: 'lead', state: 'answered', title: 'count the files', answer: whole[4]!.id, reports: [{ line: whole[6]!.id }] }, t2: { from: 'lead', to: 'reader', origin: 't1', under: 't1', state: 'answered', answer: whole[5]!.id } })
     expect(view.members.map((member: { name: string }) => member.name)).toEqual(['校对', 'reader'])
     expect(view).toMatchObject({ requests: 1, busy: [], document: 'Plain words.' })
     await expect.poll(() => stream.got.findLast((item) => item.event === 'projects')?.data).toMatchObject([{ id: project.id, working: false }])
@@ -695,6 +941,37 @@ describe('what the person\'s browser talks to', () => {
     expect([(await one.call(at)).status, (await one.call(at, { method: 'DELETE' })).status]).toEqual([404, 404])
     await expect.poll(() => stream.got.findLast((item) => item.event === 'projects')?.data).toEqual([])
   }, 60_000)
+
+  test('a process image is the original observation for its owner, with no image bytes in the timeline', async () => {
+    const { browser, root } = await setup({ ...obedient, assignment: () => [
+      { calls: [{ name: 'read', args: { path: 'sample.png' } }] }, { text: 'checked' }] }, { pods: 2, images: true })
+    const one = browser()
+    await one.get('/api/me')
+    const work = join(root, 'work', one.tenant()), png = picture('1234')
+    mkdirSync(work, { recursive: true })
+    writeFileSync(join(work, 'sample.png'), png)
+    await one.post('/api/messages', { text: 'check sample.png' })
+    await expect.poll(async () => (await one.get('/api/tickets')).tickets[0]?.state, { timeout: 15_000 }).toBe('completed')
+    const { id } = (await one.get('/api/tickets')).tickets[0]
+    const page = await one.get(`/api/tickets/${id}/transcript`)
+    const rows = page.items.flatMap((item: { rows: Record<string, any>[] }) => item.rows)
+    const result = rows.find((row: Record<string, any>) => row.kind === 'result')
+    expect(result.images).toEqual([expect.stringMatching(/^\d+\/\d+\/0$/)])
+    expect(JSON.stringify(page)).not.toContain('iVBORw0KGgo')
+    writeFileSync(join(work, 'sample.png'), 'replaced')
+    const path = `/api/tickets/${id}/transcript/images/${result.images[0]}`
+    const image = await one.via(1).call(path)
+    expect([image.status, image.headers.get('content-type'), image.headers.get('x-content-type-options')]).toEqual([200, 'image/png', 'nosniff'])
+    expect(Buffer.from(await image.arrayBuffer())).toEqual(png)
+    const thumb = await one.call(path + '?thumbnail')
+    expect(thumb.status).toBe(200)
+    expect(thumb.headers.get('cache-control')).toContain('no-store')
+    expect((await browser().raw(path)).status).toBe(401)
+    expect((await browser().call(path)).status).toBe(404)
+    expect((await one.call(path.replace(id, '0'.repeat(32)))).status).toBe(404)
+    expect((await one.call(path.replace(/0$/, '1'))).status).toBe(404)
+    expect((await one.call(path.replace(result.images[0], page.first + '/0/0'))).status).toBe(404)
+  }, 30_000)
 
   test('what a ticket\'s worker made is told with the step that made it, and read by the path the worker gave it or by one in its folder', async () => {
     const write = (path: string, content: string) => ({ calls: [{ name: 'write', args: { path, content } }] })
@@ -783,6 +1060,27 @@ describe('what the person\'s browser talks to', () => {
     // What one person spent is nothing to another.
     expect(await other.get('/api/usage')).toEqual({ day: today, cost: 0, limit: 2, models: [] })
     expect(await (await other.post('/api/messages', { text: 'hello there' })).json()).toEqual({ result: 'stored' })
+  })
+
+  test('only a signed-in platform administrator can open the separate admin page, even by filename', async () => {
+    const { browser, accounts, signIn, root } = await setup()
+    const html = readFileSync(new URL('../web/admin.html', import.meta.url), 'utf8')
+    writeFileSync(join(root, 'web', 'admin.html'), html)
+    const visitor = browser(), member = browser(), id = accounts.add(ADMIN).id, admin = browser(0, signIn(id))
+    const manual = { redirect: 'manual' } as const
+    for (const client of [visitor, admin]) {
+      const response = await client.raw('/admin', manual)
+      expect([response.status, response.headers.get('location')]).toEqual([302, '/sign-in'])
+    }
+    await accounts.complete(id, { username: 'labowner', name: 'Li', password: 'correct horse', email: 'li@example.org', organization: 'Lab' })
+    const page = await admin.raw('/admin')
+    expect([page.status, page.headers.get('cache-control'), await page.text()]).toEqual([200, 'private, no-store', html])
+    for (const path of ['/admin', '/admin/', '/admin.html', '/Admin.html']) {
+      const refused = await member.call(path, { headers: { 'if-none-match': page.headers.get('etag')! } })
+      expect(refused.status).toBe(403)
+    }
+    accounts.signIns.end(id)
+    expect((await admin.raw('/admin.html', manual)).status).toBe(302)
   })
 
   test('a static file can change or disappear between browser refreshes', async () => {

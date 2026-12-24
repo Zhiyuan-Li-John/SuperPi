@@ -58,15 +58,20 @@
 #project-quote span { flex:1; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
 #project-quote button { font-size:17px }
 .team-chat .jump { bottom:149px; z-index:3 }
-#tree { display:flex; flex-direction:column; width:55%; flex:none; border-right:1px solid var(--line); min-width:0; min-height:0; font-size:13px; isolation:isolate; background:var(--panel) }
-.research-map { flex:0 0 45%; min-width:0; min-height:0; display:flex; flex-direction:column; background:radial-gradient(color-mix(in srgb,var(--edge) 68%,transparent) .7px,transparent .9px) 0 0/17px 17px, var(--bg) }
+#tree { container:reading / inline-size; display:flex; flex-direction:column; width:55%; flex:none; border-right:1px solid var(--line); min-width:0; min-height:0; font-size:13px; isolation:isolate; background:var(--panel) }
+.research-map { flex:0 0 40%; min-width:0; min-height:0; display:flex; flex-direction:column; background:radial-gradient(color-mix(in srgb,var(--edge) 68%,transparent) .7px,transparent .9px) 0 0/17px 17px, var(--bg) }
 #tree.r-wide .research-map { flex-basis:65% }
-.tree-head,.r-time-head,.r-overline { display:flex; gap:10px; align-items:center; font-size:12px; color:var(--muted) }
+.tree-head,.r-time-head { display:flex; gap:10px; align-items:center; font-size:12px; color:var(--muted) }
 .tree-head { padding:12px 20px 0 }
-.tree-head strong,.r-time-head strong,.r-overline strong { font-size:13px; color:var(--ink); font-weight:560; white-space:nowrap; text-overflow:ellipsis; overflow:hidden }
-.tree-head button,.r-overline button,.r-time-head button { padding:4px 6px; color:var(--run); border-radius:8px; display:flex; align-items:center; white-space:nowrap }
-#tree-count { margin-right:auto; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
-.tree-head button:hover,.r-overline button:hover,.r-time-head button:hover { background:var(--tint) }
+.tree-head strong,.r-time-head strong { font-size:13px; color:var(--ink); font-weight:560; white-space:nowrap; text-overflow:ellipsis; overflow:hidden }
+.tree-head button,.r-time-head button { padding:4px 6px; color:var(--run); border-radius:8px; display:flex; align-items:center; white-space:nowrap }
+.r-rounds { display:flex; align-items:center; gap:2px; margin-right:auto; min-width:0 }
+#tree-count { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-variant-numeric:tabular-nums }
+.r-rounds button { width:25px; height:26px; padding:0; justify-content:center; font:19px/1 system-ui; flex:none }
+.r-rounds button:disabled { opacity:.3; cursor:default }
+.r-rounds button:disabled:hover { background:transparent }
+#tree-scroll { scrollbar-width:thin; scroll-behavior:auto }
+.tree-head button:hover,.r-time-head button:hover { background:var(--tint) }
 .r-dot { display:inline-flex; gap:6px; align-items:center; font-size:12px; color:var(--tone,var(--muted)) }
 .r-dot:before { content:''; width:6px; height:6px; border-radius:50%; background:currentColor; flex:none }
 :is(.r-dot,.r-point,.r-wire).supported { --tone:var(--ok) }
@@ -89,31 +94,96 @@
 .r-point.root i { width:10px; height:10px }
 .r-node[aria-pressed=true] i,.r-node:hover i { outline:1px solid currentColor; outline-offset:3px }
 .r-node .r-live,.r-point.waiting i { box-shadow:0 0 0 2px var(--bg),0 0 0 7px color-mix(in srgb,currentColor 13%,transparent) }
-.r-toggle { position:absolute; left:10px; top:5px; padding:0 4px; min-width:24px; height:23px; color:var(--muted); border-radius:9px; font-size:12px; background:var(--bg); border:1px solid var(--line) }
-.r-toggle:hover { background:var(--tint) }
+.r-wire.r-order { stroke:var(--muted); opacity:.45; stroke-dasharray:3 5 }
+.r-wire[data-relation=retry] { stroke-dasharray:2 4 }
+.r-point.r-question i { width:10px; height:10px }
+.r-point.r-reply i { width:11px; height:11px; outline:1px solid currentColor; outline-offset:3px }
+.r-reply .r-node:hover i,.r-reply .r-node[aria-pressed=true] i { box-shadow:0 0 0 8px color-mix(in srgb,currentColor 12%,transparent) }
+.r-below .r-node { top:-13px; bottom:auto; justify-content:start; padding:24px 0 0 }
+.r-below .r-node i { top:13px; bottom:auto; translate:-50% -50% }
+.r-point.r-stage .r-node b { font-weight:450 }
+.r-node small { text-shadow:0 0 3px var(--bg),0 0 6px var(--bg) }
+.r-narrow .r-node { height:56px; width:var(--map-label); left:calc(-.5 * var(--map-label)) }
+.r-narrow .r-node b { font-size:12px }
+.r-narrow .r-node small { font-size:11px }
+@container reading (max-width:480px) {
+  #tree .tree-head { gap:3px; padding-inline:8px }
+  #tree .tree-head>button { padding-inline:4px }
+  #tree .tree-head>strong { display:none }
+  #tree .r-rounds { gap:0 }
+}
 #tree-canvas [data-path] { transition:opacity .16s }
-.r-focus [data-path]:not(.r-lit) { opacity:.33 }
+.r-focus .r-wire:not(.r-lit) { opacity:.32 }
+.r-focus .r-point:not(.r-lit) { opacity:.76 }
 .r-focus .r-wire.r-lit { opacity:1; stroke-width:1.9 }
 #tree-tip { position:fixed; z-index:5; pointer-events:none; width:min(314px,90vw); padding:14px 16px; background:var(--panel); box-shadow:var(--float); border:1px solid var(--line); border-radius:14px; overflow-wrap:anywhere; max-height:50vh; overflow:hidden }
 #tree-tip .r-note { font-size:12px; margin:5px 0 0 }
-.r-vertical .r-node { align-items:flex-start; text-align:left; justify-content:center; height:54px; left:-12px; padding:0 0 0 30px; bottom:-29px; width:clamp(140px,45vw,224px) }
-.r-vertical .r-node i { left:12px; bottom:29px }
-.r-vertical .r-toggle { top:-11px; left:-11px; translate:-98% 0 }
-#tree-time { background:var(--panel); padding:14px 23px 12px; border-top:1px solid var(--line) }
-.r-time-head select { margin-left:auto; max-width:58%; text-align:right }
-.r-time-head:has(button) select { max-width:45% }
-.r-time-head select { font:inherit; color:inherit; border:0 }
-.r-ticks { margin-top:15px; display:flex; justify-content:space-between; border-top:1px solid var(--edge) }
-.r-ticks button { position:relative; padding:12px 0 0; font-size:12px; color:var(--muted) }
-.r-ticks button:before { content:''; width:7px; height:7px; position:absolute; top:-4px; left:calc(50% - 3.5px); background:color-mix(in srgb,var(--run) 70%,var(--panel)); border-radius:50%; box-shadow:0 0 0 3px var(--panel) }
-.r-ticks button:first-child:before { left:0 }
-.r-ticks button:last-child:before { left:auto; right:0 }
-.r-ticks [aria-pressed=true],.r-ticks button:hover { color:var(--ink); font-weight:550 }
-.r-ticks [aria-pressed=true]:before { background:var(--ink); outline:1px solid var(--ink); outline-offset:3px }
-#tree-inspector { min-height:0; overflow:auto; overscroll-behavior:contain; background:var(--panel); padding:0 22px 16px; border-top:1px solid var(--line); overflow-wrap:anywhere }
-#tree-inspector .r-overline { position:sticky; top:0; z-index:1; background:var(--panel); padding:12px 0 9px; min-height:43px }
-.r-overline button:after { content:'⌄'; margin-left:6px; transform:translateY(-2px) }
-.r-overline button[aria-expanded=true]:after { transform:rotate(180deg) }
+.r-vertical .r-node { align-items:flex-start; text-align:left; justify-content:center; height:50px; left:-12px; padding:0 0 0 30px; bottom:-26px; width:min(255px,82cqw) }
+.r-vertical .r-node i { left:12px; bottom:26px }
+#tree-time { background:var(--panel); padding:12px 22px 5px; border-top:1px solid var(--line) }
+.r-time-head time { font-variant-numeric:tabular-nums; overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+.r-time-head button:first-of-type { margin-left:auto }
+.r-time-head .r-rewind { color:var(--muted); align-items:center; gap:6px; margin-right:-6px }
+.r-rewind:before { content:''; width:14px; height:14px; background:currentColor; mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 5v5h5M3.5 10A8.7 8.7 0 1 1 5 17M12 7v5l3 2'/%3E%3C/svg%3E") center/contain no-repeat }
+.r-stages { display:grid }
+.r-stages button { display:flex; align-items:baseline; justify-content:space-between; gap:6px 18px; flex-wrap:wrap; text-align:left; border-top:1px solid var(--line); padding:13px 10px; line-height:1.6 }
+.r-stages button:hover { background:var(--bubble) }
+.r-stages [aria-pressed=true] { color:var(--run); background:var(--tint); font-weight:560 }
+.r-stages [aria-pressed=true] span:before { content:'✓ '; }
+.r-stages time { font-size:12px; color:var(--muted); font-variant-numeric:tabular-nums }
+#tree-inspector { min-height:0; flex:1; overflow:auto; overscroll-behavior:contain; background:var(--panel); padding:0 22px 14px; overflow-wrap:anywhere; scroll-padding-block:6px }
+#tree-inspector .r-brief>h2 { font-size:clamp(18px,1.45vw,22px); margin:6px 0 10px; letter-spacing:-.015em; line-height:1.45; text-wrap:pretty }
+.r-brief .r-dot { margin-bottom:6px }
+.r-record-status,.r-brief .r-dot+.r-dot { margin-left:10px; font-size:12px }
+.r-record-status { color:var(--muted) }
+.r-original { padding:2px 8px; font-size:12px; color:var(--run) }
+.r-original:hover { text-decoration:underline }
+.r-contributions:not([open]) { display:inline-block }
+.r-contributions summary { display:inline-block; color:var(--run); padding:2px 8px; font-size:12px; cursor:pointer }
+.r-contributions summary:hover { text-decoration:underline }
+.r-contributions summary::after { content:'⌄'; margin-left:4px }
+.r-contributions[open] summary::after { content:'⌃' }
+#tree-inspector .r-contributions[open]>div { margin:4px 0 8px }
+.r-contributions button { display:grid; grid-template-columns:auto 1fr auto; gap:10px; align-items:center; width:100%; text-align:left; padding:7px 5px; border-bottom:1px solid var(--line) }
+.r-contributions button:hover { background:var(--tint) }
+.r-contributions button span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0 }
+.r-contributions button .r-dot { margin:0; max-width:10em }
+.r-contributions button small { color:var(--muted) }
+.r-question-text { white-space:pre-wrap; padding:10px 14px; margin:4px 0 12px; background:var(--bubble); border-radius:10px; line-height:1.7; font-size:14px }
+.r-dot.assigned,.r-dot.reporting { color:var(--run) }
+.r-stages button { min-width:0; overflow-wrap:anywhere }
+#tree-inspector .r-brief .r-reading { font-size:15px; line-height:1.78; min-width:0 }
+#tree-inspector .r-reading :is(h1,h2,h3,h4) { font-size:1.06em; line-height:1.55; margin:12px 0 5px; letter-spacing:normal }
+#tree-inspector .r-reading>:first-child { margin-top:0 }
+.r-more { margin-top:9px }
+.r-more summary { width:fit-content; padding-block:3px; cursor:pointer; font-size:13px; color:var(--run) }
+.r-reading .r-citation { display:inline-grid; place-items:center; margin-inline:2px; background:var(--tint); color:var(--run); min-width:18px; padding:0 4px; line-height:18px; vertical-align:2px; font-size:11px; font-weight:600; border-radius:5px }
+.r-reading .r-citation:hover { color:var(--panel); background:var(--run) }
+.r-caveat { border-left:2px solid color-mix(in srgb,var(--warn) 62%,var(--panel)); margin-top:15px; padding-left:13px }
+.r-caveat b { font-size:12px; color:var(--warn); font-weight:560 }
+.r-opposing,.r-active { display:block; text-align:left; padding:2px 0; line-height:1.65; font-size:14px }
+.r-active { margin-top:10px; color:var(--run); font-size:13px }
+.r-opposing:hover,.r-active:hover { text-decoration:underline; text-underline-offset:3px }
+.r-brief .r-choice { margin-top:14px }
+.r-reading-actions { display:flex; align-items:center; flex-wrap:wrap; gap:5px 18px; border-top:1px solid var(--line); margin-top:18px; padding:9px 0 }
+.r-reading-actions button { color:var(--run); padding:5px 0; display:flex; align-items:center; gap:7px; border-radius:8px; font-size:13px }
+.r-reading-actions small { color:var(--muted); font-size:12px; font-weight:400 }
+.r-reading-actions .r-follow { margin-left:auto; padding:6px 11px; background:var(--bubble) }
+.r-follow:after { content:'↗'; font-size:14px }
+.r-follow:hover { background:var(--tint) }
+.r-disclosure:after { content:''; width:6px; height:6px; border-bottom:1.4px solid; border-right:1.4px solid; transform:translateY(-2px) rotate(45deg) }
+.r-disclosure[aria-expanded=true]:after { transform:translateY(2px) rotate(225deg) }
+.r-disclosure[aria-expanded=true],.r-disclosure:hover { color:var(--ink); font-weight:550 }
+.r-section h3,.r-changes h3 { margin:10px 0 0; font-size:13px; font-weight:560 }
+.r-section { padding:0 0 10px }
+.r-tools,.r-changes { font-size:12px; color:var(--muted) }
+.r-tools summary,.r-changes summary { cursor:pointer; width:fit-content; padding:5px 0 }
+.r-changes { margin-top:10px; color:var(--run) }
+.r-changes .r-process { color:var(--ink) }
+@container reading (max-width:575px) {
+  .r-reading-actions small { display:none }
+  .r-reading-actions { gap:5px 13px }
+}
 :is(.r-material,.r-answer) { padding:12px 0; border-bottom:1px solid var(--line); display:block }
 :is(.r-material,.r-answer) summary { cursor:pointer; list-style:none; position:relative; padding:0 22px 0 41px; display:grid; gap:2px }
 :is(.r-material,.r-answer) summary::-webkit-details-marker { display:none }
@@ -139,7 +209,6 @@
 .r-process button { display:flex; text-align:left; gap:14px; font-size:12.5px; padding:8px 0; border-radius:5px }
 .r-process button:hover { background:var(--bubble) }
 .r-process time { color:var(--muted); font-variant-numeric:tabular-nums; flex:none }
-.r-overline { justify-content:space-between }
 #tree-inspector h2,.r-body h2 { font-size:21px; line-height:1.44; letter-spacing:-.03em; margin:6px 0 0; font-weight:600 }
 #tree-inspector h3,.r-body h3 { margin:8px 0 0; font-size:14px }
 .r-note { font-size:13px; line-height:1.75; color:var(--muted); white-space:pre-wrap; margin:0; overflow-wrap:anywhere }
@@ -184,21 +253,25 @@
   .tree-head { padding:9px 12px 3px; gap:5px }
   #tree-time { padding:9px 15px }
   #tree-inspector { padding-inline:15px }
-  .r-ticks button { font-size:11px }
   #tree-fold { font-size:11px }
 }
 @media (max-width:760px) {
   .planned .stage { flex-direction:column }
-  #tree { width:100%; height:45%; border-right:none; border-bottom:1px solid var(--line) }
+  #tree { width:100%; height:50%; border-right:none; border-bottom:1px solid var(--line) }
+  #tree .research-map { flex-basis:min(200px, 53%) }
   #tree.r-wide { height:60% }
-  #tree.r-wide .research-map { flex-basis:50% }
-  #tree-time { padding:4px 14px }
-  .r-ticks { margin-top:8px }
-  .r-ticks button { padding-top:6px }
-  #tree-inspector .r-overline { min-height:30px; padding:2px 0 }
+  #tree.r-wide .research-map { flex-basis:60% }
+  #tree-time { padding:5px 14px 2px }
+  .r-time-head { gap:4px }
+  .r-time-head:has(button+button) time { display:none }
+  #tree-inspector .r-brief>h2 { font-size:17px; margin:4px 0 7px }
+  #tree-inspector .r-brief .r-reading { font-size:14px; line-height:1.7 }
+  .r-reading-actions { margin-top:12px }
+  .r-reading-actions button { min-height:36px; font-size:12px }
+  .r-process button { flex-wrap:wrap; gap:4px }
   #tree-inspector details { padding:7px 0 }
   .tree-head { padding:4px 10px 0 }
-  .tree-head strong,.r-time-head strong,.r-overline strong { font-size:12px }
+  .tree-head strong,.r-time-head strong { font-size:12px }
   .team-chat .composer { margin:5px auto 10px; gap:2px; padding:6px 9px }
   .planned .team-chat #input { min-height:30px }
   .team-chat .scroll { padding:12px }
@@ -236,8 +309,45 @@
   #tree-canvas [data-path] { transition:none }
 }
 .r-table .r-sample { margin:0; font:12px/1.6 ui-monospace,monospace; white-space:pre-wrap; max-height:145px; overflow:auto }
-.r-ticks button { white-space:nowrap }
-@media (max-width:420px) {
-  .r-ticks button { max-width:25%; font-size:10px }
-  .r-ticks button:not(:first-child):not(:last-child) { max-width:32% }
+
+.r-versions { color:var(--run); background:var(--panel); line-height:1.5; font:inherit; border:0; cursor:pointer; width:83px; padding:4px 0 }
+.r-time-head .r-versions:first-of-type { margin-left:auto }
+.r-time-head .r-live:first-of-type { margin-left:0 }
+.r-time-head button+.r-versions,.r-time-head .r-versions+button { margin-left:0 }
+.r-recent { display:block; text-align:left; margin:3px 0 10px; line-height:1.6; font-size:13px; color:var(--run) }
+.r-prior { padding-block:5px; border-top:1px solid var(--line) }
+.r-prior[open]>.r-reading { margin-block:10px; padding-inline-start:15px; border-inline-start:2px solid var(--line) }
+.r-files { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-top:12px; color:var(--run); font-size:13px }
+.r-files>span,.r-quote-hint { font-size:12px; color:var(--muted) }
+button.r-snapshot { display:inline-flex; align-items:center; vertical-align:middle; text-align:left; max-width:min(100%,27ch); overflow:hidden; white-space:nowrap; text-overflow:ellipsis; padding:1px 7px; margin:0 2px; color:var(--run); background:var(--tint); border-radius:6px; font:500 13px/1.7 system-ui,sans-serif; letter-spacing:normal; cursor:pointer }
+.md code:has(>button.r-snapshot) { padding:0; background:none }
+button.r-snapshot>span:first-child { overflow:hidden; text-overflow:ellipsis; min-width:0 }
+button.r-snapshot>span+span { flex:none; white-space:pre }
+button.r-snapshot small { color:var(--muted); font-size:11px; margin-left:6px; flex:none }
+.r-reader .r-back { text-align:left; color:var(--run); font-size:13px; align-self:flex-start; max-width:100%; text-overflow:ellipsis; overflow:hidden; white-space:nowrap }
+.r-reader .r-back:hover { text-decoration:underline }
+button.r-snapshot:before { content:''; flex:none; display:inline-block; width:8px; height:10px; border:1px solid currentColor; border-radius:2px; margin-right:5px; vertical-align:-1px; background:linear-gradient(currentColor,currentColor) center 45% / 4px 1px no-repeat,linear-gradient(currentColor,currentColor) center 70% / 4px 1px no-repeat }
+button.r-snapshot:hover { box-shadow:inset 0 0 0 1px currentColor }
+.r-reader { line-height:1.7; overflow-wrap:anywhere }
+.r-reader .study-preview textarea { font:13px/1.68 ui-monospace,monospace; color:var(--ink); background:var(--bubble); padding:14px }
+#tree .md :is(td,th),.row[data-public-reply] .md :is(td,th) { overflow-wrap:normal; word-break:normal; min-width:5ch; font-variant-numeric:tabular-nums }
+#tree .md td,.row[data-public-reply] .md td { white-space:normal; min-width:7ch }
+@container reading (max-width:560px) {
+  .r-time-head { flex-wrap:wrap; gap:3px }
+  .r-time-head:has(.r-versions) time { display:none }
+  .r-time-head button { padding-inline:3px }
 }
+.r-update { display:flex; align-items:baseline; gap:10px; border-left:2px solid var(--line); padding:3px 10px; margin:5px 0 12px; color:var(--muted); line-height:1.6; font-size:13px }
+.r-update>b { flex:none; font-size:12px }
+.r-update>.md { font-size:inherit; min-width:0 }
+.r-update>.md p { margin:0 }
+.r-jump { border:0; padding:4px 0; background:var(--panel); color:var(--run); font:inherit; font-size:13px; width:9em; max-width:100% }
+.r-reader .r-actions { align-items:center; font-size:13px }
+.r-reader .r-actions a { color:inherit; text-decoration:none }
+.r-reader .r-actions a:hover { text-decoration:underline }
+.r-modal:has(.r-reader .file-table) { width:min(920px,94vw) }
+.r-reader>p { margin:0 }
+.r-reader :is(.file-table,.r-paper) { margin-top:9px; max-height:48dvh; overflow:auto }
+.r-reader .file-table { border:1px solid var(--line); border-radius:10px }
+.r-reader .r-paper { padding-right:8px }
+.r-files+.r-reading { margin-top:14px }

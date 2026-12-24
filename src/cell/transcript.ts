@@ -7,7 +7,9 @@
 // page asks again whenever the ticket's agents do something. The person writes to a ticket as they write to the Router.
 
 import type { Context } from '@earendil-works/chord/context'
+import type { ImageContent } from '@earendil-works/pi-ai'
 import type { Conversation, Harness } from '@earendil-works/pi-durable'
+import type { QuotePreview } from './quote.ts'
 import { unmetered } from './meter.ts'
 import type { Upload } from './uploads.ts'
 import { DELIVER } from './worker.ts'
@@ -27,10 +29,10 @@ export type Row =
   | { kind: 'request'; text: string; person?: Said }
   | { kind: 'thinking' | 'said'; text: string }
   | { kind: 'reply'; text: string; question: string }
-  | { kind: 'call'; tool: string; args: string; path?: string }
-  | { kind: 'result'; tool: string; text: string; error?: true; file?: Upload }
+  | { kind: 'call'; tool: string; args: string; path?: string; callId?: string }
+  | { kind: 'result'; tool: string; text: string; error?: true; file?: Upload; callId?: string; images?: string[] }
 /** A message of the person's: its Trigger's id, its text, and the files it came with. */
-export type Said = { id: string; text: string; files?: Upload[] }
+export type Said = { id: string; text: string; files?: Upload[]; replyId?: string; quote?: QuotePreview }
 /** An entry that has something to read: its id, when it was made (ms), and its rows. */
 export type Item = { id: number; at?: number; rows: Row[] }
 /**
@@ -44,7 +46,7 @@ export type TranscriptPage = { items: Item[]; first?: number; last?: number; mor
 export type TranscriptQuery = { before?: number; after?: number }
 
 const cut = (text: string, limit: number): string => (text.length <= limit ? text : `${text.slice(0, limit)}\n[... 还有 ${text.length - limit} 个字符没有显示 ...]`)
-type Block = { type?: string; text?: string; thinking?: string; name?: string; arguments?: unknown }
+type Block = { id?: string; type?: string; text?: string; thinking?: string; name?: string; arguments?: unknown }
 const said = (content: unknown): string => (typeof content === 'string' ? content : Array.isArray(content)
   ? (content as Block[]).flatMap((block) => (block.type === 'text' ? block.text ?? '' : block.type === 'image' ? '[图片]' : [])).join('\n') : '')
 
@@ -56,7 +58,11 @@ function request(text: string, person?: Person): Row {
   try {
     const { message_id: id } = JSON.parse(text) as { message_id?: unknown }
     const wrote = typeof id === 'string' ? person?.(id) : undefined
-    if (typeof id === 'string' && wrote) return { kind: 'request', text: cut(text, LIMITS.text), person: { ...wrote, id, text: cut(wrote.text, LIMITS.text) } }
+    if (typeof id === 'string' && wrote) {
+      // History is worker context. The transcript needs only the source preview.
+      const card = wrote.quote?.exploration ? JSON.stringify({ message_id: id, user_message: wrote.text }) : text
+      return { kind: 'request', text: cut(card, LIMITS.text), person: { ...wrote, id, text: cut(wrote.text, LIMITS.text) } }
+    }
   } catch { /* Not a card: a message as it is. */ }
   return { kind: 'request', text: cut(text, LIMITS.text) }
 }
@@ -79,8 +85,29 @@ function kept(result: string): Upload | undefined {
   }
 }
 
-/** The rows of one stored message. What a call that told the person got back says nothing more, unless it was refused. */
-function rows(message: { role?: string; content?: unknown; toolName?: string; isError?: boolean }, person?: Person): Row[] {
+type Message = { role?: string; content?: unknown; toolName?: string; toolCallId?: string; isError?: boolean; timestamp?: number }
+type Id = NonNullable<Parameters<Conversation['entries']>[0]['minEntryId']>
+
+// Only expose raster images actually returned to the worker. A file name, a URL in
+// text, an attachment in a request or a private assistant block is never a preview.
+function imagesOf(message: Message): ImageContent[] {
+  if (message.role !== 'toolResult' || message.isError || TOLD[message.toolName ?? ''] || !Array.isArray(message.content)) return []
+  return message.content.filter((block): block is ImageContent => block?.type === 'image' &&
+    /^image\/(png|jpeg|gif|webp)$/.test(block.mimeType) && typeof block.data === 'string' && block.data.length > 0)
+}
+
+/** Look up just one recorded observation. The caller supplies the signed-in person's ticket conversation. */
+export async function transcriptImage(conversation: Conversation, entryId: number, messageId: number, index: number, context: Context) {
+  const id = entryId as Id
+  const { items } = await conversation.entries({ minEntryId: id, maxEntryId: id }, 1, undefined, context)
+  const entry = items[0]
+  if (!entry || entry.id !== id || entry.kind === 'pi.system') return
+  const message = (entry.model as Message[] | undefined)?.[messageId]
+  return message && imagesOf(message)[index]
+}
+
+/** One stored message. Image references are local to its entry, never filesystem paths. */
+function rows(message: Message, ref: string, person?: Person): Row[] {
   const source = said(message.content), text = source.trim()
   // A message that came with files is its card, and after it the files' own, with the images shown: the card is what is read here.
   if (message.role === 'user') {
@@ -93,11 +120,15 @@ function rows(message: { role?: string; content?: unknown; toolName?: string; is
     // Trim display rows here, leaving whitespace in the model's tool output intact.
     const read = unmetered(text).trimEnd().replace(/\n\n<harness>\n/, '\n<harness>\n')
     const file = tool === DELIVER && !message.isError ? kept(read) : undefined
-    return TOLD[tool] && !message.isError ? [] : [{ kind: 'result', tool, text: cut(read, LIMITS.result), ...(message.isError ? { error: true as const } : {}), ...(file ? { file } : {}) }]
+    const images = person ? imagesOf(message).map((_, i) => `${ref}/${i}`) : []
+    return TOLD[tool] && !message.isError ? [] : [{ kind: 'result', tool, text: cut(read, LIMITS.result),
+      ...(message.toolCallId ? { callId: message.toolCallId } : {}), ...(message.isError ? { error: true as const } : {}), ...(file ? { file } : {}), ...(images.length ? { images } : {}) }]
   }
   if (message.role !== 'assistant') return []
   const blocks = Array.isArray(message.content) ? message.content as Block[] : []
-  const thinking = blocks.flatMap((block) => (block.type === 'thinking' && block.thinking ? block.thinking : [])).join('\n').trim()
+  // Personal transcripts only carry public assistant text. The project's
+  // separate member transcript does not use a personal message resolver.
+  const thinking = !person && blocks.flatMap((block) => (block.type === 'thinking' && block.thinking ? block.thinking : [])).join('\n').trim()
   return [
     ...(thinking ? [{ kind: 'thinking' as const, text: cut(thinking, LIMITS.text) }] : []),
     // A standalone answer is also the source for copying the entire message.
@@ -106,6 +137,7 @@ function rows(message: { role?: string; content?: unknown; toolName?: string; is
       if (block.type !== 'toolCall') return []
       const tool = block.name ?? '', args = block.arguments, given = args && typeof args === 'object' ? args as Record<string, unknown> : {}
       return [TOLD[tool]?.(given) ?? { kind: 'call', tool, args: cut(JSON.stringify(args ?? {}), LIMITS.call),
+        ...(block.id ? { callId: block.id } : {}),
         ...(MAKES.includes(tool) && typeof given.path === 'string' && given.path && given.path.length <= LIMITS.path ? { path: given.path } : {}) }]
     }),
   ]
@@ -116,13 +148,12 @@ export async function transcriptPage(harness: Harness, conversation: Conversatio
   // Read ahead of the entries: a message that is taken into a step meanwhile is then in both, and never in neither.
   const queued = (await harness.inspect(context)).submissions.flatMap((submission) =>
     (submission.conversationId === conversation.id && submission.type === 'input' && submission.status === 'queued' && submission.requestId ? [submission.requestId] : []))
-  type Id = NonNullable<Parameters<typeof conversation.entries>[0]['minEntryId']>
   const page = await conversation.entries(query.after !== undefined ? { minEntryId: (query.after + 1) as Id, order: 'ascending' }
     : { ...(query.before !== undefined ? { maxEntryId: (query.before - 1) as Id } : {}), order: 'descending' }, PAGE, undefined, context)
   const entries = query.after !== undefined ? page.items : [...page.items].reverse()
   const items = entries.flatMap((entry): Item[] => {
-    const messages = entry.kind === 'pi.system' ? [] : (entry.model ?? []) as (Parameters<typeof rows>[0] & { timestamp?: number })[]
-    const found = messages.flatMap((message) => rows(message, person)), at = messages.find((message) => message.timestamp)?.timestamp
+    const messages = entry.kind === 'pi.system' ? [] : (entry.model ?? []) as Message[]
+    const found = messages.flatMap((message, i) => rows(message, `${entry.id}/${i}`, person)), at = messages.find((message) => message.timestamp)?.timestamp
     return found.length ? [{ id: Number(entry.id), ...(at ? { at } : {}), rows: found }] : []
   })
   return { items, ...(entries.length ? { first: Number(entries[0]!.id), last: Number(entries.at(-1)!.id) } : {}), more: page.next !== undefined, ...(queued.length ? { queued } : {}) }

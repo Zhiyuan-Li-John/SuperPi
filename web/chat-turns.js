@@ -33,21 +33,37 @@ export function chatTurns(history, tickets) {
       if (turn) turn.ticket ??= ticket.id
     }
   }
-  const shown = new Set()
+  const shown = new Set(), latest = new Map()
   let previous
   for (const turn of turns) {
     const { question, lines } = turn
     const ticket = tickets.get(turn.ticket)
     if (ticket && question) {
       const first = ticket.origin ? question.id === ticket.origin : !shown.has(ticket.id)
-      turn.card = first && !shown.has(ticket.id)
       turn.link = !first && (!!question.ticket || previous !== ticket.id)
-      turn.waiting = !first && ticket.current === question.id && (ticket.working || ticket.state.startsWith('working'))
+      // Only the current main-chat question owns progress, including the first turn.
+      // A private follow-up has a different id and never reopens a past answer.
+      turn.waiting = (ticket.current ?? ticket.origin) === question.id && !ticket.asks?.length
+        && (ticket.working || ticket.state.startsWith('working') || ticket.state.startsWith('person/') || ticket.state === 'stopped')
         && !lines.some(line => line.purpose === 'reply' || line.kind === 'unhandled')
       shown.add(ticket.id)
     }
     if (question) previous = turn.ticket
     turn.lines = lines.filter(line => !automatic(line))
+    for (const line of turn.lines) {
+      if (!line.ticket || line.purpose !== 'reply') continue
+      if (line.seq > (latest.get(line.ticket)?.line.seq ?? -1)) {
+        latest.set(line.ticket, { line, turn })
+      }
+    }
+  }
+  // One marker per conversation, even when late deliveries reorder visible turns.
+  for (const [id, { line, turn }] of latest) {
+    const ticket = tickets.get(id)
+    if (ticket?.question && ticket.question === line.text && (!turn.question || !ticket.current || ticket.current === turn.question.id)) {
+      turn.clarification = line.id
+    }
+    if (ticket?.followUp?.answer && ticket.followUp.at > line.at) turn.update = line.id
   }
   return turns
 }

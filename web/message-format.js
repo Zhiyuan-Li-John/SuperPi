@@ -2,6 +2,21 @@
 // never require reconstructing a message from HTML.
 export const escape = (text) => text.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
 
+// The outer pipes have already been checked by the Markdown block parser.
+// Escaped pipes (e.g. \|r\|) and inline code must stay in the same column.
+export function tableCells(row) {
+  const text = row.trim().slice(1, -1)
+  const cells = []
+  let start = 0
+  for (const token of text.matchAll(/\\[\\|]|`[^`]+`|\|/g)) {
+    if (token[0] !== '|') continue
+    cells.push(text.slice(start, token.index))
+    start = token.index + 1
+  }
+  cells.push(text.slice(start))
+  return cells.map(cell => cell.trim().replace(/\\\|/g, '|'))
+}
+
 const inline = /\\[\\*`<]|\\\(.+?\\\)|\\\[.+?\\\]|\$\$.+?\$\$|(?<![\w\\$])\$[^\s$][^$]*?\$|(?<!`)(`+)([^`]+)\1(?!`)|(?<!\*)\*\*(?!\*)|<\/?(?:big|small)>/g
 
 // Only complete pairs are decorated. Skip escaped delimiters, code and TeX before matching emphasis.

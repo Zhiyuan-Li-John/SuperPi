@@ -1,7 +1,7 @@
 import { BACKGROUND_CONTEXT as CONTEXT } from '@earendil-works/chord/context'
 import type { Models } from '@earendil-works/pi-ai/models'
 import { fitImage } from '@earendil-works/pi-durable/images/fit'
-import { imageLimits } from '@earendil-works/pi-durable/tools'
+import { imageLimits, type ImageProcessor } from '@earendil-works/pi-durable/tools'
 import { rmSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { KV } from '../kv.ts'
@@ -17,12 +17,14 @@ import { LocalExecutor } from './executor.ts'
 import type { Assets } from '../memory/assets.ts'
 import { Memory } from '../memory/memory.ts'
 import { Skills } from '../skills.ts'
+import { ReplyFeedback } from './feedback.ts'
 import { Files, NoFile } from './files.ts'
 import { projectOf, Projects, session as teamSession } from '../project/projects.ts'
-import { type TranscriptPage, transcriptPage, type TranscriptQuery } from './transcript.ts'
+import { type TranscriptPage, transcriptImage, transcriptPage, type TranscriptQuery } from './transcript.ts'
 import type { Home } from './home.ts'
 import { Router, ROUTER } from './router.ts'
 import { Tenant } from './tenant.ts'
+import { explorationOf, quotedPreview } from './quote.ts'
 import { Terminal } from './terminal.ts'
 import { Refused } from './tools.ts'
 import { attached, Uploads } from './uploads.ts'
@@ -37,7 +39,7 @@ export type Notice =
   | { type: 'machines' }
   | { type: 'project'; project: string }
   | { type: 'moved' }
-  | { type: 'activity'; session: string; working?: boolean; waiting?: boolean; agent?: string; tool?: string; detail?: string }
+  | ({ type: 'activity'; session: string } & Partial<Activity>)
 
 export type CellOptions = {
   /** The tenant's directory in the data directory the pods share. */
@@ -106,12 +108,14 @@ export class Cell {
   readonly files: Files
   /** The files the person sends with their messages. */
   readonly uploads: Uploads
+  readonly feedback: ReplyFeedback
   /** The person's projects, each with its team. */
   readonly projects: Projects
   /** What the models cost the person, day by day. */
   readonly usage: Usage
   /** The person's word on what agents write on their machines. */
   readonly permits: Permits
+  #images: ImageProcessor | undefined
   readonly #home: Home
   readonly #deleteSummary: Assets['deleteSummary']
   /** What needs the tenant here beside its agents' work: a file on its way. */
@@ -202,6 +206,7 @@ export class Cell {
         activity: (project, activity) => tell(teamSession(project))(activity) })
       const checks = new DeviceChecks({ ...options, machines, tenant, usage, changed: () => options.notify({ type: 'machines' }) })
       cell = new Cell(tenant, { terminal, agents, executor, machines, checks, memory, skills, uploads, projects, usage, permits }, options.home, holds, hold, options.assets?.deleteSummary)
+      cell.#images = fit
       await memory.open()
       // Do not restart an old inspection as an ordinary worker after upgrading.
       for (const id of terminal.deviceChecks) {
@@ -240,6 +245,7 @@ export class Cell {
     this.skills = parts.skills
     this.files = new Files(parts.machines)
     this.uploads = parts.uploads
+    this.feedback = new ReplyFeedback(tenant.store.db)
     this.projects = parts.projects
     this.usage = parts.usage
     this.permits = parts.permits
@@ -270,7 +276,7 @@ export class Cell {
     if (!ticket || this.terminal.deviceChecks.has(ticketId)) return undefined
     const person = (id: string) => {
       const trigger = triggers.get(id), files = attached(trigger)
-      return trigger?.human ? { text: trigger.text, ...(files.length ? { files } : {}) } : undefined
+      return trigger?.human ? { text: trigger.text, ...quotedPreview(trigger), ...(files.length ? { files } : {}) } : undefined
     }
     // What waits is read first, the conversation after: a message that moves on meanwhile is then read twice, and told once.
     const held = new Set(ticket.undelivered)
@@ -285,8 +291,29 @@ export class Cell {
     // A file the worker names from its folder is named whole: one file is then one name, however the worker wrote it.
     const folder = ticket.execution?.folder
     const whole = (path: string) => (folder && isRooted(folder) && !isRooted(path) && !path.startsWith('~') ? joinPath(folder, path) : path)
-    const items = rest.items.map((item) => ({ ...item, rows: item.rows.map((row) => (row.kind === 'call' && row.path ? { ...row, path: whole(row.path) } : row)) }))
+    const replies = shown.size ? this.feedback.replies(ticketId, [...shown]) : new Map<string, string>()
+    const items = rest.items.map((item) => ({ ...item, rows: item.rows.map((row) => {
+      if (row.kind === 'call' && row.path) return { ...row, path: whole(row.path) }
+      if (row.kind === 'request' && row.person) {
+        const replyId = replies.get(row.person.id)
+        if (replyId) return { ...row, person: { ...row.person, replyId } }
+      }
+      return row
+    }) }))
     return { ...rest, items, ...(waiting.length ? { waiting } : {}) }
+  }
+
+  /** A snapshot for a personal turn, from its own history even if the original file has since changed. */
+  async processImage(ticketId: string, entry: number, message: number, index: number, thumbnail: boolean) {
+    if (!this.tenant.store.tickets.get(ticketId) || this.terminal.deviceChecks.has(ticketId)) return
+    const image = await this.agents.read(ticketId, async harness => transcriptImage(await harness.root(CONTEXT), entry, message, index, CONTEXT))
+    if (!image) return
+    const bytes = Buffer.from(image.data, 'base64')
+    if (thumbnail && this.#images) {
+      const small = await this.#images.prepare(bytes, image.mimeType, { maxWidth: 256, maxHeight: 192, maxBytes: 192 * 1024 })
+      if (small) return { bytes: Buffer.from(small.data, 'base64'), type: small.mimeType }
+    }
+    return { bytes, type: image.mimeType }
   }
 
   /** What is known of each of the person's machines, one that is not connected yet too: what they settled of it, and how the look at it stands. */
@@ -358,9 +385,11 @@ export class Cell {
       }
       const messages = [...new Set([...ticket.origin.triggerIds, ...ticket.inputs.flatMap((input) => (input.kind === 'trigger' ? input.triggerId : []))])]
       const files = messages.flatMap((message) => attached(store.triggers.get(message)).map((file) => file.id))
+      for (const file of explorationOf(store.triggers.get(ticket.origin.triggerId))?.files ?? []) files.push(file.id)
       await this.tenant.run(() => store.atomic(() => {
         store.forget([id], messages)
         this.terminal.drop(id, messages)
+        this.feedback.forget('ticket:' + id)
         this.uploads.forget(files)
         this.uploads.dropped(id)
         // The Router's conversation still holds what was said of it: it is told that the ticket is no more.
@@ -383,6 +412,7 @@ export class Cell {
     const release = this.hold()
     try {
       await this.projects.remove(id)
+      this.feedback.forget('project:' + id)
       // The copies of the files that went leave the cloud's machine too.
       void this.uploads.sweep().catch(() => {}).finally(this.hold())
     } finally {

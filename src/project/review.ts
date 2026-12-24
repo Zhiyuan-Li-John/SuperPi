@@ -20,7 +20,7 @@ function field(input: unknown, limit: number) {
 
 /** The base binds an edit to the facts shown to its author, including new answers and artifacts. */
 function fingerprint(view: TeamView, ref: Revision, last: number) {
-  const rows = Object.entries(view.nodes).map(([id, n]) => [id, n.state, n.answer, n.ended])
+  const rows = Object.entries(view.nodes).map(([id, n]) => [id, n.state, n.answer, n.ended, ...(n.reports ?? [])])
   return createHash('sha256').update(JSON.stringify([ref.version, last, rows, view.evidence.map(e => [e.id, e.available])])).digest('hex')
 }
 

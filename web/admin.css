@@ -1,0 +1,13 @@
+.admin { display: grid; grid-template-columns: 224px minmax(0, 1fr); grid-template-rows: 68px 1fr; }
+.admin aside { grid-row: 1 / -1; background: var(--rail); border-right: 1px solid var(--line); }
+.admin .brand { display: flex; align-items: center; gap: 10px; height: 68px; padding: 0 22px; font-size: 18px; font-weight: 600; letter-spacing: -.02em; }
+.admin header { display: flex; align-items: center; justify-content: space-between; padding: 0 28px; border-bottom: 1px solid var(--line); }
+.admin h1 { margin: 0; font-size: 18px; font-weight: 600; }
+.admin header a { display: inline-flex; align-items: center; gap: 6px; padding: 7px 12px; border-radius: 10px; color: var(--muted); text-decoration: none; font-size: 14px; }
+.admin header a:hover { color: var(--ink); background: var(--tint); }
+.admin main { overflow: auto; }
+@media (max-width: 700px) {
+  .admin { grid-template-columns: 1fr; grid-template-rows: 58px 1fr; }
+  .admin aside { display: none; }
+  .admin header { padding: 0 12px 0 20px; }
+}

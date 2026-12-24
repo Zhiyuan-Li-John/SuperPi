@@ -7,11 +7,13 @@
 // the lead or a member did is its own conversation, which takes the chat's place in turn.
 import { messageInput } from './composer.js'
 import { chatTurns } from './chat-turns.js'
-import { escape, userMessage } from './message-format.js'
+import { replyFeedback } from './feedback.js'
+import { actionLabel, activityGroups, answerSources, elapsedLabel, readTurn, resumes, taskRounds, transcriptRows } from './turn-process.js'
+import { escape, tableCells, userMessage } from './message-format.js'
 import { authFields } from './auth-fields.js'
 import { showSilk } from './brand.js'
 import { devicePanel } from './devices.js'
-import { researchWorkspace, projectCards } from './research.js'
+import { previewSnapshot, researchWorkspace, projectCards, branchModel, findingLabel, interruption, jobNotice } from './research.js'
 import { turnGuide } from './turn-guide.js'
 import { artifactCard, downloadOnly, fileMark, tablePreview } from './artifacts.js'
 
@@ -76,7 +78,7 @@ function inline(text, file) {
       return !href || (!picture && !words) ? all : open(href, picture && IMAGE.test(path) ? `<img src="${href}" alt="${words}" loading="lazy">` : words || path)
     })
     .replace(/`([^`]+)`/g, (_, code) => { const href = to(code, false); return href ? `<a class="path" href="${href}" target="_blank" rel="noopener" title="打开这个文件"><code>${code}</code></a>` : `<code>${code}</code>` })
-    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/\*\*((?:[^*]|\*(?!\*))+)\*\*/g, '<strong>$1</strong>')
     .replace(/(^|[^*])\*([^*\s][^*]*)\*/g, '$1<em>$2</em>')
     .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
 }
@@ -84,7 +86,7 @@ function inline(text, file) {
 // of Markdown is seen in a formula, and is put back set by KaTeX; where the page has none, as it was written. Code keeps
 // what it holds, and so does a sum of money: a dollar opens a formula only before a character, and closes one only
 // after a character and before no digit.
-const MATH = /(```[\s\S]*?(?:```|$)|`[^`\n]+`)|\\\[([\s\S]+?)\\\]|\$\$([\s\S]+?)\$\$|\\\((.+?)\\\)|(?<![\\$\w])\$(?=[^\s$])([^$\n]*?[^\s$\\])\$(?![\d$])/g
+const MATH = /\\\*|(```[\s\S]*?(?:```|$)|`[^`\n]+`)|\\\[([\s\S]+?)\\\]|\$\$([\s\S]+?)\$\$|\\\((.+?)\\\)|(?<![\\$\w])\$(?=[^\s$])([^$\n]*?[^\s$\\])\$(?![\d$])/g
 const HELD = /\uE000(\d+)\uE001/g, set = new Map()
 function formula(tex, display, written) {
   const key = `${display ? 1 : 0}${tex}`
@@ -97,8 +99,9 @@ function formula(tex, display, written) {
 function markdown(source, file) {
   const out = [], held = []
   const hold = (html) => `\uE000${held.push(html) - 1}\uE001`
-  const lines = source.replace(/\r/g, '').replace(/[\uE000\uE001]/g, '').replace(MATH, (all, code, block, dollars, inlined, dollar) => (code !== undefined ? all
+  const lines = source.replace(/\r/g, '').replace(/[\uE000\uE001]/g, '').replace(MATH, (all, code, block, dollars, inlined, dollar) => (all === '\\*' ? hold('*') : code !== undefined ? all
     : hold(formula(block ?? dollars ?? inlined ?? dollar, (block ?? dollars) !== undefined, all)))).split('\n')
+  const startsTable = i => /^\|.*\|\s*$/.test(lines[i]) && /^\|[\s:|-]+\|\s*$/.test(lines[i + 1] ?? '')
   for (let i = 0; i < lines.length;) {
     const line = lines[i]
     if (/^```/.test(line)) {
@@ -114,8 +117,8 @@ function markdown(source, file) {
         items.push(`<li${depth ? ` class="in${depth}"` : ''}>${inline(lines[i].replace(/^\s*([-*]|\d+\.)\s+/, ''), file)}</li>`)
       }
       out.push(`<${ordered ? 'ol' : 'ul'}>${items.join('')}</${ordered ? 'ol' : 'ul'}>`)
-    } else if (/^\|.*\|\s*$/.test(line) && /^\|[\s:|-]+\|\s*$/.test(lines[i + 1] ?? '')) {
-      const cells = (row) => row.trim().replace(/^\||\|$/g, '').split('|').map((cell) => inline(cell.trim(), file))
+    } else if (startsTable(i)) {
+      const cells = (row) => tableCells(row).map(cell => inline(cell, file))
       const head = cells(line), rows = []
       for (i += 2; i < lines.length && /^\|.*\|\s*$/.test(lines[i]); i++) rows.push(cells(lines[i]))
       out.push(`<table><tr>${head.map((c) => `<th>${c}</th>`).join('')}</tr>${rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join('')}</tr>`).join('')}</table>`)
@@ -127,11 +130,19 @@ function markdown(source, file) {
       i++
     } else {
       const text = []
-      for (; i < lines.length && lines[i].trim() && !/^```|^#{1,6}\s|^\s*([-*]|\d+\.)\s+/.test(lines[i]); i++) text.push(inline(lines[i], file))
+      for (; i < lines.length && lines[i].trim() && !startsTable(i) && !/^```|^#{1,6}\s|^\s*([-*]|\d+\.)\s+/.test(lines[i]); i++) text.push(inline(lines[i], file))
       out.push(`<p>${text.join('<br>')}</p>`)
     }
   }
   return out.join('').replace(HELD, (_, index) => held[index])
+}
+
+function answerMarkdown(text) {
+  const sources = answerSources(text)
+  if (!sources) return markdown(text)
+  const links = [...sources.links].map(([href, title]) =>
+    `<a href="${escape(href)}" target="_blank" rel="noopener noreferrer">${escape(title)}</a>`)
+  return markdown(sources.body) + `<p class="answer-sources">${sources.label}${links.join(' <span>·</span> ')}</p>`
 }
 
 const day = (at) => new Date(at).toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'short' })
@@ -146,11 +157,11 @@ const el = (tag, className, html) => {
   return node
 }
 
-const expandedUpdates = new Set(), readUpdates = new Map()
+const readUpdates = new Map()
 const readKey = id => `chat:${account.person.id}:read:${id}`
 function unread(ticket) {
   const update = ticket.followUp
-  if (!update) return false
+  if (!update?.answer) return false
   if (!readUpdates.has(ticket.id)) {
     let seen
     try { seen = localStorage.getItem(readKey(ticket.id)) } catch {}
@@ -165,44 +176,57 @@ function markRead(ticket) {
   try { localStorage.setItem(readKey(ticket.id), stamp) } catch {}
   renderSessions()
 }
-/** One stable entry to the conversation. Its separate discussion stays out of the chat log. */
-function card(ticket) {
-  const [label, tone] = STATES[ticket.state] ?? [ticket.state, '']
+const openArrow = icon('<path d="M6 18 18 6M7 6h11v11"/>')
+// Open the question that was clicked, even when later replies have filled a page.
+// An unread marker, on the other hand, leads to the latest update.
+async function enterTurn(ticket, questionId) {
+  go(ticket.id)
+  if (!questionId) return
+  const { seen } = transcript
+  await transcript.run
+  while (seen === transcript.seen && !seen.has(questionId) && transcript.more) {
+    const first = transcript.first
+    await loadTranscript('before')
+    if (first === transcript.first) break
+  }
+  if (seen !== transcript.seen) return
+  const request = $('transcript').querySelector(`[data-question="${CSS.escape(questionId)}"]`)
+  request?.scrollIntoView({ block: 'start' })
+}
+function sessionLink(ticket, label, fresh = false, questionId) {
+  const button = el('button', 'open-session', (fresh ? '<i class="new-update"></i>' : '') + label + openArrow)
+  button.setAttribute('aria-label', fresh ? label + '，有新回复' : label)
+  return Object.assign(button, { type: 'button', title: ticket.title, onclick: () => enterTurn(ticket, fresh ? undefined : questionId) })
+}
+
+// Keep technical arguments inside the expandable process, off the main reading surface.
+function progressOf(ticket) {
   const doing = state.activity.get(ticket.id)
-  const live = ticket.working || doing?.working
-  const team = (ticket.team ?? []).filter((member) => member.working), asks = ticket.asks ?? []
-  const [status, color] = asks.length ? ['等你授权', 'warn'] : awaits(ticket) ? ['等待设备', 'warn'] : live ? ['进行中', 'run'] : [label, tone]
-  const holder = el('div', 'card')
-  const node = el('button', 'ticket-open', `<span class="card-head"><span class="card-title">${escape(ticket.title)}</span><span class="chip ${color}">${escape(status)}</span></span>`)
-  if (awaits(ticket)) node.append(el('div', 'card-line', `等待设备 ${escape(ticket.machine)} 上线，连上后自动开始`))
-  else if (live && !asks.length) {
-    const line = team.length ? team.map((member) => `${member.name}（${member.machine}）`).join('、') : doingText(doing)
-    node.append(el('div', 'card-line live', escape(line)))
-  }
-  const open = () => go(ticket.id)
-  holder.append(Object.assign(node, { type: 'button', title: ticket.title, onclick: open }))
-  const update = ticket.followUp
-  if (!update) return holder
-  const area = el('div', 'ticket-update')
-  const toggle = el('button', 'update-toggle', `<span>最新进展 · 会话内追问 ${update.count} 轮</span><time>${moment(update.at)}</time>${MARKS.next}`)
-  const preview = el('div', 'update-preview')
-  const waiting = ticket.current === update.id && ticket.state.startsWith('working')
-  preview.append(el('div', 'update-question', escape(flat(update.question))),
-    el('div', 'update-answer', escape(update.answer ? flat(update.answer) : waiting ? '正在处理…' : '请在会话中查看详情')),
-    Object.assign(el('button', 'update-open', '查看完整会话' + MARKS.next), { type: 'button', onclick: open }))
-  const display = expanded => {
-    toggle.setAttribute('aria-expanded', String(expanded))
-    preview.hidden = !expanded
-  }
-  toggle.onclick = () => {
-    if (preview.hidden) { expandedUpdates.add(ticket.id); markRead(ticket) }
-    else expandedUpdates.delete(ticket.id)
-    display(expandedUpdates.has(ticket.id))
-  }
-  display(expandedUpdates.has(ticket.id))
-  area.append(toggle, preview)
-  holder.append(area)
-  return holder
+  if (ticket.asks?.length) return { label: '等待授权' }
+  if (awaits(ticket)) return { label: `等待设备 ${ticket.machine} 上线`, detail: '设备连接后会自动继续。' }
+  if (ticket.state === 'working/queued' && !ticket.working) return { label: '排队中', detail: '等待可用的执行资源。' }
+  if (!ticket.state.startsWith('working') && !ticket.working) return { label: STATES[ticket.state]?.[0] ?? '查看过程' }
+  const team = ticket.team?.filter(member => member.working)
+  const label = team?.length ? `${team.length} 个智能体正在协作`
+    : doing?.waiting ? '等待结果' : doing?.tool && TOOLS[doing.tool] ? '正在' + TOOLS[doing.tool] : '正在处理'
+  return { label, running: true, progress: doing?.progress, detail: team?.length ? team.map(member => member.name).join('、') : undefined }
+}
+
+// Only newly received questions may show a placeholder before assignment.
+const routing = new Set()
+function routingStatus(label) {
+  const row = el('div', 'routing-status', label)
+  row.setAttribute('role', 'status')
+  return row
+}
+
+function pendingAnswer(ticket, question) {
+  const status = progressOf(ticket)
+  const row = el('div', 'pending-answer')
+  row.dataset.line = 'work:' + question.id
+  if (status.running) row.dataset.running = question.id
+  row.append(mainProcess(ticket, question, undefined, false, status))
+  return row
 }
 
 /** The nodes of the steps that wait for the person's word, by ticket and step: one that is drawn stays as it is while the page is drawn again. */
@@ -397,8 +421,6 @@ function conversationLink(ticket) {
 }
 /** A task that waits for its machine to connect: nothing is at work on it until then. */
 const awaits = (ticket) => !!ticket?.away && ticket.state.startsWith('working') && !ticket.working
-/** Why a run came to no answer, as the person reads it. */
-const failed = (reason) => (/took (\d+) steps/.test(reason) ? `这一轮用完了 ${/took (\d+) steps/.exec(reason)[1]} 步的上限，还没有得出回答。` : `这一轮没有得出回答：${reason}`)
 /** A line of the shown project's chat: its row, and who of the team says it, when it is not the person. */
 /**
  * The way to the files a text of a project's chat names, on the machine of whoever wrote it: any path a link names,
@@ -435,7 +457,8 @@ function groupLine(line) {
     return button
   }
   if (line.type === 'fail') {
-    const bubble = el('div', 'bubble report bad', `<p>${escape(failed(line.reason))}</p>`)
+    const bubble = el('div', 'bubble report bad', '<p>' + escape(interruption(line.reason)) + '</p>')
+    bubble.append(el('details', 'r-more', '<summary>查看中断原因</summary><p>' + escape(line.reason) + '</p>'))
     if (line.node) foot.append(ref(line.node))
     row.append(bubble, foot)
     return { row, who }
@@ -443,7 +466,8 @@ function groupLine(line) {
   // To the person: what the lead concluded, or what a member answered them.
   if (line.type === 'say' || line.to === PERSON) {
     const bubble = el('div', 'bubble md', markdown(line.text, fileOf(line.from)))
-    foot.append(...(line.node ? [ref(line.node)] : []), ...spreader(line, bubble, LONG_RESULT))
+    row.dataset.publicReply = ''
+    if (line.node) foot.append(ref(line.node))
     row.append(bubble, ...(foot.childNodes.length ? [foot] : []))
     return { row, who }
   }
@@ -458,6 +482,7 @@ function groupNodes() {
   const nodes = []
   sourceLinks.clear()
   // A project's result belongs to its task's answer, with the original version and access rules.
+  workspace.validatePreview()
   const outputs = new Map()
   for (const result of team.data?.evidence ?? []) {
     if (result.author === PERSON) continue
@@ -482,6 +507,8 @@ function groupNodes() {
       speaker = activity = undefined
     }
     const { row, who } = groupLine(line)
+    const bubble = row.querySelector('.bubble')
+    if (bubble) workspace.linkEvidence(bubble, line.at)
     row.dataset.line = String(line.id)
     // Give the floor to the people replying. Keep the exact handoffs available in context.
     if (line.type === 'member' || (line.type === 'ask' && line.from !== PERSON)) {
@@ -512,6 +539,7 @@ function groupNodes() {
       if (line.to && line.to !== PERSON && line.type !== 'say') {
         heading.append(el('span', 'recipient', `→　${escape(face(line.to).name)}`))
       }
+      if (line.type === 'say' && !line.node) heading.append(el('span', 'recipient', '项目级答复'))
       heading.append(el('time', '', clock(line.at)))
       if (line.type === 'answer' || line.type === 'say') {
         const links = [...row.querySelectorAll('.md a[href^="https://"],.md a[href^="http://"]')]
@@ -532,18 +560,18 @@ function groupNodes() {
             source.scrollIntoView({ block: 'nearest' })
           }
         }
-        const tools = replyActions(line)
+        const tools = replyActions(line, `project:${scope}:${line.id}`)
         tools.querySelector('time')?.remove()
         const quote = studyLink('引用追问', () => {
           const selected = window.getSelection()
           const excerpt = selected?.rangeCount && row.contains(selected.getRangeAt(0).commonAncestorContainer) && selected.toString().trim()
           citeProject(`${who.name} · ${moment(line.at)}${line.node ? ' · ' + line.node : ''}`, excerpt || line.text)
         }, 'ask-again')
-        tools.querySelector('[aria-disabled]').replaceWith(quote)
+        tools.append(quote)
         row.append(tools)
       }
       const action = row.querySelector('.node-ref')
-      if (action && line.type === 'answer') {
+      if (action && (line.type === 'answer' || line.type === 'say')) {
         action.firstChild.textContent = '研究节点'
         action.onclick = () => treeShown ? workspace.locate(line.node) : showNode(line.node)
       }
@@ -564,7 +592,7 @@ function renderMembers() {
   const data = !view && scope === team.id ? team.data : undefined
   $('project-at').hidden = !data
   $('project-pill').title = data
-    ? `研究概览 · ${data.revision.finding ? '结论与依据' : outcomes[data.revision.status]} · 成果 ${data.evidence.length}`
+    ? `研究概览 · ${data.revision.finding ? '结论与依据' : findingLabel(data.revision)} · 成果 ${data.evidence.length}`
     : '研究概览与项目资源'
   if (!data) return
   $('project-at').title = `自主请求 ${data.requests} / ${data.limit}`
@@ -653,24 +681,139 @@ function rest(id) {
 timeline.addEventListener('mouseover', (event) => rest(event.target.closest('.said:has(> .meta)')?.dataset.id))
 timeline.addEventListener('mouseleave', () => rest())
 
-// Feedback and branching are still visual only. Copy uses the message source, including any folded text.
+// Copy uses the message source, including any folded text. Feedback is per answer.
 const thumbUp = '<path d="M7.4 10 11 4.1c.9-1.5 3.2-.9 3.2 1v4H19c1.7 0 2.5 1.1 2.1 2.8l-1.7 7c-.3 1.2-1 1.8-2.2 1.8H10l-2.6-1.3zM4 10H3v9h1"/>'
 const thumbDown = `<g transform="rotate(180 12 12)">${thumbUp}</g>`
 const replyTools = el('div', 'reply-actions', `
   <button type="button" aria-label="复制" data-copy>${icon('<rect x="3.5" y="8.5" width="12" height="12" rx="2.7"/><path d="M8.5 8.5V6.2a2.7 2.7 0 0 1 2.7-2.7h6.6a2.7 2.7 0 0 1 2.7 2.7v6.6a2.7 2.7 0 0 1-2.7 2.7h-2.3"/>')}</button>
-  <button type="button" aria-label="反馈" data-menu="feedback">${icon(`<g transform="scale(.65)" stroke-width="2.15">${thumbUp}</g><g transform="translate(8.4 8.4) scale(.65)" stroke-width="2.15">${thumbDown}</g>`)}</button>
-  <button type="button" aria-label="分支到新聊天" aria-disabled="true">${icon('<path d="M6 3v18m0-5c0-7 12-2 12-10V3m-4 4 4-4 4 4"/>')}</button>`)
+  <button type="button" aria-label="反馈" data-menu="feedback"></button>`)
 replyTools.setAttribute('role', 'group')
 replyTools.setAttribute('aria-label', '回复操作')
-const feedbackItems = `<button type="button" aria-disabled="true">${icon(thumbUp)}有帮助</button>
-  <button type="button" aria-disabled="true">${icon(thumbDown)}没有帮助</button>`
-function replyActions({ at, text, question }, ticket) {
+const feedback = replyFeedback({ api, el, icon, thumbUp, thumbDown })
+const forkIcon = icon('<path d="M6 6v12m0-3c0-6 12 0 12-9"/><circle cx="6" cy="4" r="2"/><circle cx="6" cy="20" r="2"/><circle cx="18" cy="4" r="2"/>')
+const dotsIcon = icon('<g fill="currentColor" stroke="none"><circle cx="4.5" cy="12" r="1.75"/><circle cx="12" cy="12" r="1.75"/><circle cx="19.5" cy="12" r="1.75"/></g>')
+const replyIcon = icon('<path d="M9 5 4 10l5 5M4 10h9a6 6 0 0 1 6 6v3"/>')
+// Select only assistant prose. Progress, neighbouring turns, attachments and
+// the action bar cannot accidentally become part of a quoted passage.
+function selectedReply() {
+  const selection = getSelection()
+  if (!selection || selection.isCollapsed || selection.rangeCount !== 1) return
+  const range = selection.getRangeAt(0)
+  const parent = range.commonAncestorContainer
+  const bubble = (parent.nodeType === 1 ? parent : parent.parentElement)?.closest('.chat-answer > .said > .bubble, .transcript-reply > .said')
+  const row = bubble?.closest('#timeline > .chat-answer, #transcript .transcript-reply')
+  const source = row?.querySelector('[data-menu=explore]')?.dataset
+  if (!source || scope) return
+  const excerpt = selection.toString().trim()
+  if (excerpt) return { row, ticket: source.ticket, id: source.reply, excerpt, range }
+}
+function pinReply(ticket, id, text, excerpt, explore = false) {
+  if (excerpt?.length > 20_000) return problem('选段超过 20000 个字符，请缩短选段或引用整条回答。')
+  more.follow = { ticket, explore, quote: { id, ...(excerpt ? { excerpt } : {}) }, preview: excerpt || flat(text) }
+  more.level = undefined
+  hideSelectionAsk()
+  getSelection()?.removeAllRanges()
+  renderMore()
+  input.focus()
+}
+const selectionBar = el('div', 'selection-bar')
+const selectionAsk = el('button', 'selection-ask', replyIcon + '接着问')
+const selectionExplore = el('button', 'selection-explore', forkIcon + '独立探索')
+selectionAsk.setAttribute('aria-label', '引用选中文字接着问')
+selectionExplore.setAttribute('aria-label', '从选中文字独立探索')
+selectionBar.append(selectionAsk, selectionExplore)
+selectionBar.hidden = true
+selectionBar.onmousedown = event => event.preventDefault()
+document.body.append(selectionBar)
+let selectionTimer
+function hideSelectionAsk() {
+  clearTimeout(selectionTimer)
+  selectionBar.hidden = true
+  selectionAsk.onclick = selectionExplore.onclick = null
+}
+document.addEventListener('selectionchange', () => {
+  hideSelectionAsk()
+  if (scope || getSelection()?.isCollapsed) return
+  selectionTimer = setTimeout(() => {
+    const selected = selectedReply()
+    if (!selected || scope) return
+    const rect = [...selected.range.getClientRects()].findLast(rect => rect.width && rect.height)
+    const area = (view ? session : scroller).getBoundingClientRect()
+    if (!rect || rect.bottom < area.top || rect.top > area.bottom) return
+    selectionAsk.hidden = !!view || !selected.row.querySelector('.ask-again')
+    selectionBar.hidden = false
+    const { offsetHeight: height, offsetWidth: width } = selectionBar
+    const below = rect.bottom + 9
+    const top = below + height <= area.bottom ? below : rect.top - height - 9
+    selectionBar.style.left = Math.max(8, Math.min(rect.right - width / 2, innerWidth - width - 8)) + 'px'
+    selectionBar.style.top = Math.max(area.top, top) + 'px'
+    const choose = explore => {
+      if (selected.row.isConnected && !scope) pinReply(selected.ticket, selected.id, '', selected.excerpt, explore)
+      hideSelectionAsk()
+    }
+    selectionAsk.onclick = () => choose(false)
+    selectionExplore.onclick = () => choose(true)
+  }, 160)
+})
+for (const box of [scroller, session]) box.addEventListener('scroll', hideSelectionAsk)
+addEventListener('resize', hideSelectionAsk)
+document.addEventListener('keydown', event => { if (event.key === 'Escape') hideSelectionAsk() })
+
+function explorationMenu(bar, ticket, id, text) {
+  const button = el('button', '', dotsIcon)
+  button.type = 'button'
+  button.setAttribute('aria-label', '更多')
+  Object.assign(button.dataset, { menu: 'explore', ticket, reply: id })
+  const menu = el('div', 'reply-menu explore-menu')
+  menu.popover = 'auto'
+  button.popoverTargetElement = menu
+  const item = el('button', '', forkIcon + '<span>独立探索<small>从这条回答开始，保留原会话</small></span>')
+  item.type = 'button'
+  item.setAttribute('aria-label', '独立探索')
+  menu.append(item)
+  let excerpt
+  menu.onbeforetoggle = event => {
+    if (event.newState !== 'open') {
+      button.removeAttribute('aria-expanded')
+      return
+    }
+    button.setAttribute('aria-expanded', 'true')
+    const selected = selectedReply()
+    excerpt = selected?.row === bar.parentElement ? selected.excerpt : undefined
+    item.querySelector('small').textContent = excerpt ? '从选中文字开始，保留原会话' : '从这条回答开始，保留原会话'
+    hideSelectionAsk()
+    const rect = button.getBoundingClientRect()
+    const above = rect.top > 84 && rect.bottom + 84 > (bar.closest('.scroll')?.getBoundingClientRect().bottom ?? innerHeight)
+    menu.style.left = Math.max(8, Math.min(rect.left - 4, innerWidth - 242)) + 'px'
+    menu.style.top = above ? 'auto' : rect.bottom + 5 + 'px'
+    menu.style.bottom = above ? innerHeight - rect.top + 5 + 'px' : 'auto'
+  }
+  item.onclick = () => {
+    menu.hidePopover()
+    pinReply(ticket, id, text, excerpt, true)
+  }
+  const time = bar.querySelector('time')
+  if (time) time.before(button, menu)
+  else bar.append(button, menu)
+}
+
+function questionBody(message) {
+  const quote = message.quote
+  if (!quote || (quote.exploration && quote.scope !== 'selection')) return userMessage(message.text)
+  return `<span class="quoted-reply" data-source="${escape(quote.id)}" title="${escape(quote.preview)}">${escape(quote.preview || '引用的回答')}</span>` + userMessage(message.text)
+}
+function replyActions({ id, at, text, question, purpose, ticket: sourceTicket }, target, ticket, fresh = false, questionId) {
   const bar = replyTools.cloneNode(true)
-  if (ticket) {
+  if (sourceTicket && purpose === 'reply') explorationMenu(bar, sourceTicket, id, text)
+  if (ticket && purpose === 'reply' && sourceTicket === ticket.id) {
     const ask = el('button', 'ask-again', replyIcon + '接着问')
     ask.setAttribute('aria-label', '接着问')
-    ask.onclick = () => { more.follow = ticket.id; more.level = undefined; renderMore(); input.focus() }
-    bar.querySelector('[aria-disabled]').replaceWith(ask)
+    ask.dataset.ticket = ticket.id
+    ask.onclick = () => {
+      const selected = selectedReply()
+      pinReply(ticket.id, id, text, selected?.row === bar.parentElement ? selected.excerpt : undefined)
+    }
+    bar.append(ask)
   }
   const copier = bar.querySelector('[data-copy]')
   const source = question ? [text, question].filter(Boolean).join('\n\n') : text
@@ -706,25 +849,13 @@ function replyActions({ at, text, question }, ticket) {
     time.title = moment(at)
     bar.append(time)
   }
+  if (ticket) {
+    bar.classList.add('chat-actions')
+    bar.append(sessionLink(ticket, '进入会话', fresh, questionId))
+  }
   // A mouse click should not leave a keyboard focus ring and a visible bar after Escape.
   bar.onmousedown = event => { if (event.button === 0 && event.target.closest('button')) event.preventDefault() }
-  const button = bar.querySelector('[data-menu=feedback]')
-  const menu = el('div', 'reply-menu')
-  menu.popover = 'auto'
-  button.popoverTargetElement = menu
-  menu.onbeforetoggle = event => {
-    const open = event.newState === 'open'
-    button.setAttribute('aria-expanded', String(open))
-    if (!open) return
-    if (!menu.childElementCount) menu.innerHTML = feedbackItems
-    const rect = button.getBoundingClientRect()
-    const above = rect.top > 104 && rect.bottom + 104 > bar.closest('.scroll').getBoundingClientRect().bottom
-    menu.style.left = `${Math.max(8, Math.min(rect.left - 4, innerWidth - 192))}px`
-    menu.style.top = above ? 'auto' : `${rect.bottom + 5}px`
-    menu.style.bottom = above ? `${innerHeight - rect.top + 5}px` : 'auto'
-  }
-  menu.onclick = event => { if (event.target.closest('button')) menu.hidePopover() }
-  bar.append(menu)
+  feedback.attach(bar, target)
   return bar
 }
 const hideReplyMenu = () => document.querySelector('.reply-menu:popover-open')?.hidePopover()
@@ -801,19 +932,228 @@ scroller.addEventListener('scroll', closeLineMenu)
 addEventListener('blur', closeLineMenu)
 addEventListener('resize', closeLineMenu)
 
-const replyIcon = icon('<path d="M9 5 4 10l5 5M4 10h9a6 6 0 0 1 6 6v3"/>')
-function followLink(ticket) {
-  const label = el('button', 'follow-link', `${replyIcon}<span>接着问 · ${escape(ticket.title)}</span>${MARKS.next}`)
-  return Object.assign(label, { type: 'button', title: ticket.title, onclick: () => go(ticket.id) })
+function explorationLink(source) {
+  const label = el('button', 'follow-link exploration-link', `${forkIcon}<span>独立探索 · ${escape(source.title)}</span>${MARKS.next}`)
+  return Object.assign(label, { type: 'button', title: `回到探索起点 · ${source.title}`, onclick: () => {
+    const origin = state.tickets.get(source.ticket)
+    if (origin) return enterTurn(origin, source.question)
+    // Older tickets can fall outside the live list of 200 recent tasks.
+    const here = view
+    api(`/api/tickets/${source.ticket}/transcript`).then(page => {
+      if (here !== view || scope) return
+      if (page.items.length) return enterTurn({ id: source.ticket }, source.question)
+      problem('原会话已不可用，仍可在这里继续探索。')
+    }).catch(error => problem(error.message))
+  } })
+}
+
+function followLink(ticket, questionId) {
+  const label = el('button', 'follow-link', `${replyIcon}<span>接着*${escape(ticket.title)}</span>${MARKS.next}`)
+  return Object.assign(label, { type: 'button', title: ticket.title, onclick: () => enterTurn(ticket, questionId) })
+}
+
+// A single disclosure per request. Inside it, public messages stay in sequence
+// with the actions they describe. A tool row opens straight to inputs and output.
+const runIcon = icon('<path d="m4 6 6 6-6 6m9 0h7"/>')
+const findIcon = icon('<circle cx="10" cy="10" r="6.5"/><path d="m15 15 5 5"/>')
+const editIcon = icon('<path d="m4 16 12-12 4 4-12 12H4zm10-10 4 4"/>')
+const readIcon = icon('<path d="M5 3h10l4 4v14H5zM9 12h6m-6 4h6"/>')
+const operationIcons = { bash: runIcon, web_search: findIcon, edit: editIcon, write: editIcon }
+const pictureIcon = icon('<rect x="2.5" y="4" width="19" height="16" rx="3"/><circle cx="8" cy="9" r="1.5"/><path d="m3 17 5-4 3 2 5-5 5 6"/>')
+function viewObservation(images, index) {
+  const box = el('div', 'peek-box process-view', '<header><b>过程图片</b><button type="button" aria-label="关闭图片预览">×</button></header>'
+    + '<div class="peek-body"></div><footer><button type="button">上一张</button><span aria-live="polite"></span><button type="button">下一张</button></footer>')
+  const body = box.querySelector('.peek-body')
+  const [close, prev, next] = box.querySelectorAll('button')
+  function move(by) {
+    index = (index + by + images.length) % images.length
+    const { href, name } = images[index]
+    box.querySelector('header b').textContent = name
+    box.querySelector('span').textContent = `${index + 1} / ${images.length}`
+    const image = Object.assign(el('img', 'file-image'), { alt: name })
+    image.onerror = () => image.replaceWith(el('div', 'none', '暂时无法查看这张图片'))
+    body.replaceChildren(image)
+    image.src = href
+  }
+  prev.hidden = next.hidden = images.length === 1
+  prev.onclick = () => move(-1)
+  next.onclick = () => move(1)
+  box.onkeydown = event => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+    event.preventDefault()
+    move(event.key === 'ArrowLeft' ? -1 : 1)
+  }
+  move(0)
+  close.onclick = overlay(box)
+}
+
+function observationStrip(calls, ticket) {
+  const images = []
+  for (const call of calls) {
+    let path
+    try { path = JSON.parse(call.args).path } catch { /* Legacy or shortened input. */ }
+    const file = typeof path === 'string' && path.split(/[\\/]/).at(-1)
+    for (const ref of (call.result ?? call).images) {
+      if (!/^\d+\/\d+\/\d+$/.test(ref)) continue
+      images.push({ name: file || `过程图片 ${images.length + 1}`, href: `/api/tickets/${ticket}/transcript/images/${ref}` })
+    }
+  }
+  const strip = el('div', 'process-images')
+  images.forEach(({ name, href }, index) => {
+    const button = Object.assign(el('button'), { type: 'button', title: name, onclick: () => viewObservation(images, index) })
+    button.setAttribute('aria-label', `放大第 ${index + 1} 张图像，${name}`)
+    const thumb = Object.assign(el('img'), { alt: name, loading: 'lazy', decoding: 'async' })
+    thumb.onerror = () => thumb.replaceWith(el('span', '', '预览不可用'))
+    thumb.src = href + '?thumbnail'
+    button.append(thumb)
+    strip.append(button)
+  })
+  return strip
+}
+
+function actionGroup(group, { opened, live, ticket }) {
+  const { tool, calls, key } = group
+  const pictures = group.kind === 'images'
+  const mark = pictures ? pictureIcon : calls.some(c => c.tool === 'edit' || c.tool === 'write') ? editIcon : operationIcons[tool] ?? readIcon
+  const label = actionLabel(group, live, TOOLS[tool] ?? tool)
+  const node = el('details', 'process-action')
+  const summary = el('summary', '', mark + `<span>${escape(label)}</span>`)
+  if (calls.some(c => c.error || c.result?.error)) summary.classList.add('failed')
+  node.append(summary)
+  // Do not add large terminal outputs to the DOM until explicitly requested.
+  const reveal = () => {
+    if (node.childElementCount > 1) return
+    if (pictures) node.append(observationStrip(calls, ticket))
+    const content = el('div', 'process-output')
+    for (const call of calls) {
+      const result = call.kind === 'result' ? call : call.result
+      if (pictures && call.tool === 'read' && !result?.text?.replaceAll('[图片]', '').trim()) continue
+      let command
+      try { command = JSON.parse(call.args).command } catch {}
+      const input = typeof command === 'string' ? '$ ' + command : call.args && pretty(call.args)
+      const pre = el('pre', 'term')
+      if (input) pre.append(el('b', '', escape(input)))
+      if (result) pre.append(document.createTextNode((input ? '\n' : '') + (result.error ? '出错 · ' : '') + (result.text || '没有输出')))
+      else pre.append(document.createTextNode((input ? '\n' : '') + (live ? '等待返回' : '没有输出记录')))
+      content.append(pre)
+    }
+    if (content.childElementCount) node.append(content)
+  }
+  node.open = opened.has(key)
+  if (node.open) reveal()
+  node.ontoggle = () => {
+    if (!node.isConnected) return
+    if (node.open) { opened.add(key); reveal() }
+    else opened.delete(key)
+  }
+  return node
+}
+
+function processBody(data) {
+  const body = el('div', 'process-list')
+  if (data.error) {
+    const retry = el('button', 'process-retry', '重新加载')
+    retry.type = 'button'
+    retry.onclick = data.refresh
+    body.append('暂时无法读取这次过程。', retry)
+    return body
+  }
+  const { round, live } = data
+  if (data.loading && !round) { body.textContent = '正在读取过程…'; return body }
+  if (round) {
+    for (const group of activityGroups(round.steps)) {
+      if (group.calls) body.append(actionGroup(group, data))
+      else body.append(el('div', 'process-note md', markdown(group.text)))
+    }
+  }
+  if (live) {
+    const activeCall = round?.steps.some(step => step.kind === 'call' && !step.result)
+    if (!activeCall && data.now) body.append(el('div', 'process-now', escape(data.now)))
+    else if (!body.childElementCount) body.textContent = '正在准备…'
+  } else if (!body.childElementCount) {
+    body.textContent = round?.answers.length ? '直接回答，未调用工具。' : '没有可显示的中间步骤。'
+  }
+  return body
+}
+
+// Main chat is quiet by default. Read a transcript only on explicit expansion,
+// and only keep it while that question is expanded.
+const openProcesses = new Map()
+function watchProcess(key, ticket, question, live) {
+  const data = { live, ticket: ticket?.id, opened: new Set(), loading: false }
+  const cursor = {}
+  const current = () => openProcesses.get(key) === data
+  openProcesses.set(key, data)
+  data.refresh = async () => {
+    if (!current()) return
+    if (data.loading) { data.again = true; return }
+    data.error = false
+    data.loading = true
+    if (!data.round) data.paint?.()
+    try {
+      data.round = ticket && await readTurn(question.id, (before, after) => {
+        const query = after != null ? '?after=' + after : before != null ? '?before=' + before : ''
+        return api(`/api/tickets/${ticket.id}/transcript${query}`)
+      }, current, live, cursor)
+    } catch { data.error = true }
+    finally {
+      data.loading = false
+      if (current()) {
+        data.paint()
+        if (data.again) { data.again = false; void data.refresh() }
+      }
+    }
+  }
+  return data
+}
+
+function processHeader(label, running = false) {
+  const panel = el('div', 'turn-process')
+  const head = el('div', 'process-head')
+  const button = el('button', 'process-toggle' + (running ? ' running' : ''), `<span>${escape(label)}</span>${MARKS.next}`)
+  button.type = 'button'
+  if (running) button.firstChild.setAttribute('role', 'status')
+  head.append(button)
+  panel.append(head)
+  return { panel, head, button }
+}
+function mainProcess(ticket, question, entry, link, status) {
+  const live = !entry && ticket.state.startsWith('working')
+  const key = JSON.stringify([ticket?.id, question.id, entry?.id, live])
+  const { panel, head, button } = processHeader(status?.label ?? elapsedLabel(question.at, entry.at), status?.running)
+  panel.dataset.process = key
+  if (live && status.progress?.id === question.id && status.progress?.text) {
+    panel.prepend(el('div', 'process-intro md', markdown(status.progress.text)))
+  }
+  if (entry && question.quote?.exploration) head.append(explorationLink(question.quote.exploration))
+  else if (link) head.append(followLink(ticket, question.id))
+  if (!entry && ticket) head.append(sessionLink(ticket, '进入会话', false, question.id))
+  function paint(target = panel) {
+    if (!target) return
+    const data = openProcesses.get(key)
+    target.querySelector('.process-toggle').setAttribute('aria-expanded', String(!!data))
+    target.querySelector('.process-list')?.remove()
+    if (data) target.append(processBody(data))
+  }
+  button.onclick = () => {
+    if (openProcesses.delete(key)) paint()
+    else {
+      const data = watchProcess(key, ticket, question, live)
+      data.now = status?.detail
+      data.paint = () => paint(timeline.querySelector(`[data-process="${CSS.escape(key)}"]`))
+      void data.refresh()
+    }
+  }
+  const expanded = openProcesses.get(key)
+  if (expanded) expanded.now = status?.detail
+  paint()
+  return panel
 }
 
 function chatNodes() {
-  const nodes = [], attention = new Map()
+  const nodes = []
   let lastDay
   const turns = chatTurns(state.entries.values(), state.tickets)
-  for (const turn of turns) for (const line of turn.lines) {
-    if (line.purpose === 'reply' && state.tickets.get(line.ticket)?.question === line.text) attention.set(line.ticket, line.id)
-  }
   for (const turn of turns) {
     const { question, lines } = turn
     const ticket = state.tickets.get(turn.ticket)
@@ -822,43 +1162,39 @@ function chatNodes() {
     if (question) {
       const row = el('div', 'row user')
       row.dataset.line = question.id
-      if (turn.link) row.append(followLink(ticket))
       const said = el('div', `said${question.id === pointed ? ' shown' : ''}`)
       said.dataset.id = question.id
       said.append(el('div', 'meta', `<span><b>${escape(account.person?.name ?? '')}</b>${moment(question.at)}</span>`),
-        el('div', 'bubble', userMessage(question.text)))
+        el('div', 'bubble', questionBody(question)))
       row.append(said)
       if (question.machine) row.append(el('div', 'step-tag', `指定设备：${escape(placeTitle(question.machine))}`))
       if (question.files?.length) row.append(sentFiles(question.files))
       nodes.push(row)
-      if (turn.card) {
-        const holder = el('div', 'row agent')
-        holder.append(card(ticket))
-        nodes.push(holder)
-      }
-      if (turn.waiting) {
-        const status = el('button', 'follow-status card-line live', escape(awaits(ticket) ? '等待设备上线' : '正在处理 · ' + ticket.title))
-        status.onclick = () => go(ticket.id)
-        nodes.push(status)
-      }
     }
     for (const entry of lines) {
       if (entry.kind === 'unhandled') {
         nodes.push(el('div', 'note', '这条消息没有被处理。助手暂时不可用，请稍后再发一次。'))
         continue
       }
-      const task = state.tickets.get(entry.ticket)
+      const task = state.tickets.get(entry.ticket ?? turn.ticket)
       const row = el('div', 'row agent'), said = el('div', `said${entry.id === pointed ? ' shown' : ''}`)
       row.dataset.line = entry.id
       said.dataset.id = entry.id
-      const bubble = el('div', 'bubble md', markdown(entry.text))
+      if (question && entry.purpose === 'reply') {
+        const linked = !!question.quote?.exploration || (turn.link && task === ticket)
+        if (linked) {
+          row.classList.add('continued')
+          row.tabIndex = -1 // A tap also reveals the source on touch screens.
+        }
+        row.append(mainProcess(task, question, entry, linked))
+      }
+      const bubble = el('div', 'bubble md', entry.purpose === 'reply' ? answerMarkdown(entry.text) : markdown(entry.text))
       if (task && !question) bubble.prepend(conversationLink(task))
       said.append(bubble)
       row.append(said)
       if (entry.files?.length) row.append(artifactCard(deliveries(entry.files), preview, sizeText))
-      if (task && attention.get(task.id) === entry.id) {
+      if (task && turn.clarification === entry.id) {
         said.classList.add('clarify')
-        bubble.prepend(el('strong', '', '等你确认 · ' + escape(task.title)))
         const respond = el('button', '', '回答这个问题')
         respond.onclick = () => ask({ title: task.title, text: entry.text, draft: '', label: '发送回答', inputLabel: '你的回答',
           run: async (text) => {
@@ -866,30 +1202,48 @@ function chatNodes() {
             if (state.tickets.get(task.id)?.question !== entry.text) throw new Error('这个问题已更新，请查看最新消息。')
             await api('/api/messages', 'POST', { id: uuid(), text, ticket: task.id, inChat: true })
           } })
-        const detail = el('button', 'open-question', '查看过程')
-        detail.onclick = () => go(task.id)
         const actions = el('div', 'clarify-actions')
-        actions.append(respond, detail)
+        actions.append(respond, sessionLink(task, '查看过程'))
         said.append(actions)
       } else if (entry.purpose !== 'acknowledgement') {
         const more = spreader(entry, bubble, LONG_RESULT)
         if (more.length) { const foot = el('div', 'said-foot'); foot.append(...more); said.append(foot) }
-        row.append(replyActions(entry, task))
+        row.classList.add('chat-answer')
+        if (task && question && !entry.files?.length && entry.text.length <= 24 && !entry.text.includes('\n')) row.classList.add('brief')
+        const actions = replyActions(entry, 'message:' + entry.id, task, turn.update === entry.id && unread(task), question?.id)
+        row.append(actions)
       }
       nodes.push(row)
     }
+    if (turn.waiting) nodes.push(pendingAnswer(ticket, question))
+    else if (question && !ticket && !lines.length && routing.has(question.id)) nodes.push(routingStatus('正在处理'))
   }
   for (const { text, follow } of state.pending) {
-    const row = el('div', 'row user pending', `<div class="bubble">${userMessage(text)}</div>`)
-    if (state.tickets.has(follow)) row.prepend(followLink(state.tickets.get(follow)))
-    nodes.push(row)
+    const body = questionBody({ text, quote: follow && (!follow.explore || follow.quote.excerpt) && { id: follow.quote.id, preview: follow.preview } })
+    nodes.push(el('div', 'row user pending', `<div class="bubble">${body}</div>`), routingStatus('正在发送'))
   }
   return nodes
 }
+// When several questions are active, cycle through them in reading order.
+const runningJump = Object.assign(el('button', 'running-jump'), { type: 'button', hidden: true, title: '定位下一条正在处理的问题' })
+$('composer').append(runningJump)
+let lastRunning
+runningJump.onclick = () => {
+  const rows = [...timeline.querySelectorAll('[data-running]')]
+  if (!rows.length) return
+  const next = rows[(rows.findIndex(node => node.dataset.running === lastRunning) + 1) % rows.length]
+  lastRunning = next.dataset.running
+  lineAt(lastRunning)?.scrollIntoView({ block: 'center' })
+  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) next.animate([{ opacity: .4 }, { opacity: 1 }], 420)
+}
+
 const newReplies = new Set()
 const replyJump = Object.assign(el('button', 'reply-jump'), { type: 'button', hidden: true })
 $('composer').append(replyJump)
 const lineAt = id => timeline.querySelector(`[data-line="${CSS.escape(id)}"]`)
+function focusReply(row) {
+  scroller.scrollTop += row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 16
+}
 function showNewReplies() {
   if (scope || view) { replyJump.hidden = true; return }
   const bounds = scroller.getBoundingClientRect()
@@ -909,6 +1263,25 @@ replyJump.onclick = () => {
   newReplies.delete(id)
   showNewReplies()
 }
+// Keep unchanged answers mounted across live progress events. Replacing the whole
+// timeline clears a text selection or keyboard focus even on an unrelated reply.
+function drawChat(empty, nodes) {
+  const answers = new Map([...timeline.querySelectorAll(':scope > .chat-answer, :scope > .pending-answer')].map(row => [row.dataset.line, row]))
+  let last = empty
+  for (const node of nodes) {
+    const old = answers.get(node.dataset.line)
+    if (old?.parentNode === timeline && (old.isEqualNode(node) || old.querySelector('.explore-menu:popover-open'))) {
+      answers.delete(node.dataset.line)
+      while (last.nextSibling !== old) last.nextSibling.remove()
+      last = old
+    } else {
+      last.after(node)
+      last = node
+    }
+  }
+  while (last.nextSibling) last.nextSibling.remove()
+}
+
 function render(paging = false) {
   const stick = near(scroller)
   const edge = scroller.getBoundingClientRect().top
@@ -929,11 +1302,20 @@ function render(paging = false) {
   const about = project ? '把研究问题发给团队。随时展开研究树，查看进展和依据。' : ''
   empty.querySelector('h1').textContent = project ? project.name : BEGINNING
   Object.assign(empty.querySelector('p'), { textContent: about, hidden: !about })
-  timeline.replaceChildren(empty, ...nodes)
+  const lastRow = project && stick && !paging && nodes.at(-1)
+  const arriving = lastRow && lastRow.hasAttribute('data-public-reply') && !lineAt(lastRow.dataset.line)
+  if (project) timeline.replaceChildren(empty, ...nodes)
+  else drawChat(empty, nodes)
+  for (const key of openProcesses.keys()) {
+    if (scope || view || !timeline.querySelector(`[data-process="${CSS.escape(key)}"]`)) openProcesses.delete(key)
+  }
+  const running = view || scope ? 0 : timeline.querySelectorAll('[data-running]').length
+  runningJump.hidden = running < 2
+  if (running >= 2) runningJump.textContent = `${running} 项进行中`
   updateGuide(!scope && !view)
   settle(!view && !scope && !empty.hidden)
   // Who the chat is with is at work: the assistant. Who of a project's team is at work stands under its chat by name.
-  $('typing').hidden = !!project || !state.activity.get('router')?.working
+  $('typing').hidden = !!project || !!running || !state.activity.get('router')?.working || !!timeline.querySelector('.routing-status')
   renderMembers()
   renderLive()
   const focus = $('focus-title')
@@ -949,9 +1331,12 @@ function render(paging = false) {
   if (pendingPermit && !pendingPermit.request.isConnected) pendingPermit.node.close()
   for (const [key, request] of permits) if (!request.isConnected) permits.delete(key)
   if (view) { replyJump.hidden = true; return }
-  if (stick) scroller.scrollTop = scroller.scrollHeight
-  else if (anchor) scroller.scrollTop += (lineAt(anchor.dataset.line)?.getBoundingClientRect().top ?? top) - top
-  $('jump').hidden = stick
+  if (stick) {
+    scroller.scrollTop = scroller.scrollHeight
+    // A new report can span several screens. Start at its heading, and leave readers of older lines in place.
+    if (arriving && lastRow.getBoundingClientRect().top < edge) focusReply(lastRow)
+  } else if (anchor) scroller.scrollTop += (lineAt(anchor.dataset.line)?.getBoundingClientRect().top ?? top) - top
+  $('jump').hidden = near(scroller)
   showNewReplies()
 }
 
@@ -1071,7 +1456,7 @@ function take(entry) {
   state.entries.set(entry.seq, entry)
   state.first = Math.min(state.first ?? entry.seq, entry.seq)
   if (entry.kind === 'user') {
-    const at = state.pending.findIndex((message) => message.text === entry.text && message.follow === entry.ticket)
+    const at = state.pending.findIndex((message) => message.text === entry.text && !!message.follow?.explore === !!entry.quote?.exploration && message.follow?.ticket === (entry.quote?.exploration?.ticket ?? entry.ticket) && message.follow?.quote.id === entry.quote?.id)
     if (at >= 0) state.pending.splice(at, 1)
   }
 }
@@ -1101,6 +1486,8 @@ async function send(text) {
   const to = project ? member ?? named?.to ?? LEAD : undefined, ticket = project || here === NEW ? undefined : here
   // The message takes along what was added, and to the assistant the machine chosen: the menu's 添加 is empty for the next one.
   const { machine, files, follow } = more
+  const exploring = !project && follow?.explore
+  if ($('status').textContent.startsWith('没有发出去')) problem()
   const citation = project && !here ? projectQuote : undefined
   if (citation) setProjectQuote()
   const sending = { text: (named?.text ?? text) + (citation ? '\n\n' + citation : ''), files, follow, ...(to && (to !== LEAD || named) ? { to } : {}) }
@@ -1121,10 +1508,12 @@ async function send(text) {
     if (lost) throw new Error(`“${lost.name}”没有传上去${lost.failed ? `（${lost.failed}）` : ''}`)
     const message = { id: uuid(), text: sending.text, ...(files.length ? { files: files.map((file) => file.id) } : {}) }
     const sent = project ? await api(`/api/projects/${project}/messages`, 'POST', { ...message, ...(sending.to ? { to } : {}) })
-      : await api('/api/messages', 'POST', { ...message, ...(follow ? { ticket: follow, inChat: true } : ticket ? { ticket } : { ...(here === NEW ? { session: true } : {}), ...(machine ? { machine } : {}) }) })
+      : exploring ? await api('/api/explorations', 'POST', { ...message, source: { ticket: follow.ticket, ...follow.quote },
+        ...(here ? { session: true } : {}), ...(machine ? { machine } : {}) })
+      : await api('/api/messages', 'POST', { ...message, ...(follow ? { ticket: follow.ticket, inChat: true, quote: follow.quote } : ticket ? { ticket } : { ...(here === NEW ? { session: true } : {}), ...(machine ? { machine } : {}) }) })
     for (const file of files) if (file.url) URL.revokeObjectURL(file.url)
     // The first message of a conversation began its task: the page goes on in that task's conversation, where the message waits for its worker.
-    if (here === NEW && view === NEW) go(sent.ticket)
+    if (here && (here === NEW || exploring) && view === here && !project) go(sent.ticket)
     else if (project) await loadTeam()
     else if (ticket && ticket === view) await loadTranscript('after')
   } catch (error) {
@@ -1218,6 +1607,8 @@ function listen() {
   const events = new EventSource(`/api/events?after=${state.last}`)
   events.addEventListener('entry', (event) => {
     const entry = JSON.parse(event.data)
+    if (entry.kind === 'user' && !entry.ticket && entry.seq > state.last) routing.add(entry.id)
+    if (entry.replyTo || entry.kind === 'gone') routing.delete(entry.replyTo ?? entry.id)
     if (entry.purpose === 'reply' && entry.seq > state.last && (!view || view !== entry.ticket)) newReplies.add(entry.id)
     take(entry)
     render()
@@ -1226,6 +1617,10 @@ function listen() {
     const had = state.tickets.has(view)
     state.tickets = new Map(JSON.parse(event.data).map((ticket) => [ticket.id, ticket]))
     state.known = true
+    if (routing.size) for (const ticket of state.tickets.values()) {
+      routing.delete(ticket.origin)
+      routing.delete(ticket.current)
+    }
     if (more.follow) renderMore()
     // A task that was removed, here or from another browser, leaves no conversation to show.
     if (had && !state.tickets.has(view)) return go()
@@ -1250,11 +1645,16 @@ function listen() {
     const notice = JSON.parse(event.data)
     if (notice.agent) state.activity.set(`${notice.session}/${notice.agent}`, notice)
     else {
+      // A short first action may last only milliseconds. Keep its introduction
+      // visible for this question until a new public update or the end of work.
+      if (notice.working && !notice.progress) notice.progress = state.activity.get(notice.session)?.progress
       state.activity.set(notice.session, notice)
+      if (notice.session === 'router' && !notice.working) routing.clear()
       // A ticket, or a project, whose work rests has no agent at work either.
       if (!notice.working) for (const key of [...state.activity.keys()]) if (key.startsWith(`${notice.session}/`)) state.activity.delete(key)
     }
     render()
+    for (const data of openProcesses.values()) if (data.live && data.ticket === notice.session) void data.refresh()
     // What the agent whose conversation is shown just did is read as it comes: a ticket's worker, or one of a project's team.
     if (view && (notice.session === view && !notice.agent || notice.session === `project:${scope}` && notice.agent === whose())) void loadTranscript('after')
   })
@@ -1536,7 +1936,7 @@ const MARKS = { next: icon('<path d="m9 6 6 6-6 6"/>'), back: icon('<path d="m15
 function renderMore() {
   const ready = everyMachine().filter((item) => item.ready), chosen = ready.find((item) => item.name === more.machine)
   // A task works where it began: in its conversation the machine is told, and is not to choose. Nor in a project: its lead works on the cloud's machine, and each member where it was put.
-  const member = whose(), place = view === NEW ? undefined : member ? face(member).machine ?? 'cloud' : view || more.follow ? state.tickets.get(view ?? more.follow)?.machine ?? '' : scope ? 'cloud' : undefined
+  const member = whose(), place = view === NEW || more.follow?.explore ? undefined : member ? face(member).machine ?? 'cloud' : view || more.follow ? state.tickets.get(view ?? more.follow?.ticket)?.machine ?? '' : scope ? 'cloud' : undefined
   const row = (className, html, run, off = false) => { const button = el('button', `menu-row ${className}`, html); button.type = 'button'; button.disabled = off; button.onclick = run; return button }
   const level = (name) => () => { more.level = name; renderMore() }
   // What is picked shows at once, in the row the menu starts with; the menu goes as the person writes.
@@ -1577,10 +1977,14 @@ function renderMore() {
   const destination = $('destination')
   destination.classList.toggle('reply-target', !!more.follow)
   destination.hidden = !more.follow && (place !== undefined || !more.machine)
+  destination.removeAttribute('aria-label')
   if (more.follow) {
-    const title = state.tickets.get(more.follow)?.title ?? '会话已失效'
-    destination.innerHTML = `${replyIcon}<span>接着问 · ${escape(title)}</span> ×`
-    destination.title = '取消接着问 · ' + title
+    const { ticket, preview, quote, explore } = more.follow
+    const title = state.tickets.get(ticket)?.title ?? '会话已失效'
+    const label = explore ? '独立探索' : quote.excerpt ? '引用选段' : '引用回答'
+    destination.innerHTML = `${explore ? forkIcon : replyIcon}<b>${label}${explore && more.machine ? ' · ' + escape(placeTitle(more.machine)) : ''}</b><span>${escape(preview.slice(0, 280) || title)}</span>${icon('<path d="M6 6l12 12M6 18 18 6"/>')}`
+    destination.title = `${explore ? '从此处独立探索，不影响原会话\n' : ''}${title}\n${preview.slice(0, 600)}`
+    destination.setAttribute('aria-label', `取消${label} · ${title} · ${preview.slice(0, 120)}`)
     destination.onclick = () => { more.follow = undefined; renderMore(); input.focus() }
   } else if (!destination.hidden) {
     destination.textContent = placeTitle(more.machine) + '  ×'
@@ -1697,13 +2101,6 @@ function drawn(key, sig, make) {
 /** A line that opens what is folded under it. */
 const fold = (className, html) => { const node = el('details', className); node.append(el('summary', '', `<span>${html}</span>`)); return node }
 
-/** Whether what the worker was given is the card a later round of the ticket's work starts with: it says only that it does, or why, and is no message of the person's. */
-function resumes(row) {
-  try {
-    const card = JSON.parse(row.text)
-    return !row.person && !row.from && ((!!card?.ticket_id && typeof card.assignment === 'number') || (card?.kind === 'follow_up' && !card.message_id))
-  } catch { return false }
-}
 /**
  * The conversation's rows as what is shown of them, in order: a message of the person's, what the worker told them,
  * its last words before it rested, the work between those, and after a round of work its files. Those are the files
@@ -1786,7 +2183,8 @@ function blocksOf(rows, live, member) {
 /** A message of the person's in a conversation: its words, and the files it came with. */
 function personNode(message, waiting = false) {
   const node = el('div', `step person${waiting ? ' waiting' : ''}`)
-  node.append(el('div', 'bubble', userMessage(message.text)))
+  node.append(el('div', 'bubble', questionBody(message)))
+  if (message.quote?.exploration) node.prepend(explorationLink(message.quote.exploration))
   if (message.files?.length) node.append(sentFiles(message.files))
   return node
 }
@@ -1882,15 +2280,18 @@ function workNode(block) {
 function transcriptNode(block) {
   const { kind, row, files } = block
   if (kind === 'work') return workNode(block)
-  const signature = kind + (files?.map(file => file.key).join('\n') ?? '')
+  const signature = kind + (block.target ?? '') + (files?.map(file => file.key).join('\n') ?? '')
   return drawn(block.key ?? row.key, signature, () => {
     if (kind === 'person') return personNode(row.person)
     if (kind === 'given') return givenNode(row)
     if (kind === 'files') return artifactCard(files, preview, sizeText)
     const reply = el('div', 'transcript-reply')
-    reply.append(kind === 'reply' ? replyNode(row) : el('div', 'said md', markdown(row.text)))
+    reply.append(kind === 'reply' ? replyNode(row) : el('div', 'said md', whose() ? markdown(row.text) : answerMarkdown(row.text)))
     if (files) reply.append(artifactCard(files, preview, sizeText))
-    reply.append(replyActions(row))
+    const target = whose() ? `member:${scope}:${row.key}:${whose()}` : block.target
+    const bar = replyActions(row, target)
+    if (!scope && kind === 'said' && view) explorationMenu(bar, view, row.key, row.text)
+    reply.append(bar)
     return reply
   })
 }
@@ -1914,7 +2315,7 @@ async function readTranscript(part) {
     const page = await api(`${member ? `/api/projects/${scope}` : `/api/tickets/${ticket}`}/transcript?${new URLSearchParams({ ...(member ? { member } : {}), ...at })}`)
     if (ticket !== transcript.ticket) return
     transcript.waiting = page.waiting ?? []
-    const rows = page.items.flatMap((item) => item.rows.map((row, index) => ({ ...row, key: `${item.id}:${index}`, at: item.at })))
+    const rows = transcriptRows(page.items)
     const stick = near(session), height = session.scrollHeight
     if ('after' in at) {
       transcript.rows.push(...rows)
@@ -1937,16 +2338,70 @@ async function readTranscript(part) {
 const OLDER = Object.assign(el('button', 'file-more', '更早的'), { type: 'button', onclick: () => loadTranscript('before') }), NOTHING = el('div', 'none', '还没有内容')
 /** What a conversation that has not begun says. */
 const BEGIN = el('div', 'empty', '<h1>想深入研究什么？</h1><p>这里的追问会接着同一件事进行。</p>')
-/**
- * Draws the conversation shown, and what goes with it: the person's messages its agent has yet to take up, what the
- * agent does right now, the steps of it that wait for the person's word, and what the box says of where a message goes.
- */
+// A session follows its active turn, never the entire ticket. A user's explicit
+// collapse survives new actions. A finished turn always starts folded.
+function focusedProcess(round, ticket, timing) {
+  const key = 'process:' + round.key
+  const progress = round.live && ticket ? progressOf(ticket) : undefined
+  const label = round.live ? (progress?.label ?? '正在处理') : timing ?? elapsedLabel(round.start, round.end)
+  const signature = JSON.stringify([round.live, label, progress?.detail, round.steps.map(step => [step.key, step.result?.key])])
+  const had = transcript.drawn.get(key)
+  if (had?.sig === signature) return had.node
+  const data = had?.data?.live === round.live ? had.data : { live: round.live, expanded: round.live, opened: new Set() }
+  data.round = round
+  data.ticket = ticket?.id
+  data.now = progress?.detail
+  const { panel, head, button } = processHeader(label, round.live && (!progress || progress.running))
+  function paint() {
+    button.setAttribute('aria-expanded', String(data.expanded))
+    head.nextElementSibling?.remove()
+    if (data.expanded) panel.append(processBody(data))
+  }
+  button.onclick = () => { data.expanded = !data.expanded; paint() }
+  paint()
+  transcript.drawn.set(key, { node: panel, sig: signature, data })
+  return panel
+}
+
+function focusedNodes(ticket, live) {
+  const nodes = [], timings = new Map(), published = new Map()
+  // Use the same question-to-delivery interval on both surfaces when available.
+  for (const turn of chatTurns(state.entries.values(), state.tickets)) {
+    if (turn.ticket !== ticket?.id || !turn.question) continue
+    const reply = turn.lines.findLast(line => line.purpose === 'reply')
+    if (reply) {
+      timings.set(turn.question.id, elapsedLabel(turn.question.at, reply.at))
+      published.set(turn.question.id, reply.id)
+    }
+  }
+  const rounds = taskRounds(transcript.rows, live && !timings.has(ticket?.current), ticket?.current)
+  for (const round of rounds) {
+    const { person, answers } = round
+    if (person) {
+      transcript.seen.add(person.id)
+      const request = transcriptNode({ kind: 'person', row: { key: round.key, person } })
+      request.dataset.question = person.id
+      nodes.push(request)
+    }
+    nodes.push(focusedProcess(round, ticket, timings.get(person?.id)))
+    const files = deliveries(round.files)
+    for (const row of answers) {
+      const last = row === answers.at(-1)
+      const reply = last && (published.get(person?.id) ?? person?.replyId)
+      const target = reply ? 'message:' + reply : `ticket:${ticket?.id ?? transcript.ticket}:${row.key}`
+      nodes.push(transcriptNode({ kind: row.kind, row, target, files: last && files.length ? files : undefined }))
+    }
+    if (!answers.length && files.length) nodes.push(transcriptNode({ kind: 'files', key: 'files:' + round.key, files }))
+  }
+  return nodes
+}
+
 function renderTalk() {
   const ticket = state.tickets.get(view), member = whose(), stick = near(session)
   // One of a project's team is at work while it has a request under way; what it does right now is told as it does it.
   const live = member ? !!team.data?.busy.includes(member) : !!(ticket?.working || state.activity.get(view)?.working)
   const doing = member ? (live ? state.activity.get(`project:${scope}/${member}`) : undefined) : state.activity.get(view)
-  const nodes = blocksOf(transcript.rows, live, member).map(transcriptNode)
+  const nodes = member ? blocksOf(transcript.rows, live, member).map(transcriptNode) : focusedNodes(ticket, live)
   // What the person wrote that its agent has not taken up: to a ticket as the service tells it, to one of a team their requests that are not in its conversation yet.
   const given = new Set(transcript.rows.flatMap((row) => (row.kind === 'request' ? /^\[(t\d+) · from the person\]/.exec(row.text)?.[1] ?? [] : [])))
   const queued = member ? Object.entries(team.data?.nodes ?? {}).flatMap(([id, node]) => (node.to === member && node.from === PERSON && node.state === 'working' && !given.has(id) ? { text: team.lines.get(node.ask)?.text ?? node.title } : []))
@@ -1957,6 +2412,7 @@ function renderTalk() {
   // Only what changed is touched: what the person opened, or marked, stays as it is while the agent goes on.
   if (list.length !== shown.length || list.some((node, at) => node !== shown[at])) $('transcript').replaceChildren(...list)
   const tail = waiting.map((message) => {
+    if (message.follow?.explore) return el('div', 'step-tag', '正在创建独立探索…')
     const node = personNode(message, true)
     node.append(el('div', 'step-tag', '等待处理'))
     return node
@@ -1964,7 +2420,9 @@ function renderTalk() {
   if (awaits(ticket)) tail.push(el('div', 'step-tag', `设备 ${escape(ticket.machine)} 现在没有连接：它连上后，这个会话自动开始。`))
   const asks = member ? teamPermits((team.data?.asks ?? []).filter((ask) => ask.agent === member)) : ticketPermits(ticket)
   tail.push(...asks)
-  if ((member ? live : doing?.working) && !asks.length) tail.push(el('div', 'talk-doing', escape(doingText(doing))))
+  // A placeholder is only needed before the first steps of a question arrive.
+  const starting = !waiting.length && !ENDED.includes(ticket?.state) && !nodes.some(node => node.querySelector('.process-toggle.running'))
+  if (live && !asks.length && (member || starting)) tail.push(el('div', 'talk-doing', escape(doingText(doing))))
   const had = $('transcript-tail').children
   if (tail.length !== had.length || tail.some((node, at) => node !== had[at])) $('transcript-tail').replaceChildren(...tail)
   if (stick) session.scrollTop = session.scrollHeight
@@ -2054,13 +2512,13 @@ function open(ticket, project) {
   // A task's conversation belongs to no project.
   if (ticket && !ticket.startsWith('@')) project = undefined
   if (ticket === view && project === scope) return
+  hideSelectionAsk()
   drafts.set(draftKey(), { text: input.value, files: more.files, follow: more.follow, citation: projectQuote })
   if (!view) near(scroller) ? left.delete(scope ?? '') : left.set(scope ?? '', scroller.scrollTop)
   recent(false)
   view = ticket
   scope = project
   // Another project is read from nothing.
-  const fresh = !!scope && team.id !== scope
   if (team.id !== scope) {
     workspace.reset()
     treeShown = false
@@ -2085,8 +2543,8 @@ function open(ticket, project) {
   render()
   if (view) void loadTranscript()
   else scroller.scrollTop = left.get(scope ?? '') ?? scroller.scrollHeight
-  // A project is read as it is shown: what it is, and its chat from its end.
-  if (scope) void loadTeam().then(() => { if (fresh && !view && team.id === scope) scroller.scrollTop = scroller.scrollHeight })
+  // Let render position the first page just like an incoming project reply.
+  if (scope) void loadTeam()
   $('jump').hidden = near(view ? session : scroller)
   input.focus()
 }
@@ -2227,8 +2685,7 @@ function removeProject(project) {
 // A project, beside its chat: its document, which its lead writes as the work goes and the person may write themselves,
 // the machines it works on, and the way to remove it. `editing` while the person writes the document.
 // Project views share the durable board. An annotation starts an editable chat draft with an exact reference.
-const outcomes = { open: '待验证', supported: '有证据支持', disputed: '存在分歧', inconclusive: '证据不足' }
-const relations = { direct: '直接使用', indirect: '间接使用', 'same-source': '原机同路径，校验值相同', 'different-version': '原机同路径不同版本', 'unknown-version': '原机同路径，版本未知' }
+const relations = { direct: '直接使用', indirect: '间接使用', 'reported-copy': '成员报告使用了匹配的快照副本，未经独立核验', 'same-source': '原机同路径，校验值相同', 'different-version': '原机同路径不同版本', 'unknown-version': '原机同路径，版本未知' }
 const studyLink = (label, onclick, style = 'link') => Object.assign(el('button', style, escape(label)), { type: 'button', onclick })
 function researchView(page) {
   shownProject.page = page
@@ -2266,7 +2723,7 @@ function researchPanel(project, data, about, where, foot) {
     return studyLink(label + ' · ' + (e ? `${e.machine} / ${e.name} v${e.version}` : id), () => jump(id))
   })
   const stale = n => n.protocol != null && n.protocol !== ref.protocolVersion
-  const entries = Object.entries(data.nodes).reverse()
+  const entries = [...branchModel(data).nodes.entries()].slice(1).reverse()
   const byTask = new Map()
   for (const e of data.evidence) {
     if (!byTask.has(e.task)) byTask.set(e.task, [])
@@ -2283,13 +2740,7 @@ function researchPanel(project, data, about, where, foot) {
     if (stale(n)) row.append(note('使用旧口径 v' + n.protocol))
     if (n.reason) row.append(note(n.reason))
     if (n.replyKind === 'combined') row.append(note('下方回报来自主任务，问题可能仍未解决。'))
-    if (n.checkpoint) {
-      const { job, until, reconnectUntil } = n.checkpoint
-      const timing = n.state === 'working' && reconnectUntil
-        ? `等待 ${n.machine} 重连，最晚等到 ${new Date(reconnectUntil).toLocaleString()}`
-        : `计划检查时间 ${new Date(until).toLocaleString()}`
-      row.append(note(`外部作业 ${job} · ${timing} · 实际状态请以作业回执为准`))
-    }
+    if (n.checkpoint) row.append(note(jobNotice(n)))
     row.append(actions(studyLink('任务与回报', () => showNode(id)),
       ...(n.retryOf ? [studyLink('重试自 ' + n.retryOf, () => showNode(n.retryOf))] : []),
       ...(n.once ? [studyLink('临时成员记录', () => { show(); go('@' + (n.state === 'working' ? n.to : '@' + id), project.id) })] : []),
@@ -2299,8 +2750,8 @@ function researchPanel(project, data, about, where, foot) {
     return row
   }
   if (page === 'overview') {
-    const badge = card(ref.finding || `${outcomes[ref.status]} · 研究记录 v${ref.version}`)
-    if (ref.finding) badge.append(note(`上述结论 · ${outcomes[ref.status]} · 研究记录 v${ref.version}`))
+    const badge = card(ref.finding || `${findingLabel(ref)} · 研究记录 v${ref.version}`)
+    if (ref.finding) badge.append(note(`上述结论 · ${findingLabel(ref)} · 研究记录 v${ref.version}`))
     if ([...ref.basis, ...ref.against].some(id => !lookup.get(id)?.available)) badge.append(note('部分引用缺少可用快照，复核前请先确认来源。'))
     if (ref.version > 0) badge.append(note(`${ref.by === 'lead' ? '负责人' : '你'}更新于 ${new Date(ref.at).toLocaleString()}`))
     badge.append(note(spending + (ref.localOnly ? ' · 个人设备仅登记原机引用' : '')), note(`${open.length} 项进行中 · ${data.evidence.length} 份成果 · ${data.members.length} 名成员`),
@@ -2315,7 +2766,7 @@ function researchPanel(project, data, about, where, foot) {
         const r = v === ref.version ? ref : await api(route + '/document?version=' + v)
         if (Number(picker.value) !== v) return
         body.replaceChildren(...(r.finding ? [el('b', '', escape(r.finding))] : []),
-          note(`${outcomes[r.status]} · ${({ lead: '负责人', person: '你', legacy: '初始版本' })[r.by]} ${r.at ? new Date(r.at).toLocaleString() : ''}`),
+          note(`${findingLabel(r)} · ${({ lead: '负责人', person: '你', legacy: '初始版本' })[r.by]} ${r.at ? new Date(r.at).toLocaleString() : ''}`),
           note(r.protocol || '未设研究约束'), el('div', 'task-body md', markdown(r.text)),
           actions(...cite(r.basis,'依据'), ...cite(r.against,'反证'), studyLink('追问此版本', () => annotate(`[研究记录 v${v}]`))))
       } catch (err) { body.replaceChildren(note(err.message)) }
@@ -2371,32 +2822,9 @@ function researchPanel(project, data, about, where, foot) {
         if (preview.childElementCount) { preview.replaceChildren(); return }
         inspect.disabled = true
         try {
-          const res = await fetch(route + '/results?id=' + e.id)
-          if (!res.ok) throw new Error('快照暂不可读，请刷新授权和版本。')
-          const bytes = await res.arrayBuffer()
-          if (!row.isConnected) return
-          if (/\.(png|jpg|jpeg|gif|webp)$/i.test(e.name)) {
-            const url = URL.createObjectURL(new Blob([bytes], { type: 'image/' + e.name.split('.').pop().toLowerCase().replace(/^jpg$/, 'jpeg') }))
-            const img = el('img')
-            img.onload = img.onerror = () => URL.revokeObjectURL(url)
-            img.alt = e.name
-            img.src = url
-            preview.append(img)
-          } else {
-            const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-            if (text.includes('\0')) throw new Error('请下载查看二进制文件。')
-            const area = Object.assign(el('textarea'), { value: text, readOnly: true, rows: 9 })
-            area.setAttribute('aria-label', '选择原文片段')
-            const quote = studyLink('引用选中段落', () => {
-              const start = area.selectionStart, end = area.selectionEnd
-              if (start === end || end - start > 2000) { area.focus(); return problem('请先选择 1–2000 个字符') }
-              const line = pos => area.value.slice(0, pos).split('\n').length
-              annotate(`${reference} 第 ${line(start)}–${line(end - 1)} 行\n> ${area.value.slice(start, end).replaceAll('\n', '\n> ')}\n`)
-            })
-            preview.append(area, quote)
-          }
-        } catch (err) { preview.replaceChildren(note(err instanceof TypeError ? '请下载查看原始文件。' : err.message)) }
-        finally { inspect.disabled = false }
+          await previewSnapshot(preview, route + '/results?id=' + encodeURIComponent(e.id), e, (range, text) =>
+            annotate(reference + ' ' + range + '\n> ' + text.replaceAll('\n', '\n> ') + '\n'))
+        } finally { inspect.disabled = false }
       })
       row.append(detail, impact, actions(
         ...(e.available && e.size <= 2 * 1024 * 1024 ? [inspect] : []),
@@ -2420,6 +2848,7 @@ function researchPanel(project, data, about, where, foot) {
       items.push(query)
       const related = ([id, n]) => {
         if (!query.value) return true
+        if (n.origin) return n.origin === query.value
         let root = id
         while (n?.under) { root = n.under; n = data.nodes[root] }
         return root === query.value
@@ -2503,12 +2932,31 @@ function renderProject() {
 }
 
 // Keep task completion separate from research findings.
-const STANDS = { working: ['进行中', 'run'], answered: ['已答复', 'ok'], failed: ['未完成', 'bad'], stopped: ['已停止', ''] }
-const nodeStatus = node => node.replyKind === 'combined' ? ['未单独答复', ''] : STANDS[node.state] ?? [node.state, '']
+const STANDS = { assigned: ['已分派', 'run'], reporting: ['汇总中', 'run'], unanswered: ['暂无答复', ''], combined: ['未单独答复', ''], working: ['进行中', 'run'], answered: ['已答复', 'ok'], failed: ['未完成', 'bad'], stopped: ['已停止', ''] }
+const nodeStatus = node => STANDS[node.state] ?? [node.state, '']
 const workspace = researchWorkspace({
   api, overlay, flat, markdown, researchView, showNode, lineOf: id => lineOf(id), problem, loadTeam,
   current: () => team.data,
   cite: citeProject, sourceLinks,
+  revealReply: id => {
+    const row = lineAt(id)
+    if (!row) return false
+    focusReply(row)
+    row.querySelector('.who')?.focus({ preventScroll: true })
+    return true
+  },
+  askLead: (source, excerpt, exact = false) => {
+    const project = team.id, recipient = addressed(input.value)?.to
+    const prepare = () => {
+      if (project !== team.id || view) return
+      if (exact) setProjectQuote('引用「' + source + '」\n> ' + excerpt.replaceAll('\n', '\n> '))
+      else citeProject(source, excerpt)
+      mention(LEAD)
+    }
+    if (projectQuote || recipient && recipient !== LEAD) {
+      ask({ title: '改为追问负责人？', text: '将引用选中的研究内容并提及负责人。草稿正文和附件会保留，原引用和收件人会被替换。', label: '替换并起草', run: prepare })
+    } else prepare()
+  },
   chat: (text = '') => {
     if (panel) show()
     if (text) {
@@ -2516,12 +2964,6 @@ const workspace = researchWorkspace({
       input.dispatchEvent?.(new Event('input'))
     }
     input.focus()
-  },
-  evidence: id => {
-    researchView('evidence')
-    const row = document.getElementById('proof-' + id)
-    row?.scrollIntoView({ block: 'center' })
-    row?.focus({ preventScroll: true })
   },
 })
 function renderTree() {
@@ -2533,7 +2975,7 @@ function renderTree() {
 const lineOf = async (id) => team.lines.get(id) ?? (await api(`/api/projects/${team.id}/lines?after=${id - 1}`)).lines.find((line) => line.id === id)
 /** A request of the project's team, over the page: what was asked and what was answered, and the way to what the one asked did. */
 async function showNode(id) {
-  const node = team.data?.nodes[id], project = team.id
+  const node = team.data && branchModel(team.data).nodes.get(id), project = team.id
   if (!node) return
   const [label, tone] = nodeStatus(node), to = face(node.to), from = node.from === PERSON ? '你' : face(node.from).name
   const box = el('div', 'peek-box role-box', `<header><b>${escape(id)}</b><span class="chip ${tone}">${escape(label)}</span><em>${escape(from)} → ${escape(to.name)}</em><button type="button" aria-label="关闭">×</button></header>`
@@ -2553,13 +2995,15 @@ async function showNode(id) {
     }
     process.before(locate)
   }
+  let follow, citation
   if (!to.gone && !to.unavailable && !node.once && !to.once && !(to.at > node.at)) {
-    const follow = el('button', 'follow', `追问 ${escape(to.name)}`)
+    follow = el('button', 'follow', `追问 ${escape(to.name)}`)
+    follow.disabled = true
     follow.onclick = () => {
       close()
       if (team.id !== project) return
       if (view) go(undefined, project)
-      citeProject('任务 ' + id, node.title)
+      citeProject(citation.source, citation.text)
       mention(node.to)
     }
     process.before(follow)
@@ -2567,10 +3011,20 @@ async function showNode(id) {
   Object.assign(process, { textContent: `查看 ${to.name} 的工作过程`, onclick: () => { close(); if (team.id === project) go(`@@${id}`, project) } })
   try {
     const [asked, answer] = await Promise.all([lineOf(node.ask), node.answer ? lineOf(node.answer) : undefined])
+    const direct = node.state === 'answered' && answer?.text
+    const source = direct ? answer : asked
+    if (follow && source?.text) {
+      citation = { source: (direct ? '答复 ' : '问题 ') + id + ' · ' + moment(source.at), text: source.text }
+      follow.disabled = false
+    }
     const rest = answer ? `<h4>${escape(to.name)}${answer.type === 'fail' ? '没有得出结果' : '的回答'}</h4>${answer.type === 'fail' ? `<p>${escape(answer.reason)}</p>` : markdown(answer.text, fileOf(node.to))}`
-      : `<p class="quiet">${node.state === 'working' ? '还在进行中…' : node.state === 'stopped' ? '已被停止，没有回答。' : '这一轮结束了，没有留下回答。'}</p>`
+      : `<p class="quiet">${['working', 'assigned', 'reporting'].includes(node.state) ? '还在进行中…' : node.state === 'stopped' ? '已被停止，没有回答。' : '这一轮结束了，没有留下回答。'}</p>`
     if (team.id !== project || !body.isConnected) return
-    body.innerHTML = `<h4>${escape(from)}的请求</h4>${markdown(asked?.text ?? node.title, fileOf(node.from))}${rest}`
+    body.innerHTML = '<h4>' + escape(from) + '的请求</h4>' + markdown(asked?.text ?? node.title, fileOf(node.from))
+    workspace.linkEvidence(body, node.at)
+    const reply = el('div', '', rest)
+    workspace.linkEvidence(reply, answer?.at)
+    body.append(reply)
   } catch (problem) {
     body.innerHTML = `<div class="none">${escape(problem.message)}</div>`
   }
@@ -2686,6 +3140,7 @@ function confirmSelf() {
 }
 function showPerson(person) {
   account.person = person
+  $('admin-entry').hidden = account.singleUser || !person.admin
   $('avatar').textContent = [...person.name][0]?.toUpperCase() ?? '·'
   $('account-name').textContent = person.name
   $('account-role').textContent = account.singleUser ? '单用户' : person.admin ? '管理员' : '成员'
@@ -2793,6 +3248,7 @@ else {
   account.signIn = me.signIn
   account.singleUser = !!me.singleUser
   showPerson(me.person)
+  void feedback.load().catch(() => { /* A failed preference read must not block chat. */ })
   state.projects = new Map((await api('/api/projects')).projects.map((project) => [project.id, project]))
   await page()
   render()

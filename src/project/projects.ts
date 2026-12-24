@@ -229,7 +229,7 @@ export class Projects {
     this.#need(id)
     const revision = this.notebook.save(id, { text, base, ...(protocol !== undefined ? { protocol } : {}), ...(localOnly !== undefined ? { localOnly } : {}) }, 'person')
     const open = this.#teams.get(id)
-    return open && revision.protocolVersion === revision.version ? open.then(team => team.reconsiderQueue()) : Promise.resolve()
+    return open && revision.protocolVersion > base ? open.then(team => team.reconsiderQueue()) : Promise.resolve()
   }
 
   /**
@@ -253,7 +253,11 @@ export class Projects {
         },
         project: () => { const { name, folder } = this.get(id) ?? { name: '', folder: '' }; return { id, name, folder } },
         places: () => this.places(id),
-        document: { read: version => this.notebook.current(id, version), write: update => this.notebook.save(id, update, 'lead') },
+        document: {
+          read: version => this.notebook.current(id, version),
+          search: (query, before) => this.notebook.search(id, query, before),
+          write: update => this.notebook.save(id, update, 'lead'),
+        },
         upload: key => uploads.file(key),
         place: (files, machine) => uploads.place(files, machine),
         permit: permits.of(session(id)),
